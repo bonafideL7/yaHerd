@@ -40,7 +40,6 @@ struct EmptyPastureRepository: PastureRepository {
     func create(input: PastureInput) throws -> PastureDetailSnapshot { throw PreviewRepositoryError.unsupportedOperation("creating pastures") }
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot { throw PreviewRepositoryError.unsupportedOperation("updating pastures") }
     func reorder(ids: [UUID]) throws {}
-    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot { throw AnimalAggregateTransactionError.aggregateNotFound(animalID: id) }
     func delete(ids: [UUID]) throws {}
     func fetchPastureGroups() throws -> [PastureGroupSummary] { [] }
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot? { nil }
@@ -60,6 +59,7 @@ struct EmptyAnimalRepository: AnimalRepository {
     func fetchOffspringDraftSeed(forDamID damID: UUID) throws -> OffspringDraftSeed? { nil }
     func create(input: AnimalInput) throws -> AnimalDetailSnapshot { throw PreviewRepositoryError.unsupportedOperation("creating animals") }
     func update(id: UUID, input: AnimalInput) throws -> AnimalDetailSnapshot { throw PreviewRepositoryError.unsupportedOperation("updating animals") }
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot { throw AnimalAggregateTransactionError.aggregateNotFound(animalID: id) }
     func delete(ids: [UUID]) throws {}
     func archive(ids: [UUID]) throws {}
     func restore(ids: [UUID]) throws {}
