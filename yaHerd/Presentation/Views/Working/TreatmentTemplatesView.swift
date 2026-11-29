@@ -155,6 +155,7 @@ struct TreatmentTemplatesView: View {
 
 private struct TreatmentTemplateAddView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
     private var repository: any WorkingTreatmentTemplateCreating {
@@ -219,6 +220,11 @@ private struct TreatmentTemplateAddView: View {
     }
 
     private func save() {
+        guard herdAuthorization.canInsert else {
+            errorMessage = herdAuthorization.writeRestrictionMessage
+            showingError = true
+            return
+        }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return }
         let cleanedTreatments = plannedTreatments
@@ -248,6 +254,7 @@ private struct TreatmentTemplateAddView: View {
 
 private struct TreatmentTemplateDetailView: View {
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
     private var repository: any WorkingTreatmentTemplateEditorRepository {
         workingDependencies.treatmentTemplateEditorRepository
@@ -305,6 +312,7 @@ private struct TreatmentTemplateDetailView: View {
                 Form {
                     Section("Name") {
                         TextField("Treatment set name", text: $nameDraft)
+                            .disabled(!herdAuthorization.canUpdate)
                     }
 
                     Section("Treatments") {
@@ -317,14 +325,18 @@ private struct TreatmentTemplateDetailView: View {
                                     TextField("Vaccination, medication, or treatment", text: $treatment.name)
                                     WorkingTreatmentDoseEditor(dose: $treatment.suggestedDose)
                                 }
+                                .disabled(!herdAuthorization.canUpdate)
                             }
                             .onDelete { plannedTreatments.remove(atOffsets: $0) }
+                            .deleteDisabled(!herdAuthorization.canUpdate)
                         }
 
-                        Button {
-                            plannedTreatments.append(WorkingTreatmentPlanItem(name: ""))
-                        } label: {
-                            Label("Add Treatment", systemImage: "plus")
+                        if herdAuthorization.canUpdate {
+                            Button {
+                                plannedTreatments.append(WorkingTreatmentPlanItem(name: ""))
+                            } label: {
+                                Label("Add Treatment", systemImage: "plus")
+                            }
                         }
                     }
                 }
@@ -410,6 +422,11 @@ private struct TreatmentTemplateDetailView: View {
     }
 
     private func save() {
+        guard herdAuthorization.canUpdate else {
+            errorMessage = herdAuthorization.writeRestrictionMessage
+            showingError = true
+            return
+        }
         guard let template = viewModel.visibleTemplate(
             identity: herdIdentity,
             selection: herdSelection
