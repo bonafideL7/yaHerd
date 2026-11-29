@@ -163,7 +163,7 @@ private struct StorageActivityView: View {
             } header: {
                 Text("iCloud")
             } footer: {
-                Text("These are the latest observed operations this session, not confirmation that every change has reached iCloud or another device.")
+                Text("These are the latest observed operations this session, not confirmation that every change has reached iCloud or another device. Offline edits use locally known access; the server may reject changes if sharing access has been removed.")
             }
 
             if !cloud.accessState.blocksHerdAccess {
@@ -818,12 +818,21 @@ struct HerdDirectoryView: View {
            let herd = directory.herds.first(where: { $0.id == directory.selectedHerdID }),
            herd.category == .shared,
            herd.sharingMetadata.access == .readOnly || herd.sharingMetadata.access == .readWrite {
-            Section("Shared Herd — \(herd.name)") {
+            Section {
+                if cloud.shared?.exporting?.issue == .permission {
+                    Label("The last shared-store upload was denied. Check sharing access and iCloud activity; this does not identify which Herd was affected.", systemImage: "exclamationmark.icloud")
+                } else if cloud.shared?.exporting?.issue == .network || cloud.shared?.importing?.issue == .network {
+                    Label("Recent iCloud activity encountered a network problem. Local edits can continue while cached access permits them.", systemImage: "icloud.slash")
+                }
                 Button("Leave Shared Herd", role: .destructive) {
                     showsLeaveConfirmation = true
                 }
                 .disabled(sharing.isLeaving || isOpeningHerd || isCreating)
                 if sharing.isLeaving { ProgressView("Leaving shared Herd") }
+            } header: {
+                Text("Shared Herd — \(herd.name)")
+            } footer: {
+                Text("Editing uses the last locally known sharing permissions. Changes saved offline may be rejected by iCloud if the owner removes your access before synchronization.")
             }
         }
     }
