@@ -884,6 +884,12 @@ private final class FieldCheckAnimalDetailRepositorySpy: AnimalDetailRepository 
         detail
     }
 
+    func updateWithTags(
+        id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot
+    ) throws -> AnimalDetailSnapshot {
+        detail
+    }
+
     func delete(ids: [UUID]) throws {}
     func archive(ids: [UUID]) throws {}
     func restore(ids: [UUID]) throws {}
