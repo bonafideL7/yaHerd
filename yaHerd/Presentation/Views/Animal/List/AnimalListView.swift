@@ -18,7 +18,7 @@ struct AnimalListView: View {
     private var pastureReferenceDataReader: any PastureReferenceDataReader { animalDependencies.pastureReferenceReader }
     private var sampleDataSeeder: (any SampleDataSeeding)? { animalDependencies.sampleDataSeeder }
     private var canOfferSampleData: Bool {
-        viewModel.hasLoaded && viewModel.items.isEmpty
+        herdAuthorization.canInsert && viewModel.hasLoaded && viewModel.items.isEmpty
             && viewModel.pastureOptions.isEmpty
             && eligibleSampleDataRevision == animalDependencies.mutationStream.animalRevision
     }
@@ -306,7 +306,7 @@ struct AnimalListView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomOverlay }
         .overlay(alignment: .bottomTrailing) {
-            if showsListActions && herdAuthorization.canMutate && !isSeedingSampleData && !batchMode && !inlineEntry.isActive {
+            if showsListActions && herdAuthorization.canInsert && !isSeedingSampleData && !batchMode && !inlineEntry.isActive {
                 AnimalListFloatingAddButton(
                     bottomPadding: floatingAddButtonBottomPadding,
                     action: presentAddAnimal
@@ -374,7 +374,7 @@ struct AnimalListView: View {
             eligibleSampleDataRevision = nil
             guard viewModel.hasLoaded, viewModel.items.isEmpty,
                   viewModel.pastureOptions.isEmpty, let sampleDataSeeder,
-                  herdAuthorization.canMutate else { return }
+                  herdAuthorization.canInsert else { return }
             let revision = animalDependencies.mutationStream.animalRevision
             if (try? sampleDataSeeder.canSeedSampleData()) == true,
                !Task.isCancelled,
@@ -588,7 +588,8 @@ struct AnimalListView: View {
     }
 
     private func presentBatchMove() {
-        guard let herdID = herdSelection.currentHerdID,
+        guard herdAuthorization.canUpdate,
+              let herdID = herdSelection.currentHerdID,
               !selectedAnimalIDs.isEmpty else { return }
         batchMoveOriginHerdID = herdID
         batchMoveOriginRevision = herdSelection.selectionRevision
@@ -596,7 +597,8 @@ struct AnimalListView: View {
     }
 
     private func moveSelectedAnimals(toPastureID pastureID: UUID?) {
-        guard let originHerdID = batchMoveOriginHerdID,
+        guard herdAuthorization.canUpdate,
+              let originHerdID = batchMoveOriginHerdID,
               let originRevision = batchMoveOriginRevision,
               herdSelection.currentHerdID == originHerdID,
               herdSelection.selectionRevision == originRevision else {
@@ -621,7 +623,7 @@ struct AnimalListView: View {
 
     private func seedSampleData(large: Bool) {
         guard !isSeedingSampleData, canOfferSampleData,
-              herdAuthorization.canMutate, let sampleDataSeeder,
+              herdAuthorization.canInsert, let sampleDataSeeder,
               let originatingHerdID = herdSelection.currentHerdID else { return }
         let originatingSelectionRevision = herdSelection.selectionRevision
         isSeedingSampleData = true
@@ -740,7 +742,7 @@ struct AnimalListView: View {
     }
 
     private func beginNewInlineEntry() {
-        guard herdAuthorization.canMutate, applicationSettings.inlineAnimalEditingEnabled, !batchMode else { return }
+        guard herdAuthorization.canInsert, applicationSettings.inlineAnimalEditingEnabled, !batchMode else { return }
 
         withAnimation(.snappy) {
             inlineEntry.beginNew(selection: herdSelection)
@@ -748,12 +750,12 @@ struct AnimalListView: View {
     }
 
     private func presentAddAnimal() {
-        guard herdAuthorization.canMutate, !batchMode else { return }
+        guard herdAuthorization.canInsert, !batchMode else { return }
         navigation.present(.addAnimal)
     }
 
     private func beginInlineEditing(_ animal: AnimalSummary) {
-        guard herdAuthorization.canMutate, applicationSettings.inlineAnimalEditingEnabled, !batchMode else {
+        guard herdAuthorization.canUpdate, applicationSettings.inlineAnimalEditingEnabled, !batchMode else {
             openInlineDetails(animal.id)
             return
         }
@@ -797,6 +799,10 @@ struct AnimalListView: View {
     }
 
     private func commitInlineEntry(startNewEntryAfterCreate: Bool) {
+        guard inlineEntry.isEditing ? herdAuthorization.canUpdate : herdAuthorization.canInsert else {
+            viewModel.errorMessage = "This Herd is read-only. Your unsaved animal entry is still available."
+            return
+        }
         do {
             let didCommit = try inlineEntry.commit(
                 startNewEntryAfterCreate: startNewEntryAfterCreate,
@@ -825,6 +831,10 @@ struct AnimalListView: View {
     }
 
     private func openAnimalEditor(_ animalID: UUID) {
+        guard herdAuthorization.canUpdate else {
+            openInlineDetails(animalID)
+            return
+        }
         guard finishInlineEntryBeforeNavigation() else { return }
         if let onEditAnimal {
             onEditAnimal(animalID)
@@ -851,6 +861,7 @@ struct AnimalListView: View {
         originatingHerdID: UUID,
         originatingSelectionRevision: UInt64
     ) {
+        guard applicationSettings.hardDeleteAnimals ? herdAuthorization.canDelete : herdAuthorization.canUpdate else { return }
         viewModel.performPrimarySwipeAction(
             animalID: animal.id,
             hardDelete: applicationSettings.hardDeleteAnimals,
@@ -867,6 +878,7 @@ struct AnimalListView: View {
         originatingHerdID: UUID,
         originatingSelectionRevision: UInt64
     ) {
+        guard herdAuthorization.canUpdate else { return }
         viewModel.restore(
             animalID: animal.id,
             originatingHerdID: originatingHerdID,
