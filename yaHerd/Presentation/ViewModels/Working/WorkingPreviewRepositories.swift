@@ -40,6 +40,7 @@ struct EmptyPastureRepository: PastureRepository {
     func create(input: PastureInput) throws -> PastureDetailSnapshot { throw PreviewRepositoryError.unsupportedOperation("creating pastures") }
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot { throw PreviewRepositoryError.unsupportedOperation("updating pastures") }
     func reorder(ids: [UUID]) throws {}
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot { throw AnimalAggregateTransactionError.aggregateNotFound(animalID: id) }
     func delete(ids: [UUID]) throws {}
     func fetchPastureGroups() throws -> [PastureGroupSummary] { [] }
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot? { nil }
