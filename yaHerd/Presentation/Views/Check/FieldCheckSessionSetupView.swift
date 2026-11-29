@@ -6,7 +6,7 @@ struct FieldCheckSessionSetupView: View {
     @Environment(\.fieldCheckFeatureDependencies) private var fieldCheckDependencies
     private var setupRepository: any FieldCheckSessionSetupRepository { fieldCheckDependencies.sessionSetupRepository }
     private var pastureReferenceDataReader: any PastureReferenceDataReader { fieldCheckDependencies.pastureReferenceReader }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     @State private var model = FieldCheckSessionSetupViewModel()
     @State private var selectedPastureID: UUID?
@@ -31,7 +31,7 @@ struct FieldCheckSessionSetupView: View {
     }
 
     private var canStart: Bool {
-        dataAccessMode.allowsDataMutations && selectedPasture != nil && !isStartingSession
+        herdAuthorization.canMutate && selectedPasture != nil && !isStartingSession
     }
 
     private var startStatusText: String? {
@@ -39,7 +39,7 @@ struct FieldCheckSessionSetupView: View {
             return "Starting check…"
         }
 
-        if !dataAccessMode.allowsDataMutations {
+        if !herdAuthorization.canMutate {
             return "Recovery mode is read-only. New checks cannot be saved."
         }
 
@@ -210,7 +210,7 @@ struct FieldCheckSessionSetupView: View {
     }
 
     private func startSession() {
-        guard dataAccessMode.allowsDataMutations,
+        guard herdAuthorization.canMutate,
               !isStartingSession,
               let pastureID = selectedPasture?.id,
               let originatingHerdID = herdSelection.currentHerdID else {
