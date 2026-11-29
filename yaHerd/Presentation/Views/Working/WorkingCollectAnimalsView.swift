@@ -14,6 +14,7 @@ struct WorkingCollectAnimalsView: View {
     }
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let sessionID: UUID
 
@@ -196,7 +197,8 @@ struct WorkingCollectAnimalsView: View {
     }
 
     private func collectSelected() {
-        guard !isCollecting,
+        guard herdAuthorization.canUpdate,
+              !isCollecting,
               !isLoading,
               !selectedAnimalIDs.isEmpty,
               selectedAnimalIDs.isSubset(of: Set(availableAnimals.map(\.id))),
