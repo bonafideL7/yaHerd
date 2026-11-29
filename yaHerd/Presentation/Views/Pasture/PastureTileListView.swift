@@ -116,7 +116,7 @@ struct PastureTileListView: View {
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottomTrailing) {
-            if herdAuthorization.canMutate && !isManaging && !model.isDeletingPastures {
+            if herdAuthorization.canInsert && !isManaging && !model.isDeletingPastures {
                 PastureAddButton(onAddPasture: model.requestAddPasture)
                     .padding(.trailing, 24)
                     .padding(.bottom, 12)
@@ -134,7 +134,8 @@ struct PastureTileListView: View {
         ) {
             if let pasture = model.pasturePendingDeletion {
                 Button("Delete \(pasture.name)", role: .destructive) {
-                    guard let originatingHerdID = model.pendingDeletionHerdID,
+                    guard herdAuthorization.canDelete,
+                          let originatingHerdID = model.pendingDeletionHerdID,
                           let originatingSelectionRevision = model.pendingDeletionSelectionRevision else { return }
                     Task { @MainActor in
                         await model.deletePasture(
@@ -177,24 +178,27 @@ struct PastureTileListView: View {
         if !model.hasLoaded || !model.isCurrentHerdSelection {
             initialContentView
         } else if model.items.isEmpty {
-            PastureEmptyStateView(onAddPasture: model.requestAddPasture)
+            PastureEmptyStateView(onAddPasture: { if herdAuthorization.canInsert { model.requestAddPasture() } })
         } else if isManaging {
             PastureManageGrid(
                 items: model.items,
                 draggedPasture: draggedPasture,
                 onDelete: { pasture in
+                    guard herdAuthorization.canDelete else { return }
                     model.requestDelete(
                         pasture,
                         originatingSelectionRevision: originatingSelectionRevision
                     )
                 },
                 onBeginDrag: { pasture in
+                    guard herdAuthorization.canUpdate else { return }
                     model.beginDragging(
                         pasture,
                         originatingSelectionRevision: originatingSelectionRevision
                     )
                 },
                 onMove: { source, destination in
+                    guard herdAuthorization.canUpdate else { return }
                     withAnimation(.snappy) {
                         model.moveDraggedPasture(
                             from: source,
@@ -204,6 +208,7 @@ struct PastureTileListView: View {
                     }
                 },
                 onCommitMove: {
+                    guard herdAuthorization.canUpdate else { return }
                     model.commitDragOrder(
                         using: repository,
                         originatingSelectionRevision: originatingSelectionRevision
@@ -251,7 +256,7 @@ struct PastureTileListView: View {
     }
 
     private func toggleManageMode() {
-        guard herdAuthorization.canMutate || isManaging else { return }
+        guard herdAuthorization.canUpdate || isManaging else { return }
         withAnimation(.snappy) {
             isManaging.toggle()
         }
