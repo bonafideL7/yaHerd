@@ -63,6 +63,13 @@ struct MutationPublishingAnimalRepository: AnimalRepository {
         return result
     }
 
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.updateWithTags(id: id, input: input, tags: tags, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+        return result
+    }
+
     func delete(ids: [UUID]) throws {
         try writePolicy.validateCanWrite()
         try base.delete(ids: ids)
