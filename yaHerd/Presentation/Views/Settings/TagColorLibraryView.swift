@@ -35,6 +35,7 @@ struct TagColorSettingsMutationGuard {
 struct TagColorLibraryView: View {
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     @State private var showingAdd = false
     @State private var editingColor: TagColorSnapshot?
@@ -50,7 +51,7 @@ struct TagColorLibraryView: View {
             Section {
                 ForEach(tagColorLibrary.colors) { def in
                     Button {
-                        guard isCurrentSelection else { return }
+                        guard isCurrentSelection, herdAuthorization.canUpdate else { return }
                         editingColor = def
                     } label: {
                         HStack(spacing: 12) {
@@ -81,7 +82,7 @@ struct TagColorLibraryView: View {
                         }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        if !def.isDefault {
+                        if herdAuthorization.canUpdate && !def.isDefault {
                             Button {
                                 performMutation {
                                     _ = tagColorLibrary.setDefaultColor(id: def.id)
@@ -93,7 +94,7 @@ struct TagColorLibraryView: View {
                         }
                     }
                     .contextMenu {
-                        if !def.isDefault {
+                        if herdAuthorization.canUpdate && !def.isDefault {
                             Button {
                                 performMutation {
                                     _ = tagColorLibrary.setDefaultColor(id: def.id)
@@ -104,7 +105,7 @@ struct TagColorLibraryView: View {
                         }
 
                         Button {
-                            guard isCurrentSelection else { return }
+                            guard isCurrentSelection, herdAuthorization.canUpdate else { return }
                             editingColor = def
                         } label: {
                             Label("Edit Color", systemImage: "pencil")
@@ -138,7 +139,7 @@ struct TagColorLibraryView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        guard isCurrentSelection else { return }
+                        guard isCurrentSelection, herdAuthorization.canInsert else { return }
                         showingAdd = true
                     } label: {
                         Label("Add Color", systemImage: "plus")
@@ -177,6 +178,7 @@ struct TagColorLibraryView: View {
     }
 
     private func performMutation(_ mutation: () -> Void) {
+        guard herdAuthorization.canMutate else { return }
         _ = originatingSelection?.performIfCurrent(in: herdSelection, mutation)
     }
 }
