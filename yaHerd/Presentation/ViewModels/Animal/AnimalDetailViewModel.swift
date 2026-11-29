@@ -146,7 +146,8 @@ final class AnimalDetailViewModel {
                 animalID: animalID,
                 input: input,
                 desiredTags: draftTags,
-                defaultTagColorID: defaultTagColorID
+                defaultTagColorID: defaultTagColorID,
+                expected: current
             )
 
             detail = updated
