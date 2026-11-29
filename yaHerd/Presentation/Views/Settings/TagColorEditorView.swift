@@ -9,6 +9,7 @@ struct TagColorEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppNavigationState.self) private var navigation
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
     let existing: TagColorSnapshot?
@@ -81,6 +82,7 @@ struct TagColorEditorView: View {
                                 .accessibilityAddTraits(.isSelected)
                         } else {
                             Button {
+                                guard herdAuthorization.canUpdate else { return }
                                 guard let didSave = originatingSelection?.performIfCurrent(
                                     in: herdSelection,
                                     { tagColorLibrary.setDefaultColor(id: existing.id) }
@@ -96,7 +98,7 @@ struct TagColorEditorView: View {
                             } label: {
                                 Label("Set as Default Tag Color", systemImage: "checkmark.circle")
                             }
-                            .disabled(!isCurrentSelection)
+                            .disabled(!isCurrentSelection || !herdAuthorization.canUpdate)
                         }
                     } footer: {
                         Text("New tags use the default color unless another color is selected.")
@@ -110,6 +112,10 @@ struct TagColorEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     ToolbarSaveButton {
+                        guard (existing == nil ? herdAuthorization.canInsert : herdAuthorization.canUpdate) else {
+                            saveErrorMessage = "This Herd is read-only. Your draft has not been discarded."
+                            return
+                        }
                         guard isCurrentSelection else {
                             saveErrorMessage = staleSelectionMessage
                             return
@@ -162,7 +168,7 @@ struct TagColorEditorView: View {
                             dismiss()
                         }
                     }
-                    .disabled(!isCurrentSelection || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!isCurrentSelection || !(existing == nil ? herdAuthorization.canInsert : herdAuthorization.canUpdate) || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .alert(
