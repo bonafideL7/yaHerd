@@ -310,6 +310,7 @@ private struct RunningAppView: View {
     @StateObject private var recoveryModeController: RecoveryModeController
     @State private var storageActivity: StorageActivityController
     @State private var herdSharing: HerdSharingController
+    @State private var herdAuthorization: SelectedHerdAuthorizationController
     private var herdDirectory: HerdDirectoryController { runtime.herdDirectory }
 
     private let runtime: AppRuntime
@@ -323,6 +324,9 @@ private struct RunningAppView: View {
         self.applicationSettings = applicationSettings
         self._storageActivity = State(initialValue: StorageActivityController(assembly: runtime.persistenceLifetime))
         self._herdSharing = State(initialValue: HerdSharingController(assembly: runtime.persistenceLifetime))
+        self._herdAuthorization = State(initialValue: SelectedHerdAuthorizationController(
+            assembly: runtime.persistenceLifetime, dataAccessMode: runtime.dataAccessMode
+        ))
         self._tagColorLibrary = StateObject(
             wrappedValue: TagColorLibraryStore(
                 repository: runtime.dependencies.tagColorRepository
@@ -361,6 +365,7 @@ private struct RunningAppView: View {
             .environment(herdDirectory)
             .environment(storageActivity)
             .environment(herdSharing)
+            .environment(herdAuthorization)
             .environmentObject(tagColorLibrary)
             .environment(\.appDataAccessMode, runtime.dataAccessMode)
             .environment(
@@ -393,17 +398,21 @@ private struct RunningAppView: View {
                 reconcileInvitations()
             }
             .onChange(of: herdDirectory.herds) { _, _ in
+                herdAuthorization.refresh()
                 reconcileInvitations()
             }
             .onChange(of: storageActivity.snapshot.cloud?.accessState) { _, state in
+                herdAuthorization.refresh()
                 if state?.blocksHerdAccess == true { invitations.clearAvailability() }
             }
             .onChange(of: runtime.dependencies.applicationMutationCenter.currentSequence) { _, _ in
+                herdAuthorization.refresh()
                 guard !runtime.dataAccessMode.isRecoveryMode,
                       runtime.herdSelection.currentHerdID != nil else { return }
                 tagColorLibrary.refresh()
             }
             .onChange(of: runtime.herdSelection.selectionRevision) { _, _ in
+                herdAuthorization.refresh()
                 tagColorLibrary.resetForHerdChange()
             }
             .onReceive(
@@ -431,16 +440,19 @@ private struct RunningAppView: View {
                 ).receive(on: DispatchQueue.main)
             ) { _ in
                 storageActivity.refresh()
+                herdAuthorization.refresh()
                 reconcileInvitations()
             }
             .task {
                 storageActivity.refresh()
+                herdAuthorization.refresh()
                 guard !runtime.dataAccessMode.isRecoveryMode else { return }
                 herdDirectory.refresh(reportErrors: false)
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     storageActivity.refresh()
+                    herdAuthorization.refresh()
                     if !runtime.dataAccessMode.isRecoveryMode {
                         herdDirectory.refresh(reportErrors: false)
                         runtime.remoteHistory?.requestProcessing()
