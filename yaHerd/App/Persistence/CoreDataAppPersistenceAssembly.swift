@@ -84,6 +84,7 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         let herdID = try await CoreDataAppHerdBootstrapper.resolveOrCreateCurrentHerdID(
             assembly: assembly
         )
+        assembly.contextFactory.disableRecoveryWrites()
         return CoreDataAppPersistenceAssembly(
             assembly: assembly,
             currentHerdID: herdID
