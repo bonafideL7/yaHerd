@@ -428,8 +428,8 @@ final class FieldCheckSessionDetailViewModel {
         input: FieldCheckFindingInput,
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
-    ) async {
-        _ = await performOrderedMutation(mayContinue: mayContinue) {
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.addFinding(sessionID: sessionID, input: input)
                 guard mayContinue() else { return false }
@@ -449,8 +449,8 @@ final class FieldCheckSessionDetailViewModel {
         input: FieldCheckFindingInput,
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
-    ) async {
-        _ = await performOrderedMutation(mayContinue: mayContinue) {
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.updateFinding(
                     sessionID: sessionID,
@@ -829,8 +829,8 @@ final class FieldCheckAnimalDetailViewModel {
         animalRepository: any AnimalDetailRepository,
         fieldCheckRepository: any FieldCheckAnimalDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
-    ) async {
-        _ = await performOrderedMutation(mayContinue: mayContinue) {
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.addFinding(
                     sessionID: sessionID,
@@ -860,8 +860,8 @@ final class FieldCheckAnimalDetailViewModel {
         animalRepository: any AnimalDetailRepository,
         fieldCheckRepository: any FieldCheckAnimalDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
-    ) async {
-        _ = await performOrderedMutation(mayContinue: mayContinue) {
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.updateFinding(
                     sessionID: sessionID,
