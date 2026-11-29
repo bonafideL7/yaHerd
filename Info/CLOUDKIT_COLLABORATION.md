@@ -13,7 +13,7 @@ Read the repository-root AGENTS.md first. This document is the single approved C
 
 A person can own one or more Herds, select a Herd, maintain its complete records offline, and synchronize those records between devices on the same Apple Account. A Herd owner can invite another Apple Account into a Herd. Authorized participants can view and edit the same Herd, including animals, tag and status reference data, pastures and pasture groups, animal movements, health/pregnancy history, field checks, treatment templates, working sessions and their related records. Participants see changes from other devices after CloudKit synchronization. A person can own some Herds and participate in others; only one Herd is active in the main application UI at any instant.
 
-Use invitation-based sharing by default. The owner controls invitations and participant access. Native CloudKit share access must support read-only and read/write participants; the share owner manages participants and sharing. A participant can leave a shared Herd. An owner can revoke access. Do not confuse leaving, revoking, stopping sharing, and deleting a Herd. These have different data consequences.
+Use invitation-based sharing by default. The owner controls invitations and participant access. All invited participants have read/write access to Herd records; the share owner manages participants and sharing. Do not offer read-only invitations. Native permission restrictions must still be honored when reported by CloudKit. A participant can leave a shared Herd. An owner can revoke access. Do not confuse leaving, revoking, stopping sharing, and deleting a Herd. These have different data consequences.
 
 Local work must not require a network connection. Persist successful local transactions immediately and synchronize when CloudKit can do so. The application must not promise immediate cross-device delivery, server-global transaction atomicity, or globally serialized offline edits. Show meaningful states for local save, cloud activity, account/permission problems, and recoverable conflicts. A successful local Core Data save is NOT proof of successful CloudKit export or import on another person's device.
 
@@ -24,7 +24,7 @@ Existing development installations must retain their current-model local data, s
 - Sharing boundary: one entire Herd and its owned data graph. No independent animal-level or pasture-level shares.
 - Persistence: Core Data with NSPersistentCloudKitContainer, using private and shared CloudKit database scopes and corresponding local stores.
 - Herd ownership: the share creator/owner remains owner. Ownership transfer is not part of the initial feature.
-- Permissions: native read-only/read-write share permissions; no farm-specific server-enforced roles or custom role engine.
+- Permissions: owner and collaborating participant, with native read/write invitations only; no farm-specific server-enforced roles or custom role engine.
 - Herd UI: multiple accessible Herds with one selected Herd. Keep the existing feature navigation patterns.
 - Settings: device-only personal UI preferences remain local unless a concrete Herd-owned setting must be shared. Herd tag colors and other modeled Herd records synchronize.
 - No SwiftData return, schema migration system (automatic or custom), Core Data model-version scaffolding, dual-write conversion, custom sync server, custom CloudKit record replication engine, or unrelated architectural rewrite. Core Data must not silently migrate obsolete development schemas. Preserve current-model records when CloudKit is enabled.
@@ -162,13 +162,13 @@ The stages below form an implementation order, not a status matrix. Maintain a s
 
 1. Expose a persistence-neutral capability/authorization interface for the selected Herd. Resolve owner/participant role and record update/delete capabilities with appropriate CloudKit-backed APIs; account for temporary unknown/unavailable state.
 2. Enforce authorization at every mutation boundary, including direct repository saves and bulk actions, not only toolbar visibility.
-3. Disable/limit inline editing, context menus, swipe actions, add/edit/delete dialogs, animal move/archive/restore, field checks, health entries, working session completion, tag-color changes and other writes for read-only participants.
+3. Disable/limit inline editing, context menus, swipe actions, add/edit/delete dialogs, animal move/archive/restore, field checks, health entries, working session completion, tag-color changes and other writes when access is revoked, restricted by CloudKit, or otherwise unavailable.
 4. Revalidate permission before commit. Avoid trusting an editor-open-time permission when revocation may have occurred.
 5. Maintain local recovery-mode write restrictions independently of Herd sharing authorization.
 6. Handle offline participants and permissions that cannot currently be refreshed honestly. CloudKit remains server-authoritative; never claim guaranteed immediate enforcement of a just-revoked remote permission while a device is offline.
 7. Preserve unsaved user input where feasible when access changes; offer specific non-destructive feedback.
 
-**Accept when:** Owner and read/write participant can perform allowed operations; viewer cannot write via ANY primary or alternate app path; revoked users cannot successfully upload new authorized changes after server revocation; UI states are accurate.
+**Accept when:** Owner and collaborating participant can perform allowed operations; no read-only invitation option is offered; native permission denial prevents writes via primary and alternate app paths; revoked users cannot successfully upload new authorized changes after server revocation; UI states are accurate.
 
 **Review focus:** Hidden mutations, stale authorization, misleading offline guarantees, security/privacy leakage, save-vs-cloud-permission errors.
 
@@ -199,7 +199,7 @@ The stages below form an implementation order, not a status matrix. Maintain a s
 4. Preserve current read-only recovery and useful diagnostic export without unintentionally exporting private shared records or silently replacing the working database.
 5. Initialize and inspect the CloudKit DEVELOPMENT schema only with intentional developer workflows. Review schema implications before deployment; never perform schema initialization on normal production launch.
 6. Deploy verified schema to CloudKit PRODUCTION and validate TestFlight against production behavior. Plan schema evolution carefully because existing production fields/types cannot be casually removed.
-7. Execute the detailed Section 5 manual test cases across two different Apple Accounts and, if available, a second device on the owner's Account. Exercise offline work, cold-launch invitation acceptance, read-only access, revocation, multiple Herds, concurrent edits, pending import, adoption of current-model local data, account change, deletion, relaunch and interrupted sync.
+7. Execute the detailed Section 5 manual test cases across two different Apple Accounts and, if available, a second device on the owner's Account. Exercise offline work, cold-launch invitation acceptance, full participant editing, revocation, multiple Herds, concurrent edits, pending import, adoption of current-model local data, account change, deletion, relaunch and interrupted sync.
 8. Inspect production logs/status for persistent errors, stalled export/import, unnecessary refresh and crashes. Describe unverified cases as limitations rather than declaring coverage.
 9. Perform the final security and user-data audit before production release.
 
@@ -211,7 +211,7 @@ This is a behavior and release verification plan for ChatGPT to follow during im
 
 ### 5.1 Test environment, fixtures, and evidence
 
-- **Physical devices:** A = an owner's iPhone signed into Apple Account A; A2 = another device on Account A for same-account sync (recommended); B = iPhone on different Apple Account B with read/write access; C = third Apple Account with read-only access where available. Two physical devices on different accounts are the minimum for real cross-account sharing verification; if A2 or C is unavailable, explicitly mark dependent coverage as not executed rather than asserting it.
+- **Physical devices:** A = an owner's iPhone signed into Apple Account A; A2 = another device on Account A for same-account sync (recommended); B = iPhone on different Apple Account B with read/write access. Two physical devices on different accounts are the minimum for real cross-account sharing verification; if A2 is unavailable, explicitly mark dependent coverage as not executed rather than asserting it.
 - **Cloud environments:** Use an intentionally initialized/inspected CloudKit **development** schema for engineering scenarios. Use a separately deployed CloudKit **production** schema and TestFlight build for final acceptance. Never initialize production schema from normal app startup.
 - **Existing-data fixture:** Preserve a genuine local-only build's SQLite/Core Data store and a separate restorable copy. Capture Herd IDs, per-entity counts and representative stable UUIDs, active/archived state, parentage, tag/status colors, pastures/groups, movement/health/pregnancy history, field checks and findings, treatment templates, working sessions and child records. The baseline model contains 18 entities; inspect current main and cover every entity that actually exists when testing. Preserve negative/empty cases separately.
 - **Multiple-Herd fixture:** Include two owned Herds and at least one Herd shared by another Account. Give them distinct, recognizable content so wrong-Herd reads are evident.
@@ -265,9 +265,9 @@ This is a behavior and release verification plan for ChatGPT to follow during im
 
 **S06 — Bidirectional read/write collaboration.** Setup: B invited as editor. Steps: B edits pasture/moves animal; A records treatment/field check; B modifies working session. **Pass:** Changes are locally atomic, use appropriate stores and converge with correct relationships/history.
 
-**S07 — Read-only access through every editing path.** Setup: B or C as read-only participant. Steps: Attempt inline/full editing, swipe/context-menu archive/delete/restore, bulk edits, tags, pastures, animal movements, health additions, field checks, templates and working-session actions. **Pass:** UI does not offer unauthorized actions, and repository commit paths reject bypasses; reads still work.
+**S07 — Full participant editing and invitation policy.** Setup: A invites B through native sharing. Steps: Verify only private read/write sharing is offered. As B, exercise inline/full editing, swipe/context-menu archive/delete/restore, bulk edits, tags, pastures, animal movements, health additions, field checks, templates and working-session actions. **Pass:** B can edit Herd records without owner-only sharing privileges. An externally restricted invitation is rejected; native permission denials remain enforced at commit boundaries.
 
-**S08 — Permission downgrade with open editor.** Setup: B editing while A changes B from writer to viewer. Steps: B attempts save after permission update and after reconnection if offline. **Pass:** Server-rejected/unauthorized writes do not become authorized cloud state, app preserves a recoverable draft where feasible, and messaging acknowledges offline revocation timing.
+**S08 — Access revocation with open editor.** Setup: B editing while A removes B from the share. Steps: B attempts save after permission update and after reconnection if offline. **Pass:** Server-rejected/unauthorized writes do not become authorized cloud state, app preserves a recoverable draft where feasible, and messaging acknowledges offline revocation timing.
 
 **S09 — Revoke, leave and stop sharing separately.** Setup: Owned Herd shared with B; additional safe fixture Herd. Steps: A revokes B, B leaves different share, A stops another share. **Pass:** Distinct intended consequences, proper selection fallback, owner data and unrelated Herds not deleted.
 
@@ -357,7 +357,7 @@ Check specifically:
 - Every relevant read and write correctly resolves Herd and owning store, including background and direct synchronous saves.
 - The share root and all intended child records are included; invitations and participants follow actual native CloudKit lifecycle and permissions.
 - There are no cross-Herd/cross-store links, duplicate roots or silently omitted child records.
-- Read-only restrictions are enforced at commit paths; revocation and account switches do not expose/upload unauthorized data.
+- Native permission and recovery restrictions are enforced at commit paths; revocation and account switches do not expose/upload unauthorized data.
 - Remote changes update the mutation stream, feature lists, details, navigation and active workflows; history tokens and retries are safe.
 - Partial import does not crash strict projections or masquerade as permanent data corruption.
 - Concurrent offline editing cannot silently violate critical domain rules; conflict recovery avoids invented identities and infinite writes.
@@ -373,7 +373,7 @@ Conclude with implementation-stage satisfaction, concrete verified defects, buil
 Do NOT claim production completion until:
 - Current-model stores open safely and retain UUIDs and historical relationships when CloudKit is enabled, with no schema migration or version-selection infrastructure.
 - Private/shared store placement and all production read/write paths have been audited.
-- Multi-Herd selection, invitations, owner/editor/viewer permissions and revocation work.
+- Multi-Herd selection, invitations, owner/participant permissions and revocation work.
 - Remote changes are visible without relaunch and navigation remains correctly scoped.
 - Offline conflicts, partial imports and destructive workflows have explainable/recoverable outcomes.
 - Apple Account changes preserve privacy and prohibit unintended cross-account upload.
