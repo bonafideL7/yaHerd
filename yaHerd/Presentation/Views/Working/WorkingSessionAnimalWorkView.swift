@@ -3,7 +3,7 @@ import SwiftUI
 struct WorkingSessionAnimalWorkView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.workingSessionFeatureDependencies) var workingDependencies
-    @Environment(\.appDataAccessMode) var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @EnvironmentObject var tagColorLibrary: TagColorLibraryStore
 
@@ -87,7 +87,7 @@ struct WorkingSessionAnimalWorkView: View {
 
     var allowsEditing: Bool {
         isPresentingCurrentHerd
-            && dataAccessMode.allowsDataMutations
+            && herdAuthorization.canMutate
             && !isSessionLocked
             && !isMutatingWork
             && !remoteDraftChanged
