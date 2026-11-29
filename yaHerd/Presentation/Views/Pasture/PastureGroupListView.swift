@@ -3,6 +3,7 @@ import SwiftUI
 struct PastureGroupListView: View {
     @Environment(\.pastureFeatureDependencies) private var pastureDependencies
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     private var repository: any PastureGroupListRepository { pastureDependencies.groupListRepository }
     @State private var model = PastureGroupListViewModel()
 
@@ -45,6 +46,7 @@ struct PastureGroupListView: View {
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button("Delete", role: .destructive) {
+                                guard herdAuthorization.canDelete else { return }
                                 model.requestDelete(
                                     group,
                                     originatingHerdID: rowOrigin.herdID,
@@ -62,7 +64,10 @@ struct PastureGroupListView: View {
         .navigationTitle("Pasture Groups")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button(action: model.requestAddGroup) {
+                Button {
+                    guard herdAuthorization.canInsert else { return }
+                    model.requestAddGroup()
+                } label: {
                     Image(systemName: "plus")
                 }
                 .accessibilityLabel("Add Pasture Group")
@@ -82,10 +87,12 @@ struct PastureGroupListView: View {
         ) {
             if let group = model.groupPendingDeletion {
                 Button("Delete \(group.name)", role: .destructive) {
+                    guard herdAuthorization.canDelete else { return }
                     model.deleteGroup(
                         id: group.id, using: repository, selection: herdSelection
                     )
                 }
+                .disabled(!herdAuthorization.canDelete)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
