@@ -47,8 +47,6 @@ enum CoreDataPersistenceError: LocalizedError, Equatable {
             return "Changes are disabled while the Core Data store is read-only."
         case .herdWriteNotAuthorized(let role):
             switch role {
-            case .viewer:
-                return "You have read-only access to this Herd. No changes were saved."
             case .revoked:
                 return "Your access to this Herd was removed. No changes were saved."
             default:
