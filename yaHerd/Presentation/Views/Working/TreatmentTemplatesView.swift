@@ -72,7 +72,7 @@ struct TreatmentTemplatesView: View {
                         }
                     }
                     .deleteDisabled(
-                        !herdAuthorization.canMutate ||
+                        !herdAuthorization.canDelete ||
                         herdIdentity?.isCurrent(in: herdSelection) != true
                     )
                 }
@@ -83,7 +83,8 @@ struct TreatmentTemplatesView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    guard let identity = herdIdentity, identity.isCurrent(in: herdSelection) else { return }
+                    guard herdAuthorization.canInsert,
+                          let identity = herdIdentity, identity.isCurrent(in: herdSelection) else { return }
                     pendingAddHerdIdentity = identity
                     showingAdd = true
                 } label: {
@@ -134,7 +135,8 @@ struct TreatmentTemplatesView: View {
     }
 
     private func delete(at offsets: IndexSet) {
-        guard herdIdentity?.isCurrent(in: herdSelection) == true,
+        guard herdAuthorization.canDelete,
+              herdIdentity?.isCurrent(in: herdSelection) == true,
               viewModel.hasLoaded,
               viewModel.errorMessage == nil else { return }
         do {
