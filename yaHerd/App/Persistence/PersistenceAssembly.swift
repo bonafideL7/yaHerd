@@ -43,6 +43,17 @@ final class SelectedHerdAuthorizationController {
     var canDelete: Bool { dataAccessMode.allowsDataMutations && authorization.canDelete }
     var canMutate: Bool { canInsert || canUpdate || canDelete }
 
+    var writeRestrictionMessage: String? {
+        guard !canMutate else { return nil }
+        if dataAccessMode.isRecoveryMode { return "Storage recovery mode is read-only." }
+        switch authorization.role {
+        case .viewer: return "Your access to this Herd is read-only."
+        case .revoked: return "Your access to this Herd was removed."
+        case .unavailable: return "Write permission for this Herd is unavailable."
+        case .owner, .editor: return "This Herd cannot currently be edited."
+        }
+    }
+
     func refresh() {
         let latest = dataAccessMode.allowsDataMutations
             ? assembly.selectedHerdAuthorization(recordIdentity: nil)
