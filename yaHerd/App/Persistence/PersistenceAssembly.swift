@@ -21,6 +21,38 @@ protocol PersistenceAssembly {
     ) -> AppDependencies
 }
 
+/// Local selected-Herd permissions for presentation. Persistence checks each commit separately.
+@MainActor
+@Observable
+final class SelectedHerdAuthorizationController {
+    private(set) var authorization: HerdAuthorization
+
+    @ObservationIgnored private let assembly: any PersistenceAssembly
+    @ObservationIgnored private let dataAccessMode: AppDataAccessMode
+
+    init(assembly: any PersistenceAssembly, dataAccessMode: AppDataAccessMode) {
+        self.assembly = assembly
+        self.dataAccessMode = dataAccessMode
+        authorization = dataAccessMode.allowsDataMutations
+            ? assembly.selectedHerdAuthorization(recordIdentity: nil)
+            : .denied()
+    }
+
+    var canInsert: Bool { dataAccessMode.allowsDataMutations && authorization.canInsert }
+    var canUpdate: Bool { dataAccessMode.allowsDataMutations && authorization.canUpdate }
+    var canDelete: Bool { dataAccessMode.allowsDataMutations && authorization.canDelete }
+    var canMutate: Bool { canInsert || canUpdate || canDelete }
+
+    func refresh() {
+        let latest = dataAccessMode.allowsDataMutations
+            ? assembly.selectedHerdAuthorization(recordIdentity: nil)
+            : .denied()
+        if authorization != latest {
+            authorization = latest
+        }
+    }
+}
+
 /// One observable application service supplies storage status to Settings and
 /// the Herd chooser. Its snapshot contains no repository or transport objects.
 @MainActor
