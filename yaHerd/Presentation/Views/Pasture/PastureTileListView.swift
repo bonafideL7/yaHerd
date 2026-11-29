@@ -158,6 +158,9 @@ struct PastureTileListView: View {
                 Text("Historical pasture checks will remain available under Archived Pastures.")
             }
         }
+        .onChange(of: herdAuthorization.authorization) { _, _ in
+            if !herdAuthorization.canUpdate { isManaging = false }
+        }
         .task(id: herdSelection.selectionRevision) {
             model.configure(selection: herdSelection)
             await model.observe(
