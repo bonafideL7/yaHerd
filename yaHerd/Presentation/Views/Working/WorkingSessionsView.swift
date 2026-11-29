@@ -121,7 +121,7 @@ struct WorkingSessionsView: View {
                                 originatingSelectionRevision: originatingSelectionRevision
                             )
                         }
-                        .deleteDisabled(dataAccessMode.isRecoveryMode || isDeletingSession)
+                        .deleteDisabled(!herdAuthorization.canDelete || isDeletingSession)
                     }
                 }
 
@@ -158,7 +158,7 @@ struct WorkingSessionsView: View {
                     Image(systemName: "plus")
                 }
                 .disabled(
-                    !herdAuthorization.canMutate
+                    !herdAuthorization.canDelete
                     || isDeletingSession
                     || !viewModel.isCurrentHerdSelection
                     || !viewModel.hasLoaded
@@ -227,6 +227,7 @@ struct WorkingSessionsView: View {
         originatingSelectionRevision: UInt64
     ) {
         guard !isDeletingSession,
+              herdAuthorization.canDelete,
               let originatingHerdID,
               let index = offsets.first,
               index < list.count else {
@@ -244,7 +245,7 @@ struct WorkingSessionsView: View {
 
     private func deleteSession(_ pending: PendingWorkingSessionDeletion) {
         guard !isDeletingSession,
-              herdAuthorization.canMutate,
+              herdAuthorization.canDelete,
               pending.isCurrent(in: herdSelection) else {
             pendingDeletion = nil
             return
