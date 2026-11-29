@@ -39,12 +39,12 @@ struct FieldCheckSessionSetupView: View {
             return "Starting check…"
         }
 
-        if !herdAuthorization.canMutate {
-            return "Recovery mode is read-only. New checks cannot be saved."
-        }
-
         if herdSelection.currentHerdID == nil {
             return "Select a Herd to start a check."
+        }
+
+        if let restriction = herdAuthorization.writeRestrictionMessage {
+            return "\(restriction) New checks cannot be saved."
         }
 
         if model.pastureLoadErrorMessage != nil {
