@@ -175,6 +175,15 @@ actor CoreDataPersistentHistoryConsumer {
                     guard try contextFactory.historyStores().contains(store) else {
                         throw CoreDataHistoryError.storeChanged
                     }
+                    // Inspection is diagnostic, not a publication or repair gate.
+                    // Missing links can still arrive in a later import.
+                    do {
+                        try await inspectImportedIntegrity(store)
+                    } catch {
+                        Self.logFailure(error, storeID: store.identifier)
+                    }
+                    try Task.checkCancellation()
+                    try contextFactory.validateHerdAccess()
                     guard await publish(PersistentHistoryChanges(
                         storeID: store.identifier, entityNames: [], requiresFullRefresh: true
                     )) else {
@@ -192,6 +201,76 @@ actor CoreDataPersistentHistoryConsumer {
             }
         }
         return success
+    }
+
+    /// Inspect a drained store after a successful import without changing records.
+    /// Counts describe the current local graph, not a global consistency guarantee.
+    private func inspectImportedIntegrity(_ store: CoreDataHistoryStore) async throws {
+        try contextFactory.validateHerdAccess()
+        let context = contextFactory.makeReadContext()
+        let counts = try await context.perform {
+            guard let coordinator = context.persistentStoreCoordinator,
+                  let persistentStore = coordinator.persistentStores.first(where: {
+                      $0.identifier == store.identifier && $0.url == store.url
+                  }) else {
+                throw CoreDataHistoryError.storeChanged
+            }
+
+            var incomplete = 0
+            var duplicates = 0
+            var foreignLinks = 0
+            var primaryConflicts = 0
+            for entity in coordinator.managedObjectModel.entities {
+                guard let name = entity.name,
+                      entity.attributesByName["id"] != nil else { continue }
+                let request = NSFetchRequest<NSManagedObject>(entityName: name)
+                request.affectedStores = [persistentStore]
+                request.fetchBatchSize = 128
+                let records = try context.fetch(request)
+                var identities: [NSManagedObjectID: Set<UUID>] = [:]
+                for record in records {
+                    try Task.checkCancellation()
+                    let root = (record as? CDHerd) ?? (record as? any CoreDataHerdOwnedManagedObject)?.herd
+                    guard let root, let id = record.value(forKey: "id") as? UUID else {
+                        incomplete += 1
+                        continue
+                    }
+                    if !identities[root.objectID, default: []].insert(id).inserted {
+                        duplicates += 1
+                    }
+                    for relationship in entity.relationshipsByName.values where !relationship.isToMany {
+                        guard let target = record.value(forKey: relationship.name) as? NSManagedObject else {
+                            continue
+                        }
+                        let targetRoot = (target as? CDHerd) ?? (target as? any CoreDataHerdOwnedManagedObject)?.herd
+                        if target.objectID.persistentStore !== persistentStore ||
+                            (targetRoot != nil && targetRoot?.objectID != root.objectID) {
+                            foreignLinks += 1
+                        } else if targetRoot == nil {
+                            incomplete += 1
+                        }
+                    }
+                    if let animal = record as? CDAnimal {
+                        let tags = (animal.tags?.allObjects as? [CDAnimalTag]) ?? []
+                        let active = tags.filter(\.isActive)
+                        if (!active.isEmpty && active.filter(\.isPrimary).count != 1) ||
+                            tags.contains(where: { !$0.isActive && $0.isPrimary }) {
+                            primaryConflicts += 1
+                        }
+                    }
+                }
+            }
+            return (incomplete, duplicates, foreignLinks, primaryConflicts)
+        }
+        try contextFactory.validateHerdAccess()
+        guard try contextFactory.historyStores().contains(store) else {
+            throw CoreDataHistoryError.storeChanged
+        }
+        if counts.0 + counts.1 + counts.2 + counts.3 > 0 {
+            ReliabilityLog.persistence.warning(
+                "operation=import-integrity incomplete=\(counts.0) duplicateIDs=\(counts.1) foreignLinks=\(counts.2) primaryConflicts=\(counts.3)"
+            )
+        }
     }
 
     private func consume(
