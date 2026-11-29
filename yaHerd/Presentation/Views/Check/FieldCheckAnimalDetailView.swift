@@ -5,7 +5,7 @@ struct FieldCheckAnimalDetailView: View {
     private var animalRepository: any AnimalDetailRepository { fieldCheckDependencies.animalRepository }
     private var fieldCheckRepository: any FieldCheckAnimalDetailRepository { fieldCheckDependencies.animalDetailRepository }
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
 
     @State private var model = FieldCheckAnimalDetailViewModel()
@@ -38,7 +38,7 @@ struct FieldCheckAnimalDetailView: View {
     }
 
     private var isSessionEditable: Bool {
-        dataAccessMode.allowsDataMutations
+        herdAuthorization.canMutate
             && isPresentingOriginatingHerd
             && model.sessionDetail?.isCompleted == false
             && model.sessionDetail?.isPastureArchived == false
