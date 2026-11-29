@@ -148,6 +148,7 @@ struct PastureTileListView: View {
                         )
                     }
                 }
+                .disabled(!herdAuthorization.canDelete)
             }
 
             Button("Cancel", role: .cancel) {}
