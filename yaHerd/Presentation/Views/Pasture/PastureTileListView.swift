@@ -4,7 +4,7 @@ struct PastureTileListView: View {
     @Environment(\.pastureFeatureDependencies) private var pastureDependencies
     private var repository: any PastureListManagingRepository { pastureDependencies.listRepository }
     private var deletionCommand: any PastureDeletionPerforming { pastureDependencies.deletionCommand }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
 
     private let model: PastureTileListViewModel
@@ -116,7 +116,7 @@ struct PastureTileListView: View {
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottomTrailing) {
-            if dataAccessMode.allowsDataMutations && !isManaging && !model.isDeletingPastures {
+            if herdAuthorization.canMutate && !isManaging && !model.isDeletingPastures {
                 PastureAddButton(onAddPasture: model.requestAddPasture)
                     .padding(.trailing, 24)
                     .padding(.bottom, 12)
@@ -251,7 +251,7 @@ struct PastureTileListView: View {
     }
 
     private func toggleManageMode() {
-        guard dataAccessMode.allowsDataMutations || isManaging else { return }
+        guard herdAuthorization.canMutate || isManaging else { return }
         withAnimation(.snappy) {
             isManaging.toggle()
         }
