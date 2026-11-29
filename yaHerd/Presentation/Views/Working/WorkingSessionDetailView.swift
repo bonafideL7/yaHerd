@@ -7,7 +7,7 @@ import SwiftUI
 
 struct WorkingSessionDetailView: View {
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
@@ -112,7 +112,7 @@ struct WorkingSessionDetailView: View {
             if isViewingOriginatingHerd,
                let session = viewModel.session,
                session.status == .active,
-               dataAccessMode.allowsDataMutations,
+               herdAuthorization.canMutate,
                !isMutatingSession {
                 WorkingSessionFloatingActionMenu(
                     canAddAnimals: session.isSourcePastureAvailable && session.sourcePastureID != nil,
@@ -167,7 +167,7 @@ struct WorkingSessionDetailView: View {
             Button("Reopen Session") {
                 reopenSession()
             }
-            .disabled(!dataAccessMode.allowsDataMutations || isMutatingSession || !isViewingOriginatingHerd)
+            .disabled(!herdAuthorization.canMutate || isMutatingSession || !isViewingOriginatingHerd)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The session will become editable again. Animals remain in their current pastures and are not automatically returned to the working pen.")
@@ -376,7 +376,7 @@ struct WorkingSessionDetailView: View {
                 description: Text("Add animals to this working session to begin recording work.")
             )
 
-            if dataAccessMode.allowsDataMutations {
+            if herdAuthorization.canMutate {
                 Button {
                     showingAddAnimals = true
                 } label: {
@@ -438,7 +438,7 @@ struct WorkingSessionDetailView: View {
                 } label: {
                     Label("Reopen Session", systemImage: "lock.open")
                 }
-                .disabled(!dataAccessMode.allowsDataMutations || isMutatingSession || !isViewingOriginatingHerd)
+                .disabled(!herdAuthorization.canMutate || isMutatingSession || !isViewingOriginatingHerd)
             }
         }
 
