@@ -22,7 +22,7 @@ struct PendingWorkingSessionDeletion {
 struct WorkingSessionsView: View {
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
     private var repository: any WorkingSessionsRepository { workingDependencies.sessionsRepository }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @StateObject private var viewModel: WorkingSessionsViewModel
 
@@ -158,7 +158,7 @@ struct WorkingSessionsView: View {
                     Image(systemName: "plus")
                 }
                 .disabled(
-                    !dataAccessMode.allowsDataMutations
+                    !herdAuthorization.canMutate
                     || isDeletingSession
                     || !viewModel.isCurrentHerdSelection
                     || !viewModel.hasLoaded
@@ -178,7 +178,7 @@ struct WorkingSessionsView: View {
         ) { pending in
             Button("Delete", role: .destructive) { deleteSession(pending) }
                 .disabled(
-                    !dataAccessMode.allowsDataMutations
+                    !herdAuthorization.canMutate
                     || isDeletingSession
                     || !pending.isCurrent(in: herdSelection)
                 )
@@ -244,7 +244,7 @@ struct WorkingSessionsView: View {
 
     private func deleteSession(_ pending: PendingWorkingSessionDeletion) {
         guard !isDeletingSession,
-              dataAccessMode.allowsDataMutations,
+              herdAuthorization.canMutate,
               pending.isCurrent(in: herdSelection) else {
             pendingDeletion = nil
             return
