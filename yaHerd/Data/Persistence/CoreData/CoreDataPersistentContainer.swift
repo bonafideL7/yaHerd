@@ -1215,8 +1215,34 @@ final class CoreDataPersistentContainer {
             case .readWrite: role = .editor
             default: return .denied()
             }
-            guard let recordShare = try? mirrored.fetchShares(matching: [recordID])[recordID],
-                  recordShare.recordID == share.recordID else { return .denied() }
+            // Both callers verify the child's Herd relationship and store
+            // before entering this adapter. A locally saved child may not yet
+            // have a CloudKit record or share association, including after
+            // relaunch while offline. A failed lookup is not that condition.
+            do {
+                let recordShare = try mirrored.fetchShares(matching: [recordID])[recordID]
+                let recordZone = mirrored.recordIDs(for: [recordID])[recordID]?.zoneID
+                if let recordShare, recordShare.recordID != share.recordID {
+                    return .denied()
+                }
+                if let recordZone, recordZone != share.recordID.zoneID {
+                    return .denied()
+                }
+                if recordShare == nil {
+                    guard recordID != rootID, recordZone == nil else { return .denied() }
+                    // No cloud identity exists yet. Inherit the verified
+                    // root's cached write authorization for this local child.
+                    // Once a cloud identity exists, require its own metadata
+                    // and native capabilities instead of using this fallback.
+                    let canWrite = mirrored.canModifyManagedObjects(in: store) &&
+                        mirrored.canUpdateRecord(forManagedObjectWith: rootID)
+                    return HerdAuthorization(
+                        role: role, canInsert: canWrite, canUpdate: canWrite, canDelete: canWrite
+                    )
+                }
+            } catch {
+                return .denied()
+            }
         default: return .denied()
         }
         return HerdAuthorization(
