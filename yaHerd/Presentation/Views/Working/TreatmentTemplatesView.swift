@@ -10,7 +10,7 @@ struct TreatmentTemplatesView: View {
     private var repository: any WorkingTreatmentTemplatesRepository {
         workingDependencies.treatmentTemplatesRepository
     }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @StateObject private var viewModel = WorkingTreatmentTemplatesViewModel(
         repository: EmptyWorkingRepository()
@@ -72,7 +72,7 @@ struct TreatmentTemplatesView: View {
                         }
                     }
                     .deleteDisabled(
-                        !dataAccessMode.allowsDataMutations ||
+                        !herdAuthorization.canMutate ||
                         herdIdentity?.isCurrent(in: herdSelection) != true
                     )
                 }
