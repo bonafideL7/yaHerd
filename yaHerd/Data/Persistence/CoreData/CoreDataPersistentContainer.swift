@@ -123,7 +123,7 @@ private final class HerdImportResults: Sendable {
         var setup: [String: Outcome] = [:]
         var exports: [String: Outcome] = [:]
         var accountChanged = false
-        var unauthenticatedStores: Set<String> = []
+        var authenticationOutcomes: [String: Outcome] = [:]
     }
 
     private let state = Mutex(State())
@@ -164,14 +164,12 @@ private final class HerdImportResults: Sendable {
         )
         let storeID = event.storeIdentifier
         return state.withLock { state in
-            // Export activity is tracked independently and does not change
-            // the startup/selection import gate.
+            // Export progress is independent of import readiness, but an
+            // explicit authentication failure is evidence of lost access.
             if event.type == .export {
                 guard value.follows(state.exports[storeID]) else { return false }
                 state.exports[storeID] = value
-                return true
-            }
-            if event.type == .setup {
+            } else if event.type == .setup {
                 guard value.follows(state.setup[storeID]) else {
                     return false
                 }
@@ -185,10 +183,11 @@ private final class HerdImportResults: Sendable {
             } else {
                 return false
             }
-            if outcome == .accountUnavailable {
-                state.unauthenticatedStores.insert(storeID)
-            } else if outcome == .complete {
-                state.unauthenticatedStores.remove(storeID)
+            // Only newer completed authentication evidence may replace a
+            // known denial; pending and transient network failures do not.
+            if (outcome == .accountUnavailable || outcome == .complete),
+               value.follows(state.authenticationOutcomes[storeID]) {
+                state.authenticationOutcomes[storeID] = value
             }
             return true
         }
@@ -213,7 +212,9 @@ private final class HerdImportResults: Sendable {
     func importState(for identifiers: [String?]) -> HerdImportState {
         state.withLock { state in
             if state.accountChanged { return .accountChanged }
-            if !state.unauthenticatedStores.isDisjoint(with: identifiers.compactMap { $0 }) {
+            if identifiers.compactMap({ $0 }).contains(where: {
+                state.authenticationOutcomes[$0]?.state == .accountUnavailable
+            }) {
                 return .accountUnavailable
             }
             let outcomes: [HerdImportState] = identifiers.map { id in
@@ -541,11 +542,18 @@ final class CoreDataPersistentContainer {
                 #if DEBUG
                 CloudKitDevelopmentEventLog.record(event)
                 #endif
+                let previousAccess = results.importState(for: [event.storeIdentifier])
                 if results.record(event) {
                     NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
-                    // Export progress is informational; it must not trigger
-                    // an import gate change or an artificial data mutation.
-                    guard event.type != .export else { return }
+                    // Ordinary exports do not trigger import processing.
+                    // Authentication changes must invalidate access promptly.
+                    if event.type == .export {
+                        let currentAccess = results.importState(for: [event.storeIdentifier])
+                        if previousAccess.blocksHerdAccess != currentAccess.blocksHerdAccess {
+                            NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
+                        }
+                        return
+                    }
                     NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
                     // Even a failed import may have committed some transactions.
                     // A setup/import completion is a second chance to catch up.
