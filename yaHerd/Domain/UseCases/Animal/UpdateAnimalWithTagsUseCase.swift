@@ -2,7 +2,7 @@ import Foundation
 
 @MainActor
 struct UpdateAnimalWithTagsUseCase {
-    let repository: any AnimalUpdating & AnimalTagAdding & AnimalTagUpdating & AnimalTagRetiring
+    let repository: any AnimalUpdating & AnimalTagAdding & AnimalTagUpdating & AnimalTagRetiring & AnimalTagPromoting & AnimalDetailReading
 
     @discardableResult
     func execute(
@@ -11,6 +11,18 @@ struct UpdateAnimalWithTagsUseCase {
         desiredTags: [AnimalTagSnapshot],
         defaultTagColorID: UUID?
     ) throws -> AnimalDetailSnapshot {
+        if let current = try repository.fetchAnimalDetail(id: animalID), current.hasPrimaryTagConflict {
+            let active = desiredTags.filter(\.isActive)
+            guard active.filter(\.isPrimary).count == 1,
+                  !desiredTags.contains(where: { !$0.isActive && $0.isPrimary }),
+                  let chosen = active.first(where: \.isPrimary),
+                  current.activeTags.contains(where: { $0.id == chosen.id }) else {
+                throw AnimalAggregateTransactionError.activeTagsRequirePrimary
+            }
+            // Resolve the existing tag identity explicitly before the legacy
+            // attribute update, which must never select a conflicting winner.
+            _ = try repository.promoteTag(animalID: animalID, tagID: chosen.id)
+        }
         var updated = try repository.update(id: animalID, input: input)
         var currentTagsByID = Dictionary(uniqueKeysWithValues: (updated.activeTags + updated.inactiveTags).map { ($0.id, $0) })
 
