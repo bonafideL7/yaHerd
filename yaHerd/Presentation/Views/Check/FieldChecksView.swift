@@ -45,7 +45,7 @@ struct FieldChecksView: View {
     @Environment(\.fieldCheckFeatureDependencies) private var fieldCheckDependencies
     @Environment(\.colorScheme) private var colorScheme
     private var fieldCheckOverviewReader: any FieldCheckOverviewReading { fieldCheckDependencies.overviewReader }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @State private var model = FieldChecksViewModel()
     @State private var showingStartPastureCheck = false
@@ -166,14 +166,14 @@ struct FieldChecksView: View {
                     Label("Start", systemImage: "plus")
                 }
                 .accessibilityLabel("Start Pasture Check")
-                .disabled(!dataAccessMode.allowsDataMutations)
+                .disabled(!herdAuthorization.canMutate)
             }
         }
         .task(id: herdSelection.selectionRevision) {
             model.configure(selection: herdSelection)
             if startsWithPastureSelection && !hasPresentedInitialStart {
                 hasPresentedInitialStart = true
-                if dataAccessMode.allowsDataMutations {
+                if herdAuthorization.canMutate {
                     showingStartPastureCheck = true
                 }
             }
@@ -241,7 +241,7 @@ struct FieldChecksView: View {
         switch selectedMode {
         case .all:
             FieldChecksEmptyState {
-                if dataAccessMode.allowsDataMutations {
+                if herdAuthorization.canMutate {
                     showingStartPastureCheck = true
                 }
             }
