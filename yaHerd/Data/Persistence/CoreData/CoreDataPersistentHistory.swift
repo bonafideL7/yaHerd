@@ -203,6 +203,11 @@ actor CoreDataPersistentHistoryConsumer {
         return success
     }
 
+    private struct ActiveTagAssignment: Hashable, Sendable {
+        let number: String
+        let colorID: UUID?
+    }
+
     /// Inspect a drained store after a successful import without changing records.
     /// Counts describe the current local graph, not a global consistency guarantee.
     private func inspectImportedIntegrity(_ store: CoreDataHistoryStore) async throws {
@@ -233,6 +238,7 @@ actor CoreDataPersistentHistoryConsumer {
                 var identities: [NSManagedObjectID: Set<UUID>] = [:]
                 var sessionAnimals: [NSManagedObjectID: Set<UUID>] = [:]
                 var templateNames: [NSManagedObjectID: [String]] = [:]
+                var activeTagAssignments: [NSManagedObjectID: Set<ActiveTagAssignment>] = [:]
                 for record in records {
                     try Task.checkCancellation()
                     let root = (record as? CDHerd) ?? (record as? any CoreDataHerdOwnedManagedObject)?.herd
@@ -257,7 +263,20 @@ actor CoreDataPersistentHistoryConsumer {
                             incomplete += 1
                         }
                     }
-                    if let check = record as? CDFieldCheckAnimalCheck {
+                    if let tag = record as? CDAnimalTag {
+                        if let animal = tag.animal, tag.isActive,
+                           let number = tag.number?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !number.isEmpty {
+                            let assignment = ActiveTagAssignment(number: number, colorID: tag.color?.id)
+                            // Only identical active assignments on the same animal.
+                            // Reused numbers across animals are not a proven conflict.
+                            if !activeTagAssignments[animal.objectID, default: []].insert(assignment).inserted {
+                                logicalDuplicates += 1
+                            }
+                        } else if tag.animal == nil || tag.number == nil {
+                            incomplete += 1
+                        }
+                    } else if let check = record as? CDFieldCheckAnimalCheck {
                         if check.countedAt != nil && check.missingConfirmedAt != nil {
                             sessionConflicts += 1
                         }
