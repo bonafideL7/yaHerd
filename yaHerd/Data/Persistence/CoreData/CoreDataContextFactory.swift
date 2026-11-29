@@ -12,6 +12,7 @@ enum HerdMutationKind: Sendable {
 /// Core Data's write coordinators. No managed object or context is stored here.
 final class CoreDataContextFactory: Sendable {
     private let persistence: Mutex<CoreDataPersistentContainer>
+    private let recoveryWritesDisabled = Mutex(false)
     private let sharePreparationInProgress = Mutex(false)
     private let lastLocalSave = Mutex<Date?>(nil)
     private let localSaveObserver = Mutex<(any NSObjectProtocol)?>(nil)
@@ -39,8 +40,19 @@ final class CoreDataContextFactory: Sendable {
         }
     }
 
+    func disableRecoveryWrites() {
+        recoveryWritesDisabled.withLock { $0 = true }
+    }
+
+    private func validateWritableMode() throws {
+        guard !recoveryWritesDisabled.withLock({ $0 }),
+              persistence.withLock({ $0.accessMode == .readWrite }) else {
+            throw CoreDataPersistenceError.readOnlyStore
+        }
+    }
+
     func authorization(for selection: HerdSelectionSnapshot, recordIdentity: URL? = nil) -> HerdAuthorization {
-        guard let herdID = selection.id, let rootIdentity = selection.rootIdentity else { return .denied() }
+        guard !recoveryWritesDisabled.withLock({ $0 }), let herdID = selection.id, let rootIdentity = selection.rootIdentity else { return .denied() }
         let context = makeReadContext(expectedHerdRoot: rootIdentity)
         do {
             let ids = try context.performAndWait {
@@ -292,6 +304,7 @@ final class CoreDataContextFactory: Sendable {
     /// Single application save boundary, called on the context's queue.
     /// Native mirroring imports do not use this application write path.
     func authorizeSave(in context: NSManagedObjectContext, herdID: UUID?) throws {
+        try validateWritableMode()
         try validateHerdAccess()
         context.processPendingChanges()
         guard context.hasChanges else { return }
@@ -324,10 +337,12 @@ final class CoreDataContextFactory: Sendable {
             }
             context.assign(root, to: destination)
         }
+        try validateWritableMode()
         try validateHerdAccess()
     }
 
     func makeWriteContext(expectedHerdRoot: URL? = nil) throws -> NSManagedObjectContext {
+        try validateWritableMode()
         if let expectedHerdRoot, CoreDataPersistentContainer.isDeparted(expectedHerdRoot) {
             throw HerdRepositoryError.missingHerd
         }
