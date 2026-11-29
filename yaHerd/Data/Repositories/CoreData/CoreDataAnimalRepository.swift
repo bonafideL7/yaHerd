@@ -1114,6 +1114,13 @@ final class CoreDataAnimalRepository:
         let normalizedNumber = number.trimmingCharacters(in: .whitespacesAndNewlines)
         let tags = CoreDataAnimalProjection.managedTags(animal)
         let states = try tags.map(CoreDataAnimalProjection.tagState)
+        // A display conflict label is not a tag number. Leave conflicted
+        // primary state untouched here; explicit tag operations resolve it.
+        let active = states.filter(\.isActive)
+        if (!active.isEmpty && active.filter(\.isPrimary).count != 1) ||
+            states.contains(where: { !$0.isActive && $0.isPrimary }) {
+            throw AnimalAggregateTransactionError.multipleActivePrimaryTags
+        }
         let primaryID = AnimalTagService.primaryTag(in: states)?.id
         let primary = try primaryID.flatMap { id in try tags.first { try $0.requiredID() == id } }
 
