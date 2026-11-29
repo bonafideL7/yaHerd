@@ -497,7 +497,19 @@ struct AnimalDetailView: View {
     @ViewBuilder
     private func readOnlyContent(_ detail: AnimalDetailSnapshot) -> some View {
         AnimalDetailOverviewSection(detail: detail)
-        AnimalDetailTagsSection(detail: detail)
+        AnimalDetailTagsSection(detail: detail, onResolvePrimary: herdAuthorization.canUpdate ? { tagID in
+            guard isViewingCurrentHerd, herdAuthorization.canUpdate else { return }
+            do {
+                guard try repository.fetchAnimalDetail(id: animalID) == detail else {
+                    viewModel.errorMessage = "This animal changed. Refresh before resolving its primary tag."
+                    return
+                }
+                _ = try repository.promoteTag(animalID: animalID, tagID: tagID)
+                viewModel.load(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader)
+            } catch {
+                viewModel.errorMessage = UserVisibleErrorMessage.make(error)
+            }
+        } : nil)
         AnimalDetailDistinguishingFeaturesSection(detail: detail)
         AnimalDetailOffspringSection(
             detail: detail,
