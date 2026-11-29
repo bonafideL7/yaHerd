@@ -1,5 +1,17 @@
 import SwiftUI
 
+enum FieldCheckFindingSaveError: LocalizedError {
+    case unavailable
+    case failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "This check cannot currently be edited. Your draft has been retained."
+        case .failed(let message): message
+        }
+    }
+}
+
 struct FieldCheckFindingEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
