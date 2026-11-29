@@ -126,6 +126,9 @@ struct WorkingFinishSessionView: View {
         guard session.status == .active else {
             return "This session is already completed."
         }
+        if let restriction = herdAuthorization.writeRestrictionMessage {
+            return "\(restriction) This session cannot be completed."
+        }
         guard viewModel.hasLoadedPastureOptions else {
             return "Pasture destinations couldn’t be loaded. Retry before finishing."
         }
