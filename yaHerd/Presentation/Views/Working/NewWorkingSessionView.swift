@@ -92,8 +92,11 @@ struct NewWorkingSessionView: View {
         if isStarting {
             return "Starting session…"
         }
-        if !herdAuthorization.canMutate {
-            return "Recovery mode is read-only. New sessions cannot be saved."
+        if herdSelection.currentHerdID == nil {
+            return "Select a Herd to start a working session."
+        }
+        if let restriction = herdAuthorization.writeRestrictionMessage {
+            return "\(restriction) New sessions cannot be saved."
         }
         if !viewModel.hasLoaded {
             return "Loading pastures and treatment templates…"
