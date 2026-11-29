@@ -348,17 +348,13 @@ enum CoreDataAnimalProjection {
 
     static func primaryTagFields(_ tags: [CDAnimalTag]) throws -> AnimalPrimaryTagFields {
         let states = try tags.map(tagState)
-        // Imported tag records may violate the same invariants enforced by
-        // local aggregate writes. Do not silently choose a conflicting tag.
-        try CoreDataAnimalMutation.validateTagState(states.map {
-            AnimalTagTransactionState(
-                id: $0.id,
-                number: $0.number,
-                colorID: $0.colorID,
-                isPrimary: $0.isPrimary,
-                isActive: $0.isActive
-            )
-        })
+        // Preserve readable records while a concurrent tag edit is unresolved.
+        // A conflict is not an untagged animal or an authoritative primary.
+        let active = states.filter(\.isActive)
+        if (!active.isEmpty && active.filter(\.isPrimary).count != 1) ||
+            states.contains(where: { !$0.isActive && $0.isPrimary }) {
+            return AnimalPrimaryTagFields(number: "Tag conflict", colorID: nil)
+        }
         return AnimalTagService.primaryTagFields(
             in: states,
             fallbackNumber: "",
