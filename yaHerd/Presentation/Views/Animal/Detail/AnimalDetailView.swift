@@ -514,10 +514,22 @@ struct AnimalDetailView: View {
         }
         AnimalDetailRecordManagementSection(
             detail: detail,
-            onRestore: { viewModel.restore(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader, selection: herdSelection) },
-            onArchive: { viewModel.archive(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader, selection: herdSelection) },
-            onPreparePermanentDelete: { viewModel.preparePermanentDeleteReview(animalID: animalID, using: repository, selection: herdSelection) },
-            onDelete: { viewModel.delete(animalID: animalID, using: repository, selection: herdSelection) }
+            onRestore: {
+                guard herdAuthorization.canUpdate else { return }
+                viewModel.restore(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader, selection: herdSelection)
+            },
+            onArchive: {
+                guard herdAuthorization.canUpdate else { return }
+                viewModel.archive(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader, selection: herdSelection)
+            },
+            onPreparePermanentDelete: {
+                guard herdAuthorization.canDelete else { return nil }
+                return viewModel.preparePermanentDeleteReview(animalID: animalID, using: repository, selection: herdSelection)
+            },
+            onDelete: {
+                guard herdAuthorization.canDelete else { return }
+                viewModel.delete(animalID: animalID, using: repository, selection: herdSelection)
+            }
         )
     }
 }
