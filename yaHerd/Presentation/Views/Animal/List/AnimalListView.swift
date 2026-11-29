@@ -28,7 +28,7 @@ struct AnimalListView: View {
     private var sampleDataAvailabilityKey: String {
         "\(viewModel.hasLoaded):\(viewModel.items.isEmpty):\(viewModel.pastureOptions.isEmpty):\(animalDependencies.mutationStream.animalRevision)"
     }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(ApplicationSettings.self) private var applicationSettings
     @Environment(AppNavigationState.self) private var navigation
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
@@ -306,7 +306,7 @@ struct AnimalListView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomOverlay }
         .overlay(alignment: .bottomTrailing) {
-            if showsListActions && dataAccessMode.allowsDataMutations && !isSeedingSampleData && !batchMode && !inlineEntry.isActive {
+            if showsListActions && herdAuthorization.canMutate && !isSeedingSampleData && !batchMode && !inlineEntry.isActive {
                 AnimalListFloatingAddButton(
                     bottomPadding: floatingAddButtonBottomPadding,
                     action: presentAddAnimal
@@ -374,7 +374,7 @@ struct AnimalListView: View {
             eligibleSampleDataRevision = nil
             guard viewModel.hasLoaded, viewModel.items.isEmpty,
                   viewModel.pastureOptions.isEmpty, let sampleDataSeeder,
-                  dataAccessMode.allowsDataMutations else { return }
+                  herdAuthorization.canMutate else { return }
             let revision = animalDependencies.mutationStream.animalRevision
             if (try? sampleDataSeeder.canSeedSampleData()) == true,
                !Task.isCancelled,
@@ -621,7 +621,7 @@ struct AnimalListView: View {
 
     private func seedSampleData(large: Bool) {
         guard !isSeedingSampleData, canOfferSampleData,
-              dataAccessMode.allowsDataMutations, let sampleDataSeeder,
+              herdAuthorization.canMutate, let sampleDataSeeder,
               let originatingHerdID = herdSelection.currentHerdID else { return }
         let originatingSelectionRevision = herdSelection.selectionRevision
         isSeedingSampleData = true
@@ -740,7 +740,7 @@ struct AnimalListView: View {
     }
 
     private func beginNewInlineEntry() {
-        guard dataAccessMode.allowsDataMutations, applicationSettings.inlineAnimalEditingEnabled, !batchMode else { return }
+        guard herdAuthorization.canMutate, applicationSettings.inlineAnimalEditingEnabled, !batchMode else { return }
 
         withAnimation(.snappy) {
             inlineEntry.beginNew(selection: herdSelection)
@@ -748,12 +748,12 @@ struct AnimalListView: View {
     }
 
     private func presentAddAnimal() {
-        guard dataAccessMode.allowsDataMutations, !batchMode else { return }
+        guard herdAuthorization.canMutate, !batchMode else { return }
         navigation.present(.addAnimal)
     }
 
     private func beginInlineEditing(_ animal: AnimalSummary) {
-        guard dataAccessMode.allowsDataMutations, applicationSettings.inlineAnimalEditingEnabled, !batchMode else {
+        guard herdAuthorization.canMutate, applicationSettings.inlineAnimalEditingEnabled, !batchMode else {
             openInlineDetails(animal.id)
             return
         }
