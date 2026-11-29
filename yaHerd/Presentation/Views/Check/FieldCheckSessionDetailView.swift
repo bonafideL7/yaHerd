@@ -370,7 +370,15 @@ struct FieldCheckSessionDetailView: View {
                     initialAnimalID: pendingFindingAnimalID
                 ) { input in
                     guard canEditActiveCheck else { throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable) }
-                    guard await model.addFinding(sessionID: sessionID, input: input, using: repository, mayContinue: { isPresentingOriginatingHerd })
+                    guard await model.addFinding(
+                        sessionID: sessionID,
+                        input: input,
+                        using: repository,
+                        mayContinue: { isPresentingOriginatingHerd }
+                    ) else {
+                        let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
+                        model.errorMessage = nil
+                        throw NSError(domain: "yaHerd.FieldCheckFinding", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
                     }
                 }
             }
