@@ -347,9 +347,6 @@ final class CoreDataContextFactory: Sendable {
             throw HerdRepositoryError.missingHerd
         }
         let context = try persistence.withLock { container in
-            guard container.accessMode == .readWrite else {
-                throw CoreDataPersistenceError.readOnlyStore
-            }
             guard !container.herdImportState.blocksHerdAccess else {
                 throw HerdRepositoryError.accountUnavailable
             }
