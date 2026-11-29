@@ -79,6 +79,7 @@ struct AnimalDetailRecordManagementSection: View {
 
 struct AnimalPermanentDeleteReviewView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let detail: AnimalDetailSnapshot
     let onDelete: () -> Void
@@ -148,9 +149,11 @@ struct AnimalPermanentDeleteReviewView: View {
 
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Delete Permanently", role: .destructive) {
+                        guard herdAuthorization.canDelete else { return }
                         dismiss()
                         onDelete()
                     }
+                    .disabled(!herdAuthorization.canDelete)
                 }
             }
         }
