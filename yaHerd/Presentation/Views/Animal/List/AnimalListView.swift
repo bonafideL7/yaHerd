@@ -26,7 +26,7 @@ struct AnimalListView: View {
     // Include the mutation revision: standalone PastureGroup writes can leave
     // both visible arrays empty while changing the Herd's true eligibility.
     private var sampleDataAvailabilityKey: String {
-        "\(viewModel.hasLoaded):\(viewModel.items.isEmpty):\(viewModel.pastureOptions.isEmpty):\(animalDependencies.mutationStream.animalRevision)"
+        "\(viewModel.hasLoaded):\(viewModel.items.isEmpty):\(viewModel.pastureOptions.isEmpty):\(animalDependencies.mutationStream.animalRevision):\(herdAuthorization.canInsert)"
     }
     @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(ApplicationSettings.self) private var applicationSettings
@@ -356,6 +356,13 @@ struct AnimalListView: View {
                 mutationStream: animalDependencies.mutationStream,
                 snapshotReader: animalDependencies.listSnapshotReader
             )
+        }
+        .onChange(of: herdAuthorization.authorization) { _, _ in
+            if !herdAuthorization.canUpdate {
+                selectedAnimalIDs.removeAll()
+                batchMode = false
+                showingPasturePicker = false
+            }
         }
         .onChange(of: herdSelection.selectionRevision) { _, _ in
             inlineEntry.cancel()
