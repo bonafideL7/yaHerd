@@ -32,6 +32,11 @@ struct AnimalDetailSnapshot: Identifiable, Hashable, Sendable {
     let maternalOffspringCountIncludingArchived: Int
     let maternalOffspring: [AnimalSummary]
 
+    var hasPrimaryTagConflict: Bool {
+        (!activeTags.isEmpty && activeTags.filter(\.isPrimary).count != 1) ||
+            inactiveTags.contains(where: \.isPrimary)
+    }
+
     var age: String {
         AnimalAgeFormatter.string(from: birthDate, style: .compact)
     }
