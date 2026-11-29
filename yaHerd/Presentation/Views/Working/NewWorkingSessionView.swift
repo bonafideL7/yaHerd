@@ -9,7 +9,7 @@ struct NewWorkingSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
     private var repository: any NewWorkingSessionRepository { workingDependencies.newSessionRepository }
@@ -83,7 +83,7 @@ struct NewWorkingSessionView: View {
                 pastureID: selectedPastureID, selection: herdSelection
             )
             && !viewModel.isLoadingAnimals
-            && dataAccessMode.allowsDataMutations
+            && herdAuthorization.canMutate
             && selectedPasture != nil
             && includedAnimalCount > 0
     }
@@ -92,7 +92,7 @@ struct NewWorkingSessionView: View {
         if isStarting {
             return "Starting session…"
         }
-        if !dataAccessMode.allowsDataMutations {
+        if !herdAuthorization.canMutate {
             return "Recovery mode is read-only. New sessions cannot be saved."
         }
         if !viewModel.hasLoaded {
