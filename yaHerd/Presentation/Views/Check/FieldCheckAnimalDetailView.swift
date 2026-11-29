@@ -134,16 +134,18 @@ struct FieldCheckAnimalDetailView: View {
                         animals: model.sessionDetail?.animalChecks ?? [],
                         initialAnimalID: animalID
                     ) { input in
-                        guard isSessionEditable else { return }
-                        Task { @MainActor in
-                            await model.addFinding(
+                        guard isSessionEditable else { throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable) }
+                        guard await model.addFinding(
                                 animalID: animalID,
                                 sessionID: sessionID,
                                 input: input,
                                 animalRepository: animalRepository,
                                 fieldCheckRepository: fieldCheckRepository,
                                 mayContinue: { isPresentingOriginatingHerd }
-                            )
+                        ) else {
+                            let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
+                            model.errorMessage = nil
+                            throw NSError(domain: "yaHerd.FieldCheckFinding", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
                         }
                     }
                 }
@@ -163,9 +165,8 @@ struct FieldCheckAnimalDetailView: View {
                             return current.findings.contains(finding)
                         }
                     ) { input in
-                        guard isSessionEditable else { return }
-                        Task { @MainActor in
-                            await model.updateFinding(
+                        guard isSessionEditable else { throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable) }
+                        guard await model.updateFinding(
                                 animalID: animalID,
                                 sessionID: sessionID,
                                 findingID: finding.id,
@@ -173,7 +174,10 @@ struct FieldCheckAnimalDetailView: View {
                                 animalRepository: animalRepository,
                                 fieldCheckRepository: fieldCheckRepository,
                                 mayContinue: { isPresentingOriginatingHerd }
-                            )
+                        ) else {
+                            let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
+                            model.errorMessage = nil
+                            throw NSError(domain: "yaHerd.FieldCheckFinding", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
                         }
                     }
                 }
