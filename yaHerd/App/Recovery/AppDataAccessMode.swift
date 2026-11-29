@@ -30,12 +30,13 @@ extension EnvironmentValues {
 }
 
 private struct DisableWhenDataReadOnlyModifier: ViewModifier {
+  @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController?
   @Environment(\.appDataAccessMode) private var dataAccessMode
 
   func body(content: Content) -> some View {
     content
-      .disabled(!dataAccessMode.allowsDataMutations)
-      .opacity(dataAccessMode.allowsDataMutations ? 1 : 0.45)
+      .disabled(!dataAccessMode.allowsDataMutations || herdAuthorization?.canMutate != true)
+      .opacity(dataAccessMode.allowsDataMutations && herdAuthorization?.canMutate == true ? 1 : 0.45)
   }
 }
 
