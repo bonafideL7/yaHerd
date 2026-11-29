@@ -391,11 +391,22 @@ final class CoreDataAnimalRepository:
         id: UUID,
         input: AnimalInput
     ) throws -> AnimalDetailSnapshot {
+        try updateAnimalFields(id: id, input: input, tags: nil, expected: nil)
+    }
+
+    func updateWithTags(
+        id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot
+    ) throws -> AnimalDetailSnapshot {
+        try CoreDataAnimalMutation.validateTagState(tags)
+        return try updateAnimalFields(id: id, input: input, tags: tags, expected: expected)
+    }
+
+    private func updateAnimalFields(
+        id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState]?, expected: AnimalDetailSnapshot?
+    ) throws -> AnimalDetailSnapshot {
         try performWrite(
-            materializingTagColorIDs: legacyTagColorCandidate(
-                number: input.tagNumber,
-                colorID: input.tagColorID
-            )
+            materializingTagColorIDs: tags.map { candidateBuiltInTagColorIDs($0.map(\.colorID)) }
+                ?? legacyTagColorCandidate(number: input.tagNumber, colorID: input.tagColorID)
         ) { context, herd in
             guard let animal = try self.lookup.herdOwned(
                 CDAnimal.self,
@@ -406,6 +417,9 @@ final class CoreDataAnimalRepository:
                 throw AnimalValidationError.animalNotFound
             }
 
+            if let expected, try CoreDataAnimalProjection.detail(animal) != expected {
+                throw AnimalAggregateTransactionError.staleRevision(animalID: id)
+            }
             let beforeAttributes = try CoreDataAnimalMutation.aggregateAttributes(animal)
             let beforeTags = try CoreDataAnimalMutation.aggregateTagStates(animal)
             let oldStatus = try CoreDataAnimalProjection.status(animal)
@@ -509,14 +523,21 @@ final class CoreDataAnimalRepository:
                 )
             }
 
-            try self.reconcileLegacyPrimaryTag(
-                animal: animal,
-                number: input.tagNumber,
-                colorID: input.tagColorID,
-                herd: herd,
-                context: context,
-                at: mutationDate
-            )
+            if let tags {
+                _ = try CoreDataAnimalMutation.reconcileAggregateTags(
+                    tags, for: animal, herd: herd, lookup: self.lookup,
+                    in: context, mutationDate: mutationDate
+                )
+            } else {
+                try self.reconcileLegacyPrimaryTag(
+                    animal: animal,
+                    number: input.tagNumber,
+                    colorID: input.tagColorID,
+                    herd: herd,
+                    context: context,
+                    at: mutationDate
+                )
+            }
 
             let afterAttributes = try CoreDataAnimalMutation.aggregateAttributes(animal)
             let afterTags = try CoreDataAnimalMutation.aggregateTagStates(animal)
