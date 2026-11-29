@@ -3,7 +3,7 @@ import SwiftUI
 struct FieldCheckSessionDetailView: View {
     @Environment(\.fieldCheckFeatureDependencies) private var fieldCheckDependencies
     private var repository: any FieldCheckSessionDetailRepository { fieldCheckDependencies.sessionDetailRepository }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @State private var model = FieldCheckSessionDetailViewModel()
     @State private var originatingHerdID: UUID?
@@ -170,7 +170,7 @@ struct FieldCheckSessionDetailView: View {
     }
 
     private var canEditActiveCheck: Bool {
-        dataAccessMode.allowsDataMutations
+        herdAuthorization.canMutate
             && isPresentingOriginatingHerd
             && model.detail?.isCompleted == false
             && model.detail?.isPastureArchived == false
@@ -334,7 +334,7 @@ struct FieldCheckSessionDetailView: View {
             pendingFindingAnimalID = nil
         }
         .onDisappear {
-            if dataAccessMode.allowsDataMutations
+            if herdAuthorization.canMutate
                 && model.detail?.isCompleted == false
                 && model.detail?.isPastureArchived == false {
                 persistNotesForOriginatingHerd()
@@ -897,7 +897,7 @@ struct FieldCheckSessionDetailView: View {
                     FieldCheckFindingRow(
                         finding: finding,
                         showsPastureName: false,
-                        onStatusChange: dataAccessMode.allowsDataMutations && !detail.isPastureArchived ? { status in
+                        onStatusChange: herdAuthorization.canMutate && !detail.isPastureArchived ? { status in
                             Task { @MainActor in
                                 await model.updateFindingStatus(
                                     sessionID: sessionID,
@@ -1092,7 +1092,7 @@ struct FieldCheckSessionDetailView: View {
     }
 
     private func selectPane(_ pane: FieldCheckSessionPane) {
-        if dataAccessMode.allowsDataMutations,
+        if herdAuthorization.canMutate,
             model.detail?.isPastureArchived == false,
             selectedPane == .notes,
             pane != .notes
