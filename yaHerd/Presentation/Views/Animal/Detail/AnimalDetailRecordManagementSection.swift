@@ -5,6 +5,7 @@
 import SwiftUI
 
 struct AnimalDetailRecordManagementSection: View {
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     let detail: AnimalDetailSnapshot
     let onRestore: () -> Void
     let onArchive: () -> Void
@@ -43,7 +44,11 @@ struct AnimalDetailRecordManagementSection: View {
                     isPresented: $showingArchiveConfirmation,
                     titleVisibility: .visible
                 ) {
-                    Button("Archive Record", role: .destructive, action: onArchive)
+                    Button("Archive Record", role: .destructive) {
+                        guard herdAuthorization.canUpdate else { return }
+                        onArchive()
+                    }
+                    .disabled(!herdAuthorization.canUpdate)
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("Archived records are hidden from normal herd views but can be restored later.")
