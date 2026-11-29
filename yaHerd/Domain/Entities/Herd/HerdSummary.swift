@@ -81,7 +81,7 @@ struct HerdInventory: Sendable {
 /// Locally resolved authorization; the server remains authoritative.
 struct HerdAuthorization: Equatable, Sendable {
     enum Role: Equatable, Sendable {
-        case owner, editor, viewer, revoked, unavailable
+        case owner, participant, revoked, unavailable
     }
 
     let role: Role
