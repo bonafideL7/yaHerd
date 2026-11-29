@@ -974,7 +974,8 @@ final class CoreDataPersistentContainer {
         }
         let metadata = invitation.metadata
         guard metadata.containerIdentifier == Self.cloudKitContainerIdentifier,
-              metadata.participantRole != .owner else { throw HerdInvitationError.invalid }
+              metadata.participantRole != .owner,
+              metadata.participantPermission == .readWrite else { throw HerdInvitationError.invalid }
         // Repeated deliveries use the same native share identity. A previously
         // accepted, locally registered share need not be accepted again.
         let cached = try mirrored.fetchShares(in: store)
@@ -985,7 +986,8 @@ final class CoreDataPersistentContainer {
            cached.contains(where: {
                $0.recordID == metadata.share.recordID &&
                $0.currentUserParticipant?.acceptanceStatus == .accepted &&
-               $0.currentUserParticipant?.role != .owner
+               $0.currentUserParticipant?.role != .owner &&
+               $0.currentUserParticipant?.permission == .readWrite
            }) {
             completion(.success(()))
             return
@@ -1148,7 +1150,7 @@ final class CoreDataPersistentContainer {
                 share: share,
                 container: CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
             )
-            controller.availablePermissions = [.allowPrivate, .allowReadOnly, .allowReadWrite]
+            controller.availablePermissions = [.allowPrivate, .allowReadWrite]
             let delegate = OwnedSharingDelegate(
                 mirrored: mirrored, store: store, importResults: importResults,
                 onChange: onChange, onFailure: onFailure
@@ -1210,11 +1212,8 @@ final class CoreDataPersistentContainer {
                   let participant = share.currentUserParticipant else { return .denied() }
             if participant.acceptanceStatus == .removed { return .denied(.revoked) }
             guard participant.acceptanceStatus == .accepted, participant.role != .owner else { return .denied() }
-            switch participant.permission {
-            case .readOnly: return .denied(.viewer)
-            case .readWrite: role = .editor
-            default: return .denied()
-            }
+            guard participant.permission == .readWrite else { return .denied() }
+            role = .participant
             // Both callers verify the child's Herd relationship and store
             // before entering this adapter. A locally saved child may not yet
             // have a CloudKit record or share association, including after
