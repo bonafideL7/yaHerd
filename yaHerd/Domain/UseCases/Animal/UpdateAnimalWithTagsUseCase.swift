@@ -9,11 +9,9 @@ struct UpdateAnimalWithTagsUseCase {
         animalID: UUID,
         input: AnimalInput,
         desiredTags: [AnimalTagSnapshot],
-        defaultTagColorID: UUID?
+        defaultTagColorID: UUID?,
+        expected: AnimalDetailSnapshot
     ) throws -> AnimalDetailSnapshot {
-        guard let current = try repository.fetchAnimalDetail(id: animalID) else {
-            throw AnimalAggregateTransactionError.aggregateNotFound(animalID: animalID)
-        }
         let tags = desiredTags.map { tag in
             AnimalTagTransactionState(
                 id: tag.id,
@@ -23,6 +21,6 @@ struct UpdateAnimalWithTagsUseCase {
                 isActive: tag.isActive
             )
         }
-        return try repository.updateWithTags(id: animalID, input: input, tags: tags, expected: current)
+        return try repository.updateWithTags(id: animalID, input: input, tags: tags, expected: expected)
     }
 }
