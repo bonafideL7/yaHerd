@@ -878,9 +878,9 @@ struct HerdDirectoryView: View {
                 }
                 return "Share owner (local)"
             case .readOnly:
-                return "Read-only access (last known)"
+                return "Editing access required — contact the owner"
             case .readWrite:
-                return "Read/write access (last known)"
+                return "Collaborating participant (last known)"
             case .pending:
                 return "Invitation pending (last known)"
             case .removed:
