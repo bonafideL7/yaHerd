@@ -134,7 +134,7 @@ struct FieldCheckAnimalDetailView: View {
                         animals: model.sessionDetail?.animalChecks ?? [],
                         initialAnimalID: animalID
                     ) { input in
-                        guard isSessionEditable else { throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable) }
+                        guard isSessionEditable else { throw FieldCheckFindingSaveError.unavailable }
                         guard await model.addFinding(
                                 animalID: animalID,
                                 sessionID: sessionID,
@@ -145,7 +145,7 @@ struct FieldCheckAnimalDetailView: View {
                         ) else {
                             let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
                             model.errorMessage = nil
-                            throw NSError(domain: "yaHerd.FieldCheckFinding", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+                            throw FieldCheckFindingSaveError.failed(message)
                         }
                     }
                 }
@@ -165,7 +165,7 @@ struct FieldCheckAnimalDetailView: View {
                             return current.findings.contains(finding)
                         }
                     ) { input in
-                        guard isSessionEditable else { throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable) }
+                        guard isSessionEditable else { throw FieldCheckFindingSaveError.unavailable }
                         guard await model.updateFinding(
                                 animalID: animalID,
                                 sessionID: sessionID,
@@ -177,7 +177,7 @@ struct FieldCheckAnimalDetailView: View {
                         ) else {
                             let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
                             model.errorMessage = nil
-                            throw NSError(domain: "yaHerd.FieldCheckFinding", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+                            throw FieldCheckFindingSaveError.failed(message)
                         }
                     }
                 }
