@@ -220,6 +220,9 @@ actor CoreDataPersistentHistoryConsumer {
             var duplicates = 0
             var foreignLinks = 0
             var primaryConflicts = 0
+            var sessionConflicts = 0
+            var logicalDuplicates = 0
+            var rootIDs = Set<UUID>()
             for entity in coordinator.managedObjectModel.entities {
                 guard let name = entity.name,
                       entity.attributesByName["id"] != nil else { continue }
@@ -228,6 +231,8 @@ actor CoreDataPersistentHistoryConsumer {
                 request.fetchBatchSize = 128
                 let records = try context.fetch(request)
                 var identities: [NSManagedObjectID: Set<UUID>] = [:]
+                var sessionAnimals: [NSManagedObjectID: Set<UUID>] = [:]
+                var templateNames: [NSManagedObjectID: [String]] = [:]
                 for record in records {
                     try Task.checkCancellation()
                     let root = (record as? CDHerd) ?? (record as? any CoreDataHerdOwnedManagedObject)?.herd
@@ -235,7 +240,9 @@ actor CoreDataPersistentHistoryConsumer {
                         incomplete += 1
                         continue
                     }
-                    if !identities[root.objectID, default: []].insert(id).inserted {
+                    if record is CDHerd {
+                        if !rootIDs.insert(id).inserted { duplicates += 1 }
+                    } else if !identities[root.objectID, default: []].insert(id).inserted {
                         duplicates += 1
                     }
                     for relationship in entity.relationshipsByName.values where !relationship.isToMany {
@@ -250,7 +257,72 @@ actor CoreDataPersistentHistoryConsumer {
                             incomplete += 1
                         }
                     }
+                    if let check = record as? CDFieldCheckAnimalCheck {
+                        if check.countedAt != nil && check.missingConfirmedAt != nil {
+                            sessionConflicts += 1
+                        }
+                        if let session = check.session, let animalID = check.animalIDSnapshot {
+                            if !sessionAnimals[session.objectID, default: []].insert(animalID).inserted {
+                                logicalDuplicates += 1
+                            }
+                        } else {
+                            incomplete += 1
+                        }
+                        if let animal = check.animal, let actual = animal.id,
+                           let expected = check.animalIDSnapshot, actual != expected {
+                            sessionConflicts += 1
+                        }
+                    } else if let item = record as? CDWorkingQueueItem {
+                        if let raw = item.statusRawValue, let status = WorkingQueueStatus(rawValue: raw) {
+                            if (status == .done) != (item.completedAt != nil) {
+                                sessionConflicts += 1
+                            }
+                        } else if item.statusRawValue == nil {
+                            incomplete += 1
+                        } else {
+                            sessionConflicts += 1
+                        }
+                        if let session = item.session, let animalID = item.animalIDSnapshot {
+                            if !sessionAnimals[session.objectID, default: []].insert(animalID).inserted {
+                                logicalDuplicates += 1
+                            }
+                        } else {
+                            incomplete += 1
+                        }
+                        if let animal = item.animal, let actual = animal.id,
+                           let expected = item.animalIDSnapshot, actual != expected {
+                            sessionConflicts += 1
+                        }
+                    } else if let template = record as? CDWorkingTreatmentTemplate {
+                        if let name = template.name {
+                            let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if templateNames[root.objectID, default: []].contains(where: {
+                                $0.compare(normalized, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+                            }) {
+                                logicalDuplicates += 1
+                            } else {
+                                templateNames[root.objectID, default: []].append(normalized)
+                            }
+                        } else {
+                            incomplete += 1
+                        }
+                    } else if let session = record as? CDFieldCheckSession {
+                        if let start = session.startedAt, let end = session.completedAt, end < start {
+                            sessionConflicts += 1
+                        }
+                    } else if let session = record as? CDWorkingSession {
+                        if let raw = session.statusRawValue {
+                            if WorkingSessionStatus(rawValue: raw) == nil { sessionConflicts += 1 }
+                        } else {
+                            incomplete += 1
+                        }
+                    }
+
                     if let animal = record as? CDAnimal {
+                        if let raw = animal.activeWorkingSession?.statusRawValue,
+                           let status = WorkingSessionStatus(rawValue: raw), status != .active {
+                            sessionConflicts += 1
+                        }
                         let tags = (animal.tags?.allObjects as? [CDAnimalTag]) ?? []
                         let active = tags.filter(\.isActive)
                         if (!active.isEmpty && active.filter(\.isPrimary).count != 1) ||
@@ -260,15 +332,15 @@ actor CoreDataPersistentHistoryConsumer {
                     }
                 }
             }
-            return (incomplete, duplicates, foreignLinks, primaryConflicts)
+            return (incomplete, duplicates, foreignLinks, primaryConflicts, sessionConflicts, logicalDuplicates)
         }
         try contextFactory.validateHerdAccess()
         guard try contextFactory.historyStores().contains(store) else {
             throw CoreDataHistoryError.storeChanged
         }
-        if counts.0 + counts.1 + counts.2 + counts.3 > 0 {
+        if counts.0 + counts.1 + counts.2 + counts.3 + counts.4 + counts.5 > 0 {
             ReliabilityLog.persistence.warning(
-                "operation=import-integrity incomplete=\(counts.0) duplicateIDs=\(counts.1) foreignLinks=\(counts.2) primaryConflicts=\(counts.3)"
+                "operation=import-integrity incomplete=\(counts.0) duplicateIDs=\(counts.1) foreignLinks=\(counts.2) primaryConflicts=\(counts.3) sessionConflicts=\(counts.4) logicalDuplicates=\(counts.5)"
             )
         }
     }
