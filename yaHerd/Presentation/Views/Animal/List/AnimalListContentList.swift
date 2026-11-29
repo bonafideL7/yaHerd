@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AnimalListContentList: View {
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @State private var inlineQuickAddRowBottom: CGFloat?
 
     let groupedAnimals: [AnimalSection]
@@ -45,7 +45,7 @@ struct AnimalListContentList: View {
     }
 
     private var canStartInlineEntry: Bool {
-        !batchMode && !inlineEntryIsActive && allowsInlineEditing && dataAccessMode.allowsDataMutations
+        !batchMode && !inlineEntryIsActive && allowsInlineEditing && herdAuthorization.canMutate
     }
 
     var body: some View {
@@ -156,7 +156,7 @@ struct AnimalListContentList: View {
                     .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                     .alignmentGuide(.listRowSeparatorTrailing) { dimensions in dimensions.width }
             } else {
-                if dataAccessMode.allowsDataMutations {
+                if herdAuthorization.canMutate {
                     editableAnimalRow(animal)
                         .swipeActions(edge: .trailing, allowsFullSwipe: !animal.isArchived) {
                             trailingSwipeActions(for: animal)
@@ -186,7 +186,7 @@ struct AnimalListContentList: View {
 
     private func editableAnimalRow(_ animal: AnimalSummary) -> some View {
         Button {
-            if dataAccessMode.allowsDataMutations {
+            if herdAuthorization.canMutate {
                 if allowsInlineEditing {
                     onStartEditingAnimal(animal)
                 } else {
@@ -202,7 +202,7 @@ struct AnimalListContentList: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            if dataAccessMode.allowsDataMutations && allowsInlineEditing {
+            if herdAuthorization.canMutate && allowsInlineEditing {
                 Button {
                     onOpenAnimalEditor(animal.id)
                 } label: {
@@ -216,7 +216,7 @@ struct AnimalListContentList: View {
             }
         }
         .accessibilityHint(
-            dataAccessMode.allowsDataMutations
+            herdAuthorization.canMutate
                 ? (allowsInlineEditing
                     ? "Double-tap to edit inline; long-press for full editor or details"
                     : "Double-tap to open the full editor; long-press for details")
