@@ -16,6 +16,7 @@ struct AddAnimalView: View {
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
     @Environment(\.dismiss) private var dismiss
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     @State private var viewModel: AddAnimalViewModel
     @State private var activeParentPicker: ParentPickerType?
@@ -146,7 +147,8 @@ struct AddAnimalView: View {
     }
 
     private func validateAndSave() {
-        guard !isSaving, let originatingHerdID = herdSelection.currentHerdID else { return }
+        guard herdAuthorization.canInsert,
+              !isSaving, let originatingHerdID = herdSelection.currentHerdID else { return }
         let originatingSelectionRevision = herdSelection.selectionRevision
         isSaving = true
 
