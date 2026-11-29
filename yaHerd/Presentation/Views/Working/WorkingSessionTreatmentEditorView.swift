@@ -3,7 +3,7 @@ import SwiftUI
 struct WorkingSessionTreatmentEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
 
     private var repository: any WorkingSessionDetailRepository {
@@ -33,7 +33,7 @@ struct WorkingSessionTreatmentEditorView: View {
     }
 
     private var canSave: Bool {
-        dataAccessMode.allowsDataMutations
+        herdAuthorization.canMutate
             && editorHerdIdentity?.isCurrent(in: herdSelection) == true
             && !isSaving
             && !planChanged
@@ -74,14 +74,14 @@ struct WorkingSessionTreatmentEditorView: View {
                     } label: {
                         Label("Add Treatment", systemImage: "plus")
                     }
-                    .disabled(isSaving || !dataAccessMode.allowsDataMutations)
+                    .disabled(isSaving || !herdAuthorization.canMutate)
                 } header: {
                     Text("Vaccinations & Treatments")
                 } footer: {
                     Text("These are defaults for animals worked after the change. Editing this plan does not erase treatments already recorded for animals.")
                 }
             }
-            .disabled(isSaving || !dataAccessMode.allowsDataMutations)
+            .disabled(isSaving || !herdAuthorization.canMutate)
             .navigationTitle("Edit Treatments")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
