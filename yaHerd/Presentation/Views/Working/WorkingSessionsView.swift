@@ -138,7 +138,7 @@ struct WorkingSessionsView: View {
                                 originatingSelectionRevision: originatingSelectionRevision
                             )
                         }
-                        .deleteDisabled(dataAccessMode.isRecoveryMode || isDeletingSession)
+                        .deleteDisabled(!herdAuthorization.canDelete || isDeletingSession)
                     }
                 }
             }
