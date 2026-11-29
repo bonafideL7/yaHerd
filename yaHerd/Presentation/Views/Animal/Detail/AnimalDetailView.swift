@@ -273,7 +273,7 @@ struct AnimalDetailView: View {
             guard isViewingCurrentHerd else { return }
             if !viewModel.hasLoaded {
                 viewModel.load(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader)
-                if initiallyEditing && herdAuthorization.canMutate && viewModel.detail != nil {
+                if initiallyEditing && herdAuthorization.canUpdate && viewModel.detail != nil {
                     viewModel.beginEditing(selection: herdSelection)
                 }
             }
@@ -345,6 +345,7 @@ struct AnimalDetailView: View {
     }
 
     private func saveChanges() {
+        guard herdAuthorization.canUpdate else { return }
         viewModel.save(
             animalID: animalID,
             defaultTagColorID: tagColorLibrary.defaultColorID,
@@ -357,6 +358,7 @@ struct AnimalDetailView: View {
     }
 
     private func archiveFromEditor() {
+        guard herdAuthorization.canUpdate else { return }
         viewModel.archive(
             animalID: animalID,
             using: repository,
@@ -372,6 +374,7 @@ struct AnimalDetailView: View {
     }
 
     private func restoreFromEditor() {
+        guard herdAuthorization.canUpdate else { return }
         viewModel.restore(
             animalID: animalID,
             using: repository,
@@ -394,7 +397,7 @@ struct AnimalDetailView: View {
                 Label("View Details", systemImage: "info.circle")
             }
 
-            if viewModel.canAddOffspring && viewModel.preparedOffspringEditor != nil {
+            if herdAuthorization.canInsert && viewModel.canAddOffspring && viewModel.preparedOffspringEditor != nil {
                 Button {
                     showingAddOffspring = true
                 } label: {
@@ -498,14 +501,14 @@ struct AnimalDetailView: View {
         AnimalDetailDistinguishingFeaturesSection(detail: detail)
         AnimalDetailOffspringSection(
             detail: detail,
-            canAddOffspring: herdAuthorization.canMutate
+            canAddOffspring: herdAuthorization.canInsert
                 && viewModel.canAddOffspring
                 && viewModel.preparedOffspringEditor != nil,
             onAddOffspring: { showingAddOffspring = true }
         )
         AnimalDetailLineageSection(isExpanded: $isLineageExpanded, detail: detail)
         AnimalDetailStatusSection(detail: detail) { status in
-            guard herdAuthorization.canMutate else { return }
+            guard herdAuthorization.canUpdate else { return }
             returnsToListAfterSave = false
             viewModel.beginEditingStatus(status, selection: herdSelection)
         }
