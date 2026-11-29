@@ -7,8 +7,9 @@ struct FieldCheckFindingEditorView: View {
     let animals: [FieldCheckAnimalCheckSnapshot]
     let finding: FieldCheckFindingSnapshot?
     let validateSave: () throws -> Bool
-    let onSave: (FieldCheckFindingInput) -> Void
+    let onSave: (FieldCheckFindingInput) async throws -> Void
     @State private var saveError: String?
+    @State private var isSaving = false
 
     @State private var recordedAt: Date
     @State private var type: FieldCheckFindingType
@@ -24,7 +25,7 @@ struct FieldCheckFindingEditorView: View {
         initialType: FieldCheckFindingType? = nil,
         initialAnimalID: UUID? = nil,
         validateSave: @escaping () throws -> Bool = { true },
-        onSave: @escaping (FieldCheckFindingInput) -> Void
+        onSave: @escaping (FieldCheckFindingInput) async throws -> Void
     ) {
         self.suggestedTypes = suggestedTypes
         self.animals = animals
@@ -127,6 +128,8 @@ struct FieldCheckFindingEditorView: View {
                     .lineLimit(3...5)
             }
         }
+        .disabled(isSaving)
+        .interactiveDismissDisabled(isSaving)
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -134,6 +137,7 @@ struct FieldCheckFindingEditorView: View {
                 ToolbarCancelButton {
                     dismiss()
                 }
+                .disabled(isSaving)
             }
 
             ToolbarItem(placement: .confirmationAction) {
@@ -147,19 +151,26 @@ struct FieldCheckFindingEditorView: View {
                         saveError = UserVisibleErrorMessage.make(error)
                         return
                     }
-                    onSave(
-                        FieldCheckFindingInput(
-                            recordedAt: recordedAt,
-                            type: type,
-                            severity: severity,
-                            status: status,
-                            note: note,
-                            animalID: selectedAnimalID
-                        )
+                    let input = FieldCheckFindingInput(
+                        recordedAt: recordedAt,
+                        type: type,
+                        severity: severity,
+                        status: status,
+                        note: note,
+                        animalID: selectedAnimalID
                     )
-                    dismiss()
+                    isSaving = true
+                    Task { @MainActor in
+                        defer { isSaving = false }
+                        do {
+                            try await onSave(input)
+                            dismiss()
+                        } catch {
+                            saveError = UserVisibleErrorMessage.make(error)
+                        }
+                    }
                 }
-                .disabled(!canSave)
+                .disabled(!canSave || isSaving)
             }
         }
         .alert("Unable to Save Finding", isPresented: Binding(
