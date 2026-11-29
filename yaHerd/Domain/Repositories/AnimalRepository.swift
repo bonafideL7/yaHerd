@@ -130,7 +130,9 @@ protocol AnimalDetailRepository:
     AnimalTagUpdating,
     AnimalTagPromoting,
     AnimalTagRetiring
-{}
+{
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot
+}
 
 @MainActor
 protocol AnimalRepository:
