@@ -3,7 +3,7 @@ import SwiftUI
 struct WorkingFinishSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
@@ -86,7 +86,7 @@ struct WorkingFinishSessionView: View {
     private var canFinish: Bool {
         guard !isFinishing,
               isViewingOriginatingHerd,
-              dataAccessMode.allowsDataMutations,
+              herdAuthorization.canMutate,
               viewModel.sessionLoadState == .ready,
               viewModel.hasLoadedPastureOptions,
               let session,
