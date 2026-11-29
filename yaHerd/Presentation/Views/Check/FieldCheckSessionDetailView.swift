@@ -399,10 +399,7 @@ struct FieldCheckSessionDetailView: View {
                             animalID: animalID,
                             using: repository,
                             mayContinue: { isPresentingOriginatingHerd }
-                    ) else {
-                        let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
-                        model.errorMessage = nil
-                        throw FieldCheckFindingSaveError.failed(message)
+                        )
                     }
                 }
             }
