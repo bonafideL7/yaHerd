@@ -46,6 +46,13 @@ struct MutationPublishingCoreDataPastureRepository:
         return result
     }
 
+    func update(id: UUID, input: PastureInput, expected: PastureInput) throws -> PastureDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.update(id: id, input: input, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .pasture)
+        return result
+    }
+
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot {
         try writePolicy.validateCanWrite()
         let result = try base.update(id: id, input: input)
@@ -62,6 +69,13 @@ struct MutationPublishingCoreDataPastureRepository:
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
         try writePolicy.validateCanWrite()
         let result = try base.createGroup(input: input)
+        mutationRecorder.recordSuccessfulMutation(reason: .pasture)
+        return result
+    }
+
+    func updateGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.updateGroup(id: id, input: input, expected: expected)
         mutationRecorder.recordSuccessfulMutation(reason: .pasture)
         return result
     }

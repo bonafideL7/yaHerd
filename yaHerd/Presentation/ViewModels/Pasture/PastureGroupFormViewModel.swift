@@ -44,6 +44,7 @@ final class PastureGroupFormViewModel {
 
     func update(
         id: UUID,
+        expected: PastureGroupInput? = nil,
         using repository: any PastureGroupUpdateRepository,
         expectedHerdID: UUID,
         expectedSelectionRevision: UInt64,
@@ -58,7 +59,8 @@ final class PastureGroupFormViewModel {
             id: id,
             name: name,
             grazeDays: grazeDays,
-            restDays: restDays
+            restDays: restDays,
+            expected: expected
         )
     }
 
