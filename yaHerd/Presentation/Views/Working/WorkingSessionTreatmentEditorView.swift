@@ -252,7 +252,8 @@ enum WorkingSessionTreatmentPlanSave {
               editorIdentity.isCurrent(in: selection) else { return false }
         try await repository.updateSessionTreatments(
             id: sessionID,
-            plannedTreatments: updatedTreatments
+            plannedTreatments: updatedTreatments,
+            expectedTreatments: initialTreatments
         )
         // A save may commit during a Herd switch. Do not dismiss/publish the
         // result into a different Herd or a later selection of the same UUID.

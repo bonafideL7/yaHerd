@@ -31,6 +31,7 @@ final class WorkingFinishSessionViewModel: ObservableObject {
     @discardableResult
     func finishSession(
         assignments: [WorkingQueueDestinationAssignment],
+        expected: WorkingSessionDetailSnapshot,
         originatingHerdID: UUID,
         originatingSelectionRevision: UInt64,
         currentHerdSelection: AppCurrentHerdSelection,
@@ -44,7 +45,8 @@ final class WorkingFinishSessionViewModel: ObservableObject {
 
         try await CompleteWorkingSessionUseCase(repository: repository).execute(
             sessionID: sessionID,
-            assignments: assignments
+            assignments: assignments,
+            expected: expected
         )
 
         return !Task.isCancelled

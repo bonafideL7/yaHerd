@@ -105,6 +105,10 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         try await working.saveEdits(forQueueItemID: queueItemID, inSessionID: sessionID, input: input, expected: expected)
     }
 
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws {
+        try await working.updateSessionTreatments(id: id, plannedTreatments: plannedTreatments, expectedTreatments: expectedTreatments)
+    }
+
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
@@ -147,6 +151,10 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
 
     func deleteSession(id: UUID) async throws {
         try await working.deleteSession(id: id)
+    }
+
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws {
+        try await working.completeSession(id: id, assignments: assignments, expected: expected)
     }
 
     func completeSession(
