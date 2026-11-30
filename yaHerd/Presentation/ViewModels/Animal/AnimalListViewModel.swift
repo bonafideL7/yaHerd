@@ -171,17 +171,12 @@ final class AnimalListViewModel {
             revision: originatingSelectionRevision
         ) else { return }
         do {
-            if hardDelete {
-                try repository.delete(ids: [animalID])
-            } else {
-                try repository.archive(ids: [animalID])
+            guard !hardDelete else {
+                throw AnimalValidationError.permanentDeleteRequiresArchive
             }
+            try repository.archive(ids: [animalID])
             invalidateCurrentLoad()
-            if hardDelete {
-                removeItems(ids: [animalID])
-            } else {
-                updateArchiveState(ids: [animalID], isArchived: true)
-            }
+            updateArchiveState(ids: [animalID], isArchived: true)
             errorMessage = nil
             hasLoaded = true
         } catch {
