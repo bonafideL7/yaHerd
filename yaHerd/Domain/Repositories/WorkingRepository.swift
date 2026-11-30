@@ -94,10 +94,15 @@ protocol WorkingSessionTreatmentUpdating {
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
     ) async throws
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws
 }
 
 @MainActor
 extension WorkingSessionTreatmentUpdating {
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws {
+        throw StaleWorkingEditorError()
+    }
+
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
@@ -159,6 +164,19 @@ protocol WorkingSessionCompleting {
         id: UUID,
         assignments: [WorkingQueueDestinationAssignment]
     ) async throws
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws
+}
+
+struct StaleWorkingSessionError: LocalizedError {
+    var errorDescription: String? {
+        "This working session changed or was removed. Review the current session before continuing."
+    }
+}
+
+extension WorkingSessionCompleting {
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws {
+        throw StaleWorkingSessionError()
+    }
 }
 
 @MainActor

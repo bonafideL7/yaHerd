@@ -6,12 +6,14 @@ struct CompleteWorkingSessionUseCase {
 
     func execute(
         sessionID: UUID,
-        assignments: [WorkingQueueDestinationAssignment]
+        assignments: [WorkingQueueDestinationAssignment],
+        expected: WorkingSessionDetailSnapshot? = nil
     ) async throws {
         guard let session = try repository.fetchSessionDetail(id: sessionID) else {
             throw WorkingRepositoryError.sessionNotFound
         }
-        guard session.status != .finished else {
+        if let expected, session != expected { throw StaleWorkingSessionError() }
+        guard session.status == .active else {
             throw WorkingRepositoryError.sessionAlreadyFinished
         }
 
@@ -25,6 +27,6 @@ struct CompleteWorkingSessionUseCase {
             throw WorkingRepositoryError.assignmentSetDoesNotMatchSession
         }
 
-        try await repository.completeSession(id: sessionID, assignments: assignments)
+        try await repository.completeSession(id: sessionID, assignments: assignments, expected: session)
     }
 }

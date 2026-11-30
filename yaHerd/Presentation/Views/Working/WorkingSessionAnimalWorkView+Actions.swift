@@ -189,7 +189,8 @@ extension WorkingSessionAnimalWorkView {
             do {
                 try await repository.updateSessionTreatments(
                     id: snapshot.sessionID,
-                    plannedTreatments: updatedItems
+                    plannedTreatments: updatedItems,
+                    expectedTreatments: snapshot.plannedTreatments
                 )
                 guard isPresentingCurrentHerd else { return }
                 if treatmentEntries.indices.contains(index) {

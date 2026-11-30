@@ -350,6 +350,7 @@ final class CoreDataWorkingRepository:
     func completeSession(
         id: UUID,
         assignments: [WorkingQueueDestinationAssignment],
+        expected: WorkingSessionDetailSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let completionDate = dateProvider.now
@@ -363,6 +364,12 @@ final class CoreDataWorkingRepository:
                 in: context
             ) else {
                 throw WorkingRepositoryError.sessionNotFound
+            }
+            if let expected {
+                try Self.validateSessionGraph(session, herdID: herd.requiredID())
+                guard try WorkingMapper.makeSessionDetail(from: session) == expected else {
+                    throw StaleWorkingSessionError()
+                }
             }
             _ = try WorkingMapper.sessionDate(session)
             guard let rawValue = session.statusRawValue,
@@ -484,6 +491,7 @@ final class CoreDataWorkingRepository:
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem],
+        expectedTreatments: [WorkingTreatmentPlanItem]? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         try WorkingTreatmentPlanRules.validate(plannedTreatments)
@@ -511,6 +519,9 @@ final class CoreDataWorkingRepository:
                 throw WorkingRepositoryError.sessionAlreadyFinished
             }
 
+            if let expectedTreatments, try WorkingMapper.plannedTreatments(session) != expectedTreatments {
+                throw StaleWorkingEditorError()
+            }
             session.plannedTreatmentsData = encodedTreatments
         }
     }

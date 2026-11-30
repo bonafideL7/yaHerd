@@ -428,7 +428,12 @@ struct WorkingFinishSessionView: View {
 
     private func reloadSession() {
         guard isViewingOriginatingHerd, !isFinishing else { return }
+        let previousSession = session
         viewModel.load()
+        if previousSession != session {
+            // The unworked-animal confirmation described an older snapshot.
+            showingUnfinishedConfirmation = false
+        }
         guard viewModel.sessionLoadState == .ready else {
             // An unavailable read is not a new session. Keep the draft and its
             // last successful baseline; prevent changes through an empty picker.
@@ -501,7 +506,7 @@ struct WorkingFinishSessionView: View {
     }
 
     private func completeSession() {
-        guard !isFinishing, canFinish, isViewingOriginatingHerd else { return }
+        guard !isFinishing, canFinish, isViewingOriginatingHerd, let session else { return }
 
         let assignments = orderedItems.map { item in
             let destinationPastureID = exceptionAnimalIDs.contains(item.id)
@@ -521,6 +526,7 @@ struct WorkingFinishSessionView: View {
             do {
                 guard try await viewModel.finishSession(
                     assignments: assignments,
+                    expected: session,
                     originatingHerdID: originatingHerdID,
                     originatingSelectionRevision: originatingSelectionRevision,
                     currentHerdSelection: herdSelection,
