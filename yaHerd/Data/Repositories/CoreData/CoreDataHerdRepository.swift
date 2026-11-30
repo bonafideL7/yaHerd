@@ -64,6 +64,7 @@ final class CoreDataHerdRepository: HerdRepository {
             var available: [AccessibleHerd] = []
             var hasIncompleteRoots = false
             var hasIncompleteOwnedRoots = false
+            var hasUnresolvedSharingMetadata = false
 
             for root in roots {
                 guard let store = root.objectID.persistentStore,
@@ -106,6 +107,10 @@ final class CoreDataHerdRepository: HerdRepository {
                         if metadata != .notConfigured,
                            metadata.access != .readOnly && metadata.access != .readWrite {
                             if metadata.access != .removed { hasIncompleteRoots = true }
+                            if metadata == .unavailable || metadata == .noCachedShare ||
+                                metadata.access == .unknown {
+                                hasUnresolvedSharingMetadata = true
+                            }
                             continue
                         }
                     }
@@ -129,7 +134,8 @@ final class CoreDataHerdRepository: HerdRepository {
                 herds: available,
                 hasIncompleteRoots: hasIncompleteRoots,
                 hasIncompleteOwnedRoots: hasIncompleteOwnedRoots,
-                ambiguousHerdIDs: ambiguousIDs
+                ambiguousHerdIDs: ambiguousIDs,
+                hasUnresolvedSharingMetadata: hasUnresolvedSharingMetadata
             )
         }
         guard !contextFactory.herdImportState.blocksHerdAccess else {

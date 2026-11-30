@@ -44,6 +44,7 @@ final class HerdDirectoryController {
 
     private(set) var herds: [AccessibleHerd] = []
     private(set) var inventoryState: HerdInventoryState = .loading
+    private(set) var hasUnresolvedSharingMetadata = false
     private(set) var errorMessage: String?
 
     private var importedIntegrity: [String: ImportedIntegritySummary] = [:]
@@ -320,6 +321,8 @@ final class HerdDirectoryController {
             }
             let inventory = try repository.fetchHerdInventory()
             hasIncompleteOwnedRoots = inventory.hasIncompleteOwnedRoots
+            hasUnresolvedSharingMetadata = inventory.hasUnresolvedSharingMetadata ||
+                inventory.herds.contains { $0.sharingMetadata == .unavailable }
             if !inventory.ambiguousHerdIDs.isEmpty {
                 inventoryState = .ambiguous
             } else if inventory.hasIncompleteRoots {
@@ -341,6 +344,7 @@ final class HerdDirectoryController {
                 selection.deferCurrentHerdUntilImportReady()
                 selectionGeneration &+= 1
                 herds = []
+                hasUnresolvedSharingMetadata = false
                 importedIntegrity.removeAll()
                 pendingInspectionRevision = nil
                 integrityInspectionFailed = false
