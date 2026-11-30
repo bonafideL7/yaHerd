@@ -358,6 +358,8 @@ final class CoreDataWorkingRepository:
                 throw WorkingRepositoryError.sessionAlreadyFinished
             }
 
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
+            try Self.validateSessionGraph(session, herdID: herd.requiredID())
             let plan = try CoreDataWorkingLifecycleMutation.completionPlan(
                 session: session,
                 assignments: assignments,
@@ -1377,6 +1379,8 @@ private extension CoreDataWorkingRepository {
             session: session,
             herdID: (try herd.requiredID())
         )
+
+        _ = try CoreDataWorkingLifecycleMutation.validatedQueueItems(session, herd: herd)
 
         guard (try queueItem.animal.map { try $0.requiredID() }) == queueItem.animalIDSnapshot || queueItem.animal == nil else {
             throw CoreDataWorkingRepositoryError.invalidSnapshotRelationship(
