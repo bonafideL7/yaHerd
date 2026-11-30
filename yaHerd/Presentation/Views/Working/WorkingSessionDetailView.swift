@@ -22,6 +22,7 @@ struct WorkingSessionDetailView: View {
     @State private var showingEditTreatments = false
     @State private var showingFinish = false
     @State private var showingReopenConfirmation = false
+    @State private var reopenReview: WorkingSessionLifecycleReview?
     @State private var showingError = false
     @State private var isMutatingSession = false
     @State private var originatingHerdID: UUID?
@@ -162,14 +163,15 @@ struct WorkingSessionDetailView: View {
         .confirmationDialog(
             "Reopen Working Session?",
             isPresented: $showingReopenConfirmation,
-            titleVisibility: .visible
-        ) {
+            titleVisibility: .visible,
+            presenting: reopenReview
+        ) { review in
             Button("Reopen Session") {
-                reopenSession()
+                reopenSession(review)
             }
             .disabled(!herdAuthorization.canMutate || isMutatingSession || !isViewingOriginatingHerd)
             Button("Cancel", role: .cancel) {}
-        } message: {
+        } message: { _ in
             Text("The session will become editable again. Animals remain in their current pastures and are not automatically returned to the working pen.")
         }
         .alert("Can’t Update Session", isPresented: $showingError) {
@@ -190,6 +192,7 @@ struct WorkingSessionDetailView: View {
             showingEditTreatments = false
             showingFinish = false
             showingReopenConfirmation = false
+            reopenReview = nil
             showingError = false
             searchText = ""
         }
@@ -434,6 +437,9 @@ struct WorkingSessionDetailView: View {
         if session.status == .finished {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    guard isViewingOriginatingHerd, let originatingHerdID,
+                          let review = viewModel.prepareReopen(expected: session, herdID: originatingHerdID) else { return }
+                    reopenReview = review
                     showingReopenConfirmation = true
                 } label: {
                     Label("Reopen Session", systemImage: "lock.open")
@@ -496,7 +502,7 @@ struct WorkingSessionDetailView: View {
         searchText = ""
     }
 
-    private func reopenSession() {
+    private func reopenSession(_ review: WorkingSessionLifecycleReview) {
         guard !isMutatingSession,
               isViewingOriginatingHerd,
               let originatingHerdID,
@@ -506,6 +512,7 @@ struct WorkingSessionDetailView: View {
         Task { @MainActor in
             defer { isMutatingSession = false }
             let reopened = await viewModel.reopenSession(
+                expected: review,
                 originatingHerdID: originatingHerdID,
                 currentHerdSelection: herdSelection,
                 selectionIsUnchanged: { isViewingOriginatingHerd }

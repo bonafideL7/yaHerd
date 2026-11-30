@@ -130,6 +130,63 @@ final class CoreDataWorkingRepository:
         }
     }
 
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        let (context, herdID) = try makeReadScope()
+        return try context.performAndWait {
+            guard let herd = try lookup.herd(id: herdID, in: context) else {
+                throw HerdRepositoryError.missingHerd
+            }
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
+            guard let session = try lookup.herdOwned(
+                CDWorkingSession.self, id: id, herdID: herdID, in: context
+            ) else { return nil }
+            try Self.validateSessionGraph(session, herdID: herdID)
+            return try Self.makeLifecycleReview(session, herdID: herdID)
+        }
+    }
+
+    private nonisolated static func makeLifecycleReview(
+        _ session: CDWorkingSession, herdID: UUID
+    ) throws -> WorkingSessionLifecycleReview {
+        var records = Set<WorkingSessionOwnedRecord>()
+        for item in (session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? [] {
+            records.insert(.queueLinks(
+                id: try item.requiredID(), animalID: item.animal?.id,
+                collectedFromID: item.collectedFromPasture?.id,
+                destinationID: item.destinationPasture?.id
+            ))
+        }
+        for record in (session.treatmentRecords?.allObjects as? [CDWorkingTreatmentRecord]) ?? [] {
+            records.insert(.treatment(
+                id: try record.requiredID(), date: record.date, itemID: record.treatmentItemID,
+                name: record.itemNameSnapshot, given: record.given, amount: record.doseAmount?.doubleValue,
+                unit: record.doseUnitRawValue, route: record.administrationRouteRawValue,
+                animalSnapshotID: record.animalIDSnapshot, animalID: record.animal?.id
+            ))
+        }
+        for record in (session.healthRecords?.allObjects as? [CDHealthRecord]) ?? [] {
+            records.insert(.health(
+                id: try record.requiredID(), date: record.date, treatment: record.treatment,
+                notes: record.notes, animalID: record.animal?.id
+            ))
+        }
+        for record in (session.pregnancyChecks?.allObjects as? [CDPregnancyCheck]) ?? [] {
+            records.insert(.pregnancy(
+                id: try record.requiredID(), date: record.date, result: record.resultRawValue,
+                technician: record.technician, estimatedDays: record.estimatedDaysPregnant?.intValue,
+                dueDate: record.dueDate, animalID: record.animal?.id, sireID: record.sire?.id
+            ))
+        }
+        let activeAnimals = (session.activeAnimals?.allObjects as? [CDAnimal]) ?? []
+        return WorkingSessionLifecycleReview(
+            herdID: herdID,
+            summary: try WorkingMapper.makeSessionSummary(from: session),
+            detail: try WorkingMapper.makeSessionDetail(from: session),
+            records: records,
+            activeAnimalIDs: Set(try activeAnimals.map { try $0.requiredID() })
+        )
+    }
+
     func fetchQueueItemEditor(
         sessionID: UUID,
         queueItemID: UUID
@@ -405,6 +462,7 @@ final class CoreDataWorkingRepository:
 
     func reopenSession(
         id: UUID,
+        expected: WorkingSessionLifecycleReview? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let lookup = self.lookup
@@ -426,6 +484,13 @@ final class CoreDataWorkingRepository:
                 )
             }
 
+            let herdID = try herd.requiredID()
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
+            try Self.validateSessionGraph(session, herdID: herdID)
+            if let expected, try Self.makeLifecycleReview(session, herdID: herdID) != expected {
+                throw StaleWorkingSessionError()
+            }
+
             switch status {
             case .finished:
                 session.statusRawValue = WorkingSessionStatus.active.rawValue
@@ -439,6 +504,7 @@ final class CoreDataWorkingRepository:
 
     func deleteSession(
         id: UUID,
+        expected: WorkingSessionLifecycleReview? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let lookup = self.lookup
@@ -460,6 +526,10 @@ final class CoreDataWorkingRepository:
                 session,
                 herdID: (try herd.requiredID())
             )
+
+            if let expected, try Self.makeLifecycleReview(session, herdID: herd.requiredID()) != expected {
+                throw StaleWorkingSessionError()
+            }
 
             // Finished sessions may have no animals left in their working pen.
             // Deleting the session still removes its linked treatment, health,

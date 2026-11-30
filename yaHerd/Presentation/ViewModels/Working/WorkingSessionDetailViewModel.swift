@@ -65,10 +65,25 @@ final class WorkingSessionDetailViewModel: ObservableObject {
         }
     }
 
+    func prepareReopen(expected: WorkingSessionDetailSnapshot, herdID: UUID) -> WorkingSessionLifecycleReview? {
+        do {
+            guard let review = try repository.fetchSessionLifecycleReview(id: sessionID),
+                  review.herdID == herdID, review.detail == expected else {
+                throw StaleWorkingSessionError()
+            }
+            return review
+        } catch {
+            _ = load()
+            errorMessage = UserVisibleErrorMessage.make(error)
+            return nil
+        }
+    }
+
     /// Ignore a queued command or completion after the originating Herd
     /// changes. A write already started remains scoped to its original Herd.
     @discardableResult
     func reopenSession(
+        expected: WorkingSessionLifecycleReview,
         originatingHerdID: UUID,
         currentHerdSelection: any CurrentHerdSelectionReading,
         selectionIsUnchanged: @MainActor () -> Bool
@@ -80,7 +95,7 @@ final class WorkingSessionDetailViewModel: ObservableObject {
         }
 
         do {
-            try await repository.reopenSession(id: sessionID)
+            try await repository.reopenSession(id: sessionID, expected: expected)
             guard !Task.isCancelled,
                   currentHerdSelection.currentHerdID == originatingHerdID,
                   selectionIsUnchanged() else {
@@ -93,6 +108,7 @@ final class WorkingSessionDetailViewModel: ObservableObject {
                   selectionIsUnchanged() else {
                 return false
             }
+            _ = load()
             errorMessage = UserVisibleErrorMessage.make(error)
             return false
         }

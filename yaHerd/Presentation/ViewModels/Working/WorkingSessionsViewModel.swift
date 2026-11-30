@@ -82,6 +82,7 @@ final class WorkingSessionsViewModel: ObservableObject {
     @discardableResult
     func deleteSession(
         id: UUID,
+        expected: WorkingSessionLifecycleReview,
         originatingHerdID: UUID,
         originatingSelectionRevision: UInt64,
         currentHerdSelection: AppCurrentHerdSelection
@@ -92,7 +93,7 @@ final class WorkingSessionsViewModel: ObservableObject {
             return false
         }
 
-        try await repository.deleteSession(id: id)
+        try await repository.deleteSession(id: id, expected: expected)
 
         guard !Task.isCancelled,
               currentHerdSelection.currentHerdID == originatingHerdID,
