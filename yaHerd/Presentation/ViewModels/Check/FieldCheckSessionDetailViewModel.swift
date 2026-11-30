@@ -447,6 +447,7 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         input: FieldCheckFindingInput,
+        expected: FieldCheckFindingSnapshot,
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async -> Bool {
@@ -455,7 +456,8 @@ final class FieldCheckSessionDetailViewModel {
                 try await repository.updateFinding(
                     sessionID: sessionID,
                     findingID: findingID,
-                    input: input
+                    input: input,
+                    expected: expected
                 )
                 guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
@@ -472,6 +474,7 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         status: FieldCheckFindingStatus,
+        expected: FieldCheckFindingSnapshot,
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
@@ -480,7 +483,8 @@ final class FieldCheckSessionDetailViewModel {
                 try await repository.updateFindingStatus(
                     sessionID: sessionID,
                     findingID: findingID,
-                    status: status
+                    status: status,
+                    expected: expected
                 )
                 guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
@@ -496,6 +500,7 @@ final class FieldCheckSessionDetailViewModel {
     func deleteFinding(
         sessionID: UUID,
         findingID: UUID,
+        expected: FieldCheckFindingSnapshot,
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
@@ -503,7 +508,8 @@ final class FieldCheckSessionDetailViewModel {
             do {
                 try await repository.deleteFinding(
                     sessionID: sessionID,
-                    findingID: findingID
+                    findingID: findingID,
+                    expected: expected
                 )
                 guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
@@ -857,6 +863,7 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         input: FieldCheckFindingInput,
+        expected: FieldCheckFindingSnapshot,
         animalRepository: any AnimalDetailRepository,
         fieldCheckRepository: any FieldCheckAnimalDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
@@ -866,7 +873,8 @@ final class FieldCheckAnimalDetailViewModel {
                 try await fieldCheckRepository.updateFinding(
                     sessionID: sessionID,
                     findingID: findingID,
-                    input: input
+                    input: input,
+                    expected: expected
                 )
                 guard mayContinue() else { return false }
                 self.refresh(
@@ -889,6 +897,7 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         status: FieldCheckFindingStatus,
+        expected: FieldCheckFindingSnapshot,
         animalRepository: any AnimalDetailRepository,
         fieldCheckRepository: any FieldCheckAnimalDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
@@ -898,7 +907,8 @@ final class FieldCheckAnimalDetailViewModel {
                 try await fieldCheckRepository.updateFindingStatus(
                     sessionID: sessionID,
                     findingID: findingID,
-                    status: status
+                    status: status,
+                    expected: expected
                 )
                 guard mayContinue() else { return false }
                 self.refresh(
@@ -920,6 +930,7 @@ final class FieldCheckAnimalDetailViewModel {
         animalID: UUID,
         sessionID: UUID,
         findingID: UUID,
+        expected: FieldCheckFindingSnapshot,
         animalRepository: any AnimalDetailRepository,
         fieldCheckRepository: any FieldCheckAnimalDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
@@ -928,7 +939,8 @@ final class FieldCheckAnimalDetailViewModel {
             do {
                 try await fieldCheckRepository.deleteFinding(
                     sessionID: sessionID,
-                    findingID: findingID
+                    findingID: findingID,
+                    expected: expected
                 )
                 guard mayContinue() else { return false }
                 self.refresh(

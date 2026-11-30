@@ -445,6 +445,7 @@ struct FieldCheckSessionDetailView: View {
                             sessionID: sessionID,
                             findingID: finding.id,
                             input: input,
+                            expected: finding,
                             using: repository,
                             mayContinue: { isPresentingOriginatingHerd }
                     ) else {
@@ -912,6 +913,7 @@ struct FieldCheckSessionDetailView: View {
                                     sessionID: sessionID,
                                     findingID: finding.id,
                                     status: status,
+                                    expected: finding,
                                     using: repository,
                                     mayContinue: { isPresentingOriginatingHerd }
                                 )
@@ -1046,6 +1048,7 @@ struct FieldCheckSessionDetailView: View {
                         sessionID: sessionID,
                         findingID: finding.id,
                         status: status,
+                        expected: finding,
                         using: repository,
                         mayContinue: { isPresentingOriginatingHerd }
                     )
@@ -1061,6 +1064,7 @@ struct FieldCheckSessionDetailView: View {
                             await model.deleteFinding(
                                 sessionID: sessionID,
                                 findingID: finding.id,
+                                expected: finding,
                                 using: repository,
                                 mayContinue: { isPresentingOriginatingHerd }
                             )

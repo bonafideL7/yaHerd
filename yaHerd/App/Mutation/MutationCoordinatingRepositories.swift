@@ -391,6 +391,24 @@ struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
+    func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput, expected: FieldCheckFindingSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.updateFinding(sessionID: sessionID, findingID: findingID, input: input, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus, expected: FieldCheckFindingSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.updateFindingStatus(sessionID: sessionID, findingID: findingID, status: status, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func deleteFinding(sessionID: UUID, findingID: UUID, expected: FieldCheckFindingSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.deleteFinding(sessionID: sessionID, findingID: findingID, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
     func deleteFinding(sessionID: UUID, findingID: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.deleteFinding(sessionID: sessionID, findingID: findingID)

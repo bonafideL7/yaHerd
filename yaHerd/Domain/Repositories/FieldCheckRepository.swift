@@ -98,6 +98,29 @@ protocol FieldCheckFindingWriting {
     func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput) async throws
     func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus) async throws
     func deleteFinding(sessionID: UUID, findingID: UUID) async throws
+    func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput, expected: FieldCheckFindingSnapshot) async throws
+    func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus, expected: FieldCheckFindingSnapshot) async throws
+    func deleteFinding(sessionID: UUID, findingID: UUID, expected: FieldCheckFindingSnapshot) async throws
+}
+
+struct StaleFieldCheckFindingError: LocalizedError {
+    var errorDescription: String? {
+        "This finding changed or was removed. Review the current finding before trying again."
+    }
+}
+
+extension FieldCheckFindingWriting {
+    func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput, expected: FieldCheckFindingSnapshot) async throws {
+        throw StaleFieldCheckFindingError()
+    }
+
+    func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus, expected: FieldCheckFindingSnapshot) async throws {
+        throw StaleFieldCheckFindingError()
+    }
+
+    func deleteFinding(sessionID: UUID, findingID: UUID, expected: FieldCheckFindingSnapshot) async throws {
+        throw StaleFieldCheckFindingError()
+    }
 }
 
 @MainActor
