@@ -550,6 +550,14 @@ final class CoreDataAnimalRepository:
     }
 
     func delete(ids: [UUID]) throws {
+        try deleteAnimals(ids: ids, expected: nil)
+    }
+
+    func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws {
+        try deleteAnimals(ids: [expected.id], expected: expected)
+    }
+
+    private func deleteAnimals(ids: [UUID], expected: AnimalDetailSnapshot?) throws {
         let ids = CoreDataAnimalMutation.unique(ids)
         guard !ids.isEmpty else {
             return
@@ -562,6 +570,12 @@ final class CoreDataAnimalRepository:
                 in: context
             )
             let targetIDs = Set(try targets.map { try $0.requiredID() })
+            if let expected {
+                guard targets.count == 1, let target = targets.first,
+                      try CoreDataAnimalProjection.detail(target) == expected else {
+                    throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+                }
+            }
             guard !targetIDs.isEmpty else {
                 return
             }

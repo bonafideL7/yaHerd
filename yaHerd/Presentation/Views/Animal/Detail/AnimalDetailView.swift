@@ -190,7 +190,7 @@ struct AnimalDetailView: View {
         }
         .sheet(item: $permanentDeleteReviewDetail) { reviewDetail in
             AnimalPermanentDeleteReviewView(detail: reviewDetail) {
-                viewModel.delete(animalID: animalID, using: repository, selection: herdSelection)
+                viewModel.delete(animalID: animalID, expected: reviewDetail, using: repository, selection: herdSelection)
             }
             .presentationDetents([.large])
         }
@@ -538,9 +538,9 @@ struct AnimalDetailView: View {
                 guard herdAuthorization.canDelete else { return nil }
                 return viewModel.preparePermanentDeleteReview(animalID: animalID, using: repository, selection: herdSelection)
             },
-            onDelete: {
+            onDelete: { reviewDetail in
                 guard herdAuthorization.canDelete else { return }
-                viewModel.delete(animalID: animalID, using: repository, selection: herdSelection)
+                viewModel.delete(animalID: animalID, expected: reviewDetail, using: repository, selection: herdSelection)
             }
         )
     }

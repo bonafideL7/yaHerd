@@ -70,6 +70,12 @@ struct MutationPublishingAnimalRepository: AnimalRepository {
         return result
     }
 
+    func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws {
+        try writePolicy.validateCanWrite()
+        try base.deleteReviewedAnimal(expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+    }
+
     func delete(ids: [UUID]) throws {
         try writePolicy.validateCanWrite()
         try base.delete(ids: ids)

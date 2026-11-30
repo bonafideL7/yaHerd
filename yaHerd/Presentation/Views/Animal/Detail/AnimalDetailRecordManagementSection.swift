@@ -10,7 +10,7 @@ struct AnimalDetailRecordManagementSection: View {
     let onRestore: () -> Void
     let onArchive: () -> Void
     let onPreparePermanentDelete: () -> AnimalDetailSnapshot?
-    let onDelete: () -> Void
+    let onDelete: (AnimalDetailSnapshot) -> Void
 
     @State private var showingArchiveConfirmation = false
     @State private var permanentDeleteReviewDetail: AnimalDetailSnapshot?
@@ -87,7 +87,7 @@ struct AnimalPermanentDeleteReviewView: View {
     @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let detail: AnimalDetailSnapshot
-    let onDelete: () -> Void
+    let onDelete: (AnimalDetailSnapshot) -> Void
 
     private var tagCount: Int {
         detail.activeTags.count + detail.inactiveTags.count
@@ -156,7 +156,7 @@ struct AnimalPermanentDeleteReviewView: View {
                     Button("Delete Permanently", role: .destructive) {
                         guard herdAuthorization.canDelete else { return }
                         dismiss()
-                        onDelete()
+                        onDelete(detail)
                     }
                     .disabled(!herdAuthorization.canDelete)
                 }
