@@ -334,9 +334,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         try await updateNotes(sessionID: sessionID, notes: notes, beforeSave: nil)
     }
 
+    func updateNotes(sessionID: UUID, notes: String, expectedNotes: String) async throws {
+        try await updateNotes(sessionID: sessionID, notes: notes, expectedNotes: expectedNotes, beforeSave: nil)
+    }
+
     func updateNotes(
         sessionID: UUID,
         notes: String,
+        expectedNotes: String? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -350,6 +355,10 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw FieldCheckRepositoryError.sessionNotFound
             }
             try Self.ensureSessionIsEditable(session)
+            if let expectedNotes,
+               session.notes.trimmingCharacters(in: .whitespacesAndNewlines) != expectedNotes.trimmingCharacters(in: .whitespacesAndNewlines) {
+                throw StaleFieldCheckNotesError()
+            }
             session.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
