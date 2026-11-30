@@ -46,6 +46,24 @@ final class HerdDirectoryController {
     private(set) var inventoryState: HerdInventoryState = .loading
     private(set) var errorMessage: String?
 
+    private var importedIntegrity: [String: ImportedIntegritySummary] = [:]
+
+    var observedIntegrityConflicts: Int {
+        guard !readImportState().blocksHerdAccess else { return 0 }
+        return importedIntegrity.values.reduce(0) { $0 + $1.conflictCount }
+    }
+
+    var observedIncompleteRecords: Int {
+        guard !readImportState().blocksHerdAccess else { return 0 }
+        return importedIntegrity.values.reduce(0) { $0 + $1.incomplete }
+    }
+
+    var hasObservedIntegrity: Bool { !importedIntegrity.isEmpty }
+
+    func recordImportedIntegrity(storeID: String, summary: ImportedIntegritySummary?) {
+        importedIntegrity[storeID] = summary
+    }
+
     var selectedHerdID: UUID? { selection.currentHerdID }
 
     var canCreateHerd: Bool {
@@ -264,6 +282,7 @@ final class HerdDirectoryController {
                 selection.deferCurrentHerdUntilImportReady()
                 selectionGeneration &+= 1
                 herds = []
+                importedIntegrity.removeAll()
                 throw error
             }
             inventoryState = .unavailable
