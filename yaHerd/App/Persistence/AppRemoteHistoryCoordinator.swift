@@ -14,6 +14,7 @@ final class AppRemoteHistoryCoordinator {
         herdDirectory: HerdDirectoryController
     ) {
         self.wakeups = wakeups
+        herdDirectory.configureIntegrityInspection { wakeups.requestIntegrityInspection() }
         let consumer = CoreDataPersistentHistoryConsumer(contextFactory: contextFactory)
         task = Task { @MainActor in
             await consumer.run(wakeups: wakeups, refreshInventory: {
@@ -24,6 +25,10 @@ final class AppRemoteHistoryCoordinator {
             }, reportIntegrity: { storeID, summary in
                 guard !contextFactory.herdImportState.blocksHerdAccess else { return }
                 herdDirectory.recordImportedIntegrity(storeID: storeID, summary: summary)
+            }, reportInspection: { revision, summaries in
+                herdDirectory.recordCompletedIntegrityInspection(
+                    revision: revision, summaries: summaries
+                )
             }) { changes in
                 guard !contextFactory.herdImportState.blocksHerdAccess else { return false }
                 // Resolve access first; feature reloads must see the new selection.
