@@ -450,15 +450,15 @@ final class CoreDataAppHerdBootstrapperTests: XCTestCase {
 
     @MainActor
     func testDevelopmentImportAndConfigurationFailuresAreNotClassifiedAsStoreCorruption() {
-        XCTAssertTrue(CloudKitDevelopmentLaunch.isImportPending(HerdRepositoryError.missingHerd))
-        XCTAssertTrue(CloudKitDevelopmentLaunch.isImportPending(
+        XCTAssertTrue(HerdImportReadiness.isImportPending(HerdRepositoryError.missingHerd))
+        XCTAssertTrue(HerdImportReadiness.isImportPending(
             CoreDataHerdMappingError.missingName(herdID: UUID())
         ))
         let missingOwnership = CoreDataReadModelError.invalidHerdOwnership(
             entity: CDPasture.coreDataEntityName, id: UUID(),
             expectedHerdID: UUID(), actualHerdID: nil
         )
-        XCTAssertTrue(CloudKitDevelopmentLaunch.isImportPending(missingOwnership))
+        XCTAssertTrue(HerdImportReadiness.isImportPending(missingOwnership))
         let mismatchedOwnership = CoreDataReadModelError.invalidHerdOwnership(
             entity: CDPasture.coreDataEntityName, id: UUID(),
             expectedHerdID: UUID(), actualHerdID: UUID()
@@ -469,22 +469,22 @@ final class CoreDataAppHerdBootstrapperTests: XCTestCase {
         let missingCheckSession = CoreDataFieldCheckMappingError.missingAnimalCheckSession(
             checkID: UUID()
         )
-        XCTAssertTrue(CloudKitDevelopmentLaunch.isImportPending(missingFindingSession))
-        XCTAssertTrue(CloudKitDevelopmentLaunch.isImportPending(missingCheckSession))
-        XCTAssertFalse(CloudKitDevelopmentLaunch.isImportPending(
+        XCTAssertTrue(HerdImportReadiness.isImportPending(missingFindingSession))
+        XCTAssertTrue(HerdImportReadiness.isImportPending(missingCheckSession))
+        XCTAssertFalse(HerdImportReadiness.isImportPending(
             CoreDataFieldCheckMappingError.invalidFindingType(
                 findingID: UUID(), value: "unknown"
             )
         ))
 
-        XCTAssertFalse(CloudKitDevelopmentLaunch.isImportPending(mismatchedOwnership))
+        XCTAssertFalse(HerdImportReadiness.isImportPending(mismatchedOwnership))
         XCTAssertNotNil(
             CloudKitDevelopmentLaunch.nonStorageStartupMessage(for: mismatchedOwnership)
         )
-        XCTAssertFalse(CloudKitDevelopmentLaunch.isImportPending(
+        XCTAssertFalse(HerdImportReadiness.isImportPending(
             CoreDataAppHerdBootstrapError.multipleLocalHerds(count: 2)
         ))
-        XCTAssertFalse(CloudKitDevelopmentLaunch.isImportPending(
+        XCTAssertFalse(HerdImportReadiness.isImportPending(
             CoreDataPersistenceError.storeLoadFailed(
                 url: nil, description: "SQLite could not be opened"
             )
@@ -723,7 +723,7 @@ final class CoreDataAppHerdBootstrapperTests: XCTestCase {
             using: assembly, requestedHerdID: herdID
         )
         do {
-            try await CloudKitDevelopmentLaunch.validateHomeReadiness(app)
+            try await HerdImportReadiness.validateHomeReadiness(app)
             XCTFail("An ownerless imported Pasture must delay development Home.")
         } catch {
             XCTAssertEqual(
@@ -735,7 +735,7 @@ final class CoreDataAppHerdBootstrapperTests: XCTestCase {
                     actualHerdID: nil
                 )
             )
-            XCTAssertTrue(CloudKitDevelopmentLaunch.isImportPending(error))
+            XCTAssertTrue(HerdImportReadiness.isImportPending(error))
         }
 
         try writer.performAndWait {
@@ -748,7 +748,7 @@ final class CoreDataAppHerdBootstrapperTests: XCTestCase {
         }
 
         // The same imported IDs and stores now satisfy the actual Home queries.
-        try await CloudKitDevelopmentLaunch.validateHomeReadiness(app)
+        try await HerdImportReadiness.validateHomeReadiness(app)
         let reader = assembly.contextFactory.makeReadContext()
         try reader.performAndWait {
             let request = NSFetchRequest<CDHerd>(entityName: CDHerd.coreDataEntityName)
