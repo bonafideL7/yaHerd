@@ -1,4 +1,5 @@
 import CloudKit
+import CryptoKit
 @preconcurrency import CoreData
 import Foundation
 import Synchronization
@@ -8,6 +9,101 @@ import Combine
 enum CoreDataStoreAccessMode: Equatable, Sendable {
     case readWrite
     case readOnly
+}
+
+/// A mirrored store must not be opened using an unverified Apple Account.
+/// The binding is written beside the stores before mirroring can start, so it
+/// survives process termination and ordinary restoration of the app directory.
+enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
+    case accountUnavailable
+    case differentAccount
+    case unboundMirroredStore
+    case adoptionRequired
+    case bindingUnavailable
+    case mirroredStoreRequiresCloudKit
+
+    var errorDescription: String? {
+        switch self {
+        case .accountUnavailable:
+            "The current iCloud account could not be verified. Check iCloud access and try again. Existing store files have not been replaced."
+        case .differentAccount:
+            "These local stores belong to another Apple Account. Return to the original account to open them. yaHerd will not reassign, delete or upload them to a different account."
+        case .unboundMirroredStore:
+            "Existing mirrored store files have no verified account binding. They have been left untouched. For development, use a known local-only backup or a clean installation instead of adopting these caches."
+        case .adoptionRequired:
+            "An existing private store has no verified account binding. Only proceed if it contains your original local-only Herd data and you intend to synchronize it with your currently signed-in Apple Account."
+        case .bindingUnavailable:
+            "The local account binding could not be read or saved. Existing files have not been replaced."
+        case .mirroredStoreRequiresCloudKit:
+            "These files may contain iCloud data. Open them in the iCloud-enabled build using their original account. Local-only mode cannot safely expose them."
+        }
+    }
+}
+
+enum CloudKitStoreAccountBinding {
+    private static let fileName = "yaHerd-cloud-account.v1"
+
+    private static func bindingURL(for storeURL: URL) -> URL {
+        storeURL.deletingLastPathComponent().appendingPathComponent(fileName)
+    }
+
+    static func hasStoreArtifacts(at url: URL, fileManager: FileManager = .default) -> Bool {
+        ["", "-wal", "-shm", "-journal"].contains {
+            fileManager.fileExists(atPath: url.path + $0)
+        }
+    }
+
+    /// Used by local-only startup and recovery; the sidecar is never exported.
+    static func mayContainCloudRecords(at privateURL: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: bindingURL(for: privateURL).path) ||
+            hasStoreArtifacts(
+                at: privateURL.deletingLastPathComponent()
+                    .appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName),
+                fileManager: fileManager
+            )
+    }
+
+    static func verifyAndBind(
+        privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool
+    ) async throws {
+        let cloud = CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
+        let digest: Data
+        do {
+            guard try await cloud.accountStatus() == .available else {
+                throw CloudKitStoreAccessError.accountUnavailable
+            }
+            let user = try await cloud.userRecordID()
+            digest = Data(SHA256.hash(data: Data(user.recordName.utf8)))
+        } catch {
+            // Do not expose account record names, transport payloads or URLs.
+            throw CloudKitStoreAccessError.accountUnavailable
+        }
+        try Task.checkCancellation()
+        let url = bindingURL(for: privateURL)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let existing: Data
+            do { existing = try Data(contentsOf: url) }
+            catch { throw CloudKitStoreAccessError.bindingUnavailable }
+            guard existing.count == digest.count else {
+                throw CloudKitStoreAccessError.bindingUnavailable
+            }
+            guard existing == digest else { throw CloudKitStoreAccessError.differentAccount }
+            return
+        }
+        guard !hasStoreArtifacts(at: sharedURL) else {
+            throw CloudKitStoreAccessError.unboundMirroredStore
+        }
+        if hasStoreArtifacts(at: privateURL), !allowLocalAdoption {
+            throw CloudKitStoreAccessError.adoptionRequired
+        }
+        // Atomic, exclusive creation: never replace a binding, even after a
+        // failed store load. A racing launch must not adopt a different owner.
+        do {
+            try digest.write(to: url, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            throw CloudKitStoreAccessError.bindingUnavailable
+        }
+    }
 }
 
 /// Local SQLite contents alone cannot establish whether iCloud has finished importing.
@@ -124,6 +220,7 @@ private final class HerdImportResults: Sendable {
         var setup: [String: Outcome] = [:]
         var exports: [String: Outcome] = [:]
         var accountChanged = false
+        var storesAttached = false
         var authenticationOutcomes: [String: Outcome] = [:]
     }
 
@@ -227,8 +324,22 @@ private final class HerdImportResults: Sendable {
         }
     }
 
-    func invalidateAccount() {
-        state.withLock { $0.accountChanged = true }
+    /// Invalidate access immediately. If attachment completed, schedule
+    /// detachment outside this lock; during loading the loader owns cleanup.
+    func invalidateAccount() -> Bool {
+        state.withLock {
+            guard !$0.accountChanged else { return false }
+            $0.accountChanged = true
+            return $0.storesAttached
+        }
+    }
+
+    func finishAttachment() -> Bool {
+        state.withLock {
+            guard !$0.accountChanged else { return false }
+            $0.storesAttached = true
+            return true
+        }
     }
 
     func importState(for identifiers: [String?]) -> HerdImportState {
@@ -446,19 +557,21 @@ final class CoreDataPersistentContainer {
     /// reads and writes are store-qualified.
     static func loadCloudKit(
         storeURL: URL,
-        mirroringEnabled: Bool
+        mirroringEnabled: Bool,
+        allowLocalAdoption: Bool = false
     ) async throws -> CoreDataPersistentContainer {
         let descriptions = cloudKitStoreDescriptions(privateStoreURL: storeURL)
         if !mirroringEnabled {
             descriptions.forEach { $0.cloudKitContainerOptions = nil }
         }
-        return try await loadCloudKit(storeDescriptions: descriptions)
+        return try await loadCloudKit(storeDescriptions: descriptions, allowLocalAdoption: allowLocalAdoption)
     }
 
     /// The same dual-store loading path can be exercised with mirroring disabled
     /// in unsigned simulator tests; production descriptions retain CloudKit options.
     static func loadCloudKit(
-        storeDescriptions: [NSPersistentStoreDescription]
+        storeDescriptions: [NSPersistentStoreDescription],
+        allowLocalAdoption: Bool = false
     ) async throws -> CoreDataPersistentContainer {
         guard storeDescriptions.count == 2 else {
             throw CoreDataPersistenceError.storeLoadFailed(
@@ -585,16 +698,28 @@ final class CoreDataPersistentContainer {
                 }
             }
         }
-        // A changed account is not the same as a transient network failure.
-        // Stop exposing this session's mirrored records until stores can be
-        // opened for the new account; full account isolation is a later stage.
+        // Subscribe before checking identity or attaching either store.
+        // Account transitions invalidate all reads/writes for this lifetime;
+        // detach the old account's stores without deleting any SQLite files.
+        let coordinator = container.persistentStoreCoordinator
         let accountObserver = importResults.map { results in
             NotificationCenter.default.addObserver(
                 forName: .CKAccountChanged, object: nil, queue: nil
             ) { _ in
-                results.invalidateAccount()
+                let attached = results.invalidateAccount()
+                historyWakeups?.finish()
                 NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
                 NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
+                if attached {
+                    coordinator.perform {
+                        for store in coordinator.persistentStores {
+                            do { try coordinator.remove(store) }
+                            catch {
+                                ReliabilityLog.persistence.error("operation=account-store-detach failed")
+                            }
+                        }
+                    }
+                }
             }
         }
         var storesLoaded = false
@@ -608,6 +733,15 @@ final class CoreDataPersistentContainer {
         }
 
         do {
+            if let importResults {
+                try await CloudKitStoreAccountBinding.verifyAndBind(
+                    privateURL: privateURL, sharedURL: sharedURL,
+                    allowLocalAdoption: allowLocalAdoption
+                )
+                guard importResults.importState(for: []) != .accountChanged else {
+                    throw CloudKitStoreAccessError.accountUnavailable
+                }
+            }
             try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<Void, Error>) in
                 let progress = Mutex(StoreLoadProgress(
@@ -634,6 +768,9 @@ final class CoreDataPersistentContainer {
                         }
                     }
                 }
+            }
+            if let importResults, !importResults.finishAttachment() {
+                throw CloudKitStoreAccessError.accountUnavailable
             }
         } catch {
             // All load callbacks have finished. A partially opened topology
@@ -740,6 +877,10 @@ final class CoreDataPersistentContainer {
         storeType: String,
         accessMode: CoreDataStoreAccessMode
     ) async throws -> CoreDataPersistentContainer {
+        if accessMode == .readWrite, let storeURL,
+           CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL) {
+            throw CloudKitStoreAccessError.mirroredStoreRequiresCloudKit
+        }
         let model = try loadModel()
         let container = NSPersistentContainer(name: modelName, managedObjectModel: model)
 
@@ -1604,6 +1745,7 @@ final class HerdInvitationInbox: ObservableObject {
     @Published private(set) var availableCount = 0
     private var pending: [HerdInvitation] = []
     private var activeIdentity: String?
+    private var accessGeneration = UUID()
     private var handler: (@MainActor (HerdInvitation) async throws -> Void)?
 
     private init() {}
@@ -1628,24 +1770,33 @@ final class HerdInvitationInbox: ObservableObject {
     }
 
     func clearAvailability() {
+        accessGeneration = UUID()
+        pending.removeAll()
         importingIdentities = []
         availableCount = 0
+        message = nil
     }
 
     private func drain() {
         guard activeIdentity == nil, let handler, !pending.isEmpty else { return }
         let invitation = pending.removeFirst()
         activeIdentity = invitation.identity
+        let generation = accessGeneration
         Task { @MainActor in
+            defer {
+                activeIdentity = nil
+                drain()
+            }
             do {
+                guard generation == accessGeneration else { return }
                 try await handler(invitation)
+                guard generation == accessGeneration else { return }
                 importingIdentities.insert(invitation.identity)
                 message = "Invitation accepted. Check Herds for import progress."
             } catch {
+                guard generation == accessGeneration else { return }
                 message = (error as? HerdInvitationError)?.localizedDescription ?? HerdInvitationError.failed.localizedDescription
             }
-            activeIdentity = nil
-            drain()
         }
     }
 }

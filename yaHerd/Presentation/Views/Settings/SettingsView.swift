@@ -175,7 +175,7 @@ private struct StorageActivityView: View {
             Section {
                 switch cloud.accessState {
                 case .accountChanged:
-                    Label("Account changed. Reopen yaHerd to check access.", systemImage: "exclamationmark.icloud")
+                    Label("Account changed. Reopen yaHerd using the original Apple Account.", systemImage: "exclamationmark.icloud")
                 case .accountUnavailable:
                     Label("Account authorization unavailable. Check iCloud sign-in.", systemImage: "exclamationmark.icloud")
                 case .waiting:
@@ -196,7 +196,7 @@ private struct StorageActivityView: View {
             } header: {
                 Text("iCloud")
             } footer: {
-                Text("These are the latest observed operations this session, not confirmation that every change has reached iCloud or another device. Offline edits use locally known access; the server may reject changes if sharing access has been removed.")
+                Text("These are the latest observed operations this session, not confirmation that every change has reached iCloud or another device. Offline edits use locally known access; the server may reject changes if sharing access has been removed. Before signing out or disabling iCloud, verify recent changes on another authorized device. The system may remove cached records, including changes not yet uploaded.")
             }
 
             if !cloud.accessState.blocksHerdAccess {
