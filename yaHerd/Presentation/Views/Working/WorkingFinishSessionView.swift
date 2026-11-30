@@ -537,6 +537,10 @@ struct WorkingFinishSessionView: View {
                 guard !Task.isCancelled,
                       herdSelection.currentHerdID == originatingHerdID,
                       herdSelection.selectionRevision == originatingSelectionRevision else { return }
+                // Mutation notifications received while finishing were deferred.
+                // Re-read and reconcile the existing destination draft before retry.
+                isFinishing = false
+                reloadSession()
                 errorMessage = UserVisibleErrorMessage.make(error)
                 showingError = true
             }
