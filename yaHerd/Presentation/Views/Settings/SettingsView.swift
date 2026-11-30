@@ -177,6 +177,10 @@ private struct StorageActivityView: View {
                             LabeledContent("Primary tag conflicts", value: String(summary.primaryConflicts))
                             LabeledContent("Session conflicts", value: String(summary.sessionConflicts))
                             LabeledContent("Duplicate logical records", value: String(summary.logicalDuplicates))
+                            LabeledContent("Potential pasture conflicts", value: String(summary.potentialPastureConflicts))
+                            if summary.potentialPastureConflicts > 0 {
+                                Text("Review unassigned active animals whose latest recorded destination no longer exists. Confirm their actual location with other Herd members before assigning a pasture. A missing destination may also reflect an intentional change or an incomplete import.")
+                            }
                             if summary.conflictCount > 0 {
                                 Text("Review affected records with the other Herd members. For primary tag conflicts, open the animal's tags and explicitly choose the correct primary tag. Do not delete records just to clear a warning.")
                             }

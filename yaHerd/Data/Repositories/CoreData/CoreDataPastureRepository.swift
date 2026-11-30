@@ -174,7 +174,11 @@ final class CoreDataPastureRepository:
             throw PastureValidationError.duplicateName(input.name)
         }
         return try performWrite { context, herd in
-            let nextSortOrder = (try Self.fetchPastures(herd: herd, in: context).map(\.sortOrder).max() ?? -1) + 1
+            let pastures = try Self.fetchPastures(herd: herd, in: context)
+            guard !pastures.contains(where: { $0.name?.caseInsensitiveCompare(input.name) == .orderedSame }) else {
+                throw PastureValidationError.duplicateName(input.name)
+            }
+            let nextSortOrder = (pastures.map(\.sortOrder).max() ?? -1) + 1
             let pasture = CDPasture(context: context)
             pasture.id = try self.uniqueID(for: CDPasture.self, herdID: (try herd.requiredID()), in: context)
             pasture.name = input.name
@@ -236,6 +240,8 @@ final class CoreDataPastureRepository:
         try performWrite { context, herd in
             let allPastures = try Self.fetchPastures(herd: herd, in: context)
             let byID = Dictionary(uniqueKeysWithValues: try allPastures.map { (try $0.requiredID(), $0) })
+            let missing = ids.filter { byID[$0] == nil }
+            guard missing.isEmpty else { throw PastureRepositoryError.pastureIDsNotFound(missing) }
             for (index, id) in ids.enumerated() {
                 byID[id]?.sortOrder = Int64(index)
             }
@@ -300,6 +306,11 @@ final class CoreDataPastureRepository:
             throw PastureValidationError.duplicateName(input.name)
         }
         return try performWrite { context, herd in
+            guard try !Self.fetchGroups(herd: herd, in: context).contains(where: {
+                $0.name?.caseInsensitiveCompare(input.name) == .orderedSame
+            }) else {
+                throw PastureValidationError.duplicateName(input.name)
+            }
             let group = CDPastureGroup(context: context)
             group.id = try self.uniqueID(for: CDPastureGroup.self, herdID: (try herd.requiredID()), in: context)
             group.name = input.name
@@ -355,7 +366,11 @@ final class CoreDataPastureRepository:
         try validatePastureGroupIDsExist(ids)
         let groupIDs = Set(ids)
         try performWrite { context, herd in
-            for group in try Self.fetchGroups(herd: herd, in: context) where groupIDs.contains(try group.requiredID()) {
+            let groups = try Self.fetchGroups(herd: herd, in: context)
+            let existingIDs = Set(try groups.map { try $0.requiredID() })
+            let missing = ids.filter { !existingIDs.contains($0) }
+            guard missing.isEmpty else { throw PastureRepositoryError.pastureGroupIDsNotFound(missing) }
+            for group in groups where groupIDs.contains(try group.requiredID()) {
                 context.delete(group)
             }
         }

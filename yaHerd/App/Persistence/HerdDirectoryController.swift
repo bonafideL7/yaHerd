@@ -66,7 +66,8 @@ final class HerdDirectoryController {
             foreignLinks: values.reduce(0) { $0 + $1.foreignLinks },
             primaryConflicts: values.reduce(0) { $0 + $1.primaryConflicts },
             sessionConflicts: values.reduce(0) { $0 + $1.sessionConflicts },
-            logicalDuplicates: values.reduce(0) { $0 + $1.logicalDuplicates }
+            logicalDuplicates: values.reduce(0) { $0 + $1.logicalDuplicates },
+            potentialPastureConflicts: values.reduce(0) { $0 + $1.potentialPastureConflicts }
         )
     }
 
