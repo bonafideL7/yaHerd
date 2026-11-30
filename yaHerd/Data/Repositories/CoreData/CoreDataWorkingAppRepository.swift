@@ -161,6 +161,10 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         try templates.updateTemplate(id: id, name: name, items: items)
     }
 
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        try templates.updateTemplate(id: id, name: name, items: items, expected: expected)
+    }
+
     func deleteTemplates(ids: [UUID]) throws {
         try templates.deleteTemplates(ids: ids)
     }

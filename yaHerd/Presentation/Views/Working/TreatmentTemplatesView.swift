@@ -464,7 +464,8 @@ private struct TreatmentTemplateDetailView: View {
                     try repository.updateTemplate(
                         id: template.id,
                         name: trimmedName,
-                        items: cleanedTreatments
+                        items: cleanedTreatments,
+                        expected: baseline
                     )
                 }
             ) != nil else { return }
