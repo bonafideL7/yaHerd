@@ -235,6 +235,7 @@ final class CoreDataWorkingRepository:
         forQueueItemID queueItemID: UUID,
         inSessionID sessionID: UUID,
         input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         try WorkingTreatmentPlanRules.validate(input.treatmentEntries)
@@ -254,7 +255,15 @@ final class CoreDataWorkingRepository:
                 in: context
             )
             guard let animal = resolved.animal else {
+                if expected != nil { throw StaleWorkingEditorError() }
                 return
+            }
+            if let expected {
+                try Self.validateSessionGraph(resolved.session, herdID: herd.requiredID())
+                let current = try WorkingMapper.makeQueueItemEditorSnapshot(
+                    session: resolved.session, queueItem: resolved.queueItem, animal: animal
+                )
+                guard current == expected else { throw StaleWorkingEditorError() }
             }
 
             let destination: CDPasture?
@@ -302,6 +311,7 @@ final class CoreDataWorkingRepository:
     func deleteWorkData(
         forQueueItemID queueItemID: UUID,
         inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let lookup = self.lookup
@@ -314,7 +324,15 @@ final class CoreDataWorkingRepository:
                 in: context
             )
             guard let animal = resolved.animal else {
+                if expected != nil { throw StaleWorkingEditorError() }
                 return
+            }
+            if let expected {
+                try Self.validateSessionGraph(resolved.session, herdID: herd.requiredID())
+                let current = try WorkingMapper.makeQueueItemEditorSnapshot(
+                    session: resolved.session, queueItem: resolved.queueItem, animal: animal
+                )
+                guard current == expected else { throw StaleWorkingEditorError() }
             }
 
             try CoreDataWorkingWorkDataMutation.deleteAll(
