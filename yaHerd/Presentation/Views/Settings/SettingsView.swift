@@ -289,10 +289,7 @@ private struct HerdSetupView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Toggle("Hard Delete Animals", isOn: $applicationSettings.hardDeleteAnimals)
-                    .disabled(dataAccessMode.isRecoveryMode)
-
-                Text("When enabled, swiping an active animal deletes it permanently instead of archiving it.")
+                Text("Swiping an active animal archives it. Permanent deletion is available only from an archived animal’s detail review.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

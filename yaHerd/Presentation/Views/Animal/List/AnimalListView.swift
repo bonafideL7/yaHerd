@@ -484,7 +484,6 @@ struct AnimalListView: View {
             onCommitInlineEntryFocusLoss: commitInlineEntryFromFocusLoss,
             onCancelInlineEntry: cancelInlineEntry,
             onOpenInlineDetails: openInlineDetails,
-            usesHardDelete: applicationSettings.hardDeleteAnimals,
             onPrimarySwipeAction: { animal in
                 guard let rowSelection else { return }
                 performPrimarySwipeAction(
@@ -868,10 +867,10 @@ struct AnimalListView: View {
         originatingHerdID: UUID,
         originatingSelectionRevision: UInt64
     ) {
-        guard applicationSettings.hardDeleteAnimals ? herdAuthorization.canDelete : herdAuthorization.canUpdate else { return }
+        guard herdAuthorization.canUpdate else { return }
         viewModel.performPrimarySwipeAction(
             animalID: animal.id,
-            hardDelete: applicationSettings.hardDeleteAnimals,
+            hardDelete: false,
             originatingHerdID: originatingHerdID,
             originatingSelectionRevision: originatingSelectionRevision,
             using: repository,

@@ -36,7 +36,6 @@ struct AnimalListContentList: View {
     let onCommitInlineEntryFocusLoss: () -> Void
     let onCancelInlineEntry: () -> Void
     let onOpenInlineDetails: (UUID) -> Void
-    let usesHardDelete: Bool
     let onPrimarySwipeAction: (AnimalSummary) -> Void
     let onRestoreArchivedRecord: (AnimalSummary) -> Void
 
@@ -258,13 +257,9 @@ struct AnimalListContentList: View {
             Button {
                 onPrimarySwipeAction(animal)
             } label: {
-                if usesHardDelete {
-                    Label("Delete", systemImage: "trash")
-                } else {
-                    Label("Archive", systemImage: "archivebox")
-                }
+                Label("Archive", systemImage: "archivebox")
             }
-            .tint(usesHardDelete ? .red : .orange)
+            .tint(.orange)
         }
     }
 
