@@ -21,7 +21,7 @@ final class AppRemoteHistoryCoordinator {
                 // A metadata-only change has no history transaction. Retry
                 // unknown cache reads independently of data acknowledgement.
                 herdDirectory.refresh(reportErrors: false) &&
-                    !herdDirectory.herds.contains { $0.sharingMetadata == .unavailable }
+                    !herdDirectory.hasUnresolvedSharingMetadata
             }, reportIntegrity: { storeID, summary in
                 guard !contextFactory.herdImportState.blocksHerdAccess else { return }
                 herdDirectory.recordImportedIntegrity(storeID: storeID, summary: summary)

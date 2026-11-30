@@ -75,6 +75,9 @@ struct HerdInventory: Sendable {
     let hasIncompleteRoots: Bool
     let hasIncompleteOwnedRoots: Bool
     let ambiguousHerdIDs: Set<UUID>
+    // Hidden roots can still need a metadata retry; do not expose them just
+    // to signal that the inventory has unresolved sharing information.
+    var hasUnresolvedSharingMetadata: Bool = false
 }
 
 
