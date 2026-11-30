@@ -351,7 +351,7 @@ if entitlements != expected_entitlements:
 
 # The dedicated development configuration explicitly pins the CloudKit and
 # APNs environments so a manually initiated schema initialization cannot target
-# production. Normal Debug and Release retain automatic profile selection.
+# production. Distribution selects Production separately below.
 development_entitlements_path = Path("yaHerd/yaHerd-iCloudDevelopment.entitlements")
 try:
     development_entitlements = plistlib.loads(development_entitlements_path.read_bytes())
@@ -365,6 +365,20 @@ else:
     }:
         failures.append(f"{development_entitlements_path}: incorrect development-only capability configuration")
 
+# The distribution build explicitly selects Production. APNs still comes
+# from the signing profile so a development identity is never forced for Release.
+production_entitlements_path = Path("yaHerd/yaHerd-iCloudProduction.entitlements")
+try:
+    production_entitlements = plistlib.loads(production_entitlements_path.read_bytes())
+except (OSError, ValueError, plistlib.InvalidFileException) as error:
+    failures.append(f"{production_entitlements_path}: cannot parse production entitlements: {error}")
+else:
+    if production_entitlements != {
+        **expected_entitlements,
+        "com.apple.developer.icloud-container-environment": "Production",
+    }:
+        failures.append(f"{production_entitlements_path}: incorrect production capability configuration")
+
 # No other entitlement files may enable CloudKit.
 icloud_configuration = re.compile(
     r"\b(?:com\.apple\.developer\.(?:icloud|ubiquity)[A-Za-z0-9_.-]*|"
@@ -372,7 +386,7 @@ icloud_configuration = re.compile(
     re.IGNORECASE,
 )
 for other_entitlements in Path(".").rglob("*.entitlements"):
-    if other_entitlements in (entitlements_path, development_entitlements_path):
+    if other_entitlements in (entitlements_path, development_entitlements_path, production_entitlements_path):
         continue
     for line_number, line in enumerate(other_entitlements.read_text().splitlines(), start=1):
         if icloud_configuration.search(line):
@@ -393,8 +407,16 @@ if not release_settings or 'CODE_SIGN_IDENTITY = "Apple Development";' in releas
         "yaHerd.xcodeproj: Release must not force an Apple Development signing identity"
     )
 
-if project_text.count("CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd.entitlements;") != 2:
-    failures.append("yaHerd.xcodeproj: normal Debug and Release must use standard iCloud entitlements")
+if project_text.count("CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd.entitlements;") != 1:
+    failures.append("yaHerd.xcodeproj: only normal Debug must use standard iCloud entitlements")
+if (
+    project_text.count("CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd-iCloudProduction.entitlements;") != 1
+    or project_text.count("YAHERD_ICLOUD_PRODUCTION") != 1
+    or not release_settings
+    or "CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd-iCloudProduction.entitlements;" not in release_settings.group(1)
+    or 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "YAHERD_ICLOUD_PRODUCTION $(inherited)";' not in release_settings.group(1)
+):
+    failures.append("yaHerd.xcodeproj: only Release must select production mirroring and entitlements")
 
 development_app_settings = re.search(
     r"F00000000000000000000002 /[*] iCloudDevelopment [*]/ = [{].*?buildSettings = [{](.*?)[\r\n][ \t]*[}];",
@@ -435,6 +457,12 @@ for scheme, run_configuration in ((icloud_scheme, "iCloudDevelopment"), (default
     run_action = re.search(r"<LaunchAction[ \t\r\n](.*?)</LaunchAction>", content, re.S)
     if not run_action or f'buildConfiguration = "{run_configuration}"' not in run_action.group(1):
         failures.append(f"{scheme}: unexpected Run build configuration")
+    archive_action = re.search(r"<ArchiveAction[ \t\r\n](.*?)</ArchiveAction>", content, re.S)
+    archive_configuration = "iCloudDevelopment" if scheme == icloud_scheme else "Release"
+    if not archive_action or f'buildConfiguration = "{archive_configuration}"' not in archive_action.group(1):
+        failures.append(f"{scheme}: unexpected Archive build configuration")
+    if scheme == icloud_scheme and 'buildForArchiving = "YES"' in content:
+        failures.append(f"{scheme}: development schema scheme must not archive a distribution build")
     if run_action and "<EnvironmentVariables>" in run_action.group(1):
         variables = re.findall(
             r'<EnvironmentVariable\s+key\s*=\s*"([^"]+)"\s+value\s*=\s*"([^"]+)"\s+isEnabled\s*=\s*"([^"]+)"\s*>',

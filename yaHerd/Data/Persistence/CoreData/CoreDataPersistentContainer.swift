@@ -17,6 +17,7 @@ enum CoreDataStoreAccessMode: Equatable, Sendable {
 enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
     case accountUnavailable
     case differentAccount
+    case differentEnvironment
     case unboundMirroredStore
     case adoptionRequired
     case bindingUnavailable
@@ -28,6 +29,8 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
             "The current iCloud account could not be verified. Check iCloud access and try again. Existing store files have not been replaced."
         case .differentAccount:
             "These local stores belong to another Apple Account. Return to the original account to open them. yaHerd will not reassign, delete or upload them to a different account."
+        case .differentEnvironment:
+            "These local stores belong to a different iCloud environment. Open them with the original development or production build. yaHerd will not copy development records into production."
         case .unboundMirroredStore:
             "Existing mirrored store files have no verified account binding. They have been left untouched. For development, use a known local-only backup or a clean installation instead of adopting these caches."
         case .adoptionRequired:
@@ -66,6 +69,16 @@ enum CloudKitStoreAccountBinding {
     private struct Binding: Codable {
         let accountDigest: Data
         let localIdentityDigest: Data?
+        // Existing prelaunch bindings were created only in development.
+        let environment: String?
+    }
+
+    private static var environment: String {
+        #if YAHERD_ICLOUD_PRODUCTION
+        "Production"
+        #else
+        "Development"
+        #endif
     }
 
     // This is only corroborating evidence about a previously verified
@@ -103,6 +116,9 @@ enum CloudKitStoreAccountBinding {
                 }
             } catch {
                 throw CloudKitStoreAccessError.bindingUnavailable
+            }
+            guard (existing?.environment ?? "Development") == environment else {
+                throw CloudKitStoreAccessError.differentEnvironment
             }
         } else {
             existing = nil
@@ -157,7 +173,8 @@ enum CloudKitStoreAccountBinding {
                let localIdentity, localIdentityDigest() == localIdentity {
                 do {
                     try JSONEncoder().encode(Binding(
-                        accountDigest: digest, localIdentityDigest: localIdentity
+                        accountDigest: digest, localIdentityDigest: localIdentity,
+                        environment: environment
                     )).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 } catch {
                     throw CloudKitStoreAccessError.bindingUnavailable
@@ -175,7 +192,8 @@ enum CloudKitStoreAccountBinding {
         }
         do {
             try JSONEncoder().encode(Binding(
-                accountDigest: digest, localIdentityDigest: localIdentity
+                accountDigest: digest, localIdentityDigest: localIdentity,
+                environment: environment
             )).write(to: url, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
         } catch {
             throw CloudKitStoreAccessError.bindingUnavailable
@@ -930,16 +948,27 @@ final class CoreDataPersistentContainer {
         #endif
     }
 
-    /// Apple's dry-run checks the compiled model without uploading schema records.
+    /// Print the representative schema generated from the current model,
+    /// without uploading those records. Use only disposable development stores.
     func validateCloudKitSchemaDryRun() throws {
-        try mirroredCloudKitContainer().initializeCloudKitSchema(options: [.dryRun])
+        try mirroredCloudKitContainer().initializeCloudKitSchema(options: [.dryRun, .printSchema])
     }
 
     /// Uploads representative records to initialize the CloudKit DEVELOPMENT
     /// schema. Only call from the explicitly opted-in development scheme.
     /// Never call during normal app launch or when provisioned for production.
     func initializeDevelopmentCloudKitSchema() throws {
+        #if YAHERD_ICLOUD_DEVELOPMENT
+        guard herdImportState != .accountChanged, !herdImportState.blocksHerdAccess else {
+            throw CloudKitStoreAccessError.accountUnavailable
+        }
         try mirroredCloudKitContainer().initializeCloudKitSchema(options: [])
+        #else
+        throw CoreDataPersistenceError.storeLoadFailed(
+            url: nil,
+            description: "Schema initialization requires the signed iCloud Development Run configuration."
+        )
+        #endif
     }
 
     private func mirroredCloudKitContainer() throws -> NSPersistentCloudKitContainer {

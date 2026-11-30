@@ -109,9 +109,14 @@ struct yaHerdApp: App {
             let storeURL = try CoreDataPersistentContainer.defaultStoreURL()
             let persistence: CoreDataAppPersistenceAssembly
             let storageMode: AppLaunchStorageMode
-            #if DEBUG
-            // Stage 2 mirroring is enabled only for the dedicated signed
-            // iCloud Development scheme; normal Debug and Release stay local.
+            #if YAHERD_ICLOUD_PRODUCTION
+            persistence = try await openMirroredStores(
+                at: storeURL, allowLocalAdoption: allowLocalAdoption
+            )
+            storageMode = .cloudKitProduction
+            #elseif DEBUG
+            // Ordinary Debug remains local-only. Only the signed development
+            // configuration permits schema commands or development mirroring.
             switch try CloudKitDevelopmentLaunch.resolve(
                 enabled: developmentMirroringRequested,
                 environment: ProcessInfo.processInfo.environment
@@ -127,8 +132,8 @@ struct yaHerdApp: App {
                         initialize: initialize
                     )
                     let message = initialize
-                        ? "Development schema validation and initialization succeeded. No application Herd store was opened."
-                        : "Development schema dry run succeeded. No schema records were uploaded."
+                        ? "Development schema initialized. Inspect the record types, fields and indexes in CloudKit Console before deployment. No application Herd store was opened."
+                        : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
                     AppLaunchDiagnostics.record(
                         actualStorageMode: .cloudKitSchemaValidation
                     )
@@ -143,24 +148,10 @@ struct yaHerdApp: App {
                     return .developmentMirroringBlocked(message)
                 }
             case .mirrored(let selectedHerdID):
-                let cloudKitAssembly = try await CoreDataPersistenceAssembly.loadCloudKit(
-                    storeURL: storeURL,
-                    mirroringEnabled: true,
-                    allowLocalAdoption: allowLocalAdoption
+                persistence = try await openMirroredStores(
+                    at: storeURL, allowLocalAdoption: allowLocalAdoption,
+                    requestedHerdID: selectedHerdID
                 )
-                let candidate = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
-                    using: cloudKitAssembly, requestedHerdID: selectedHerdID
-                )
-                // Keep the chooser and the opened stores available even when
-                // the selected graph is incomplete or cannot safely be read.
-                if candidate.currentHerdSelection.currentHerdID != nil {
-                    do {
-                        try await CloudKitDevelopmentLaunch.validateHomeReadiness(candidate)
-                    } catch {
-                        candidate.currentHerdSelection.deferCurrentHerdUntilImportReady()
-                    }
-                }
-                persistence = candidate
                 storageMode = .cloudKitDevelopment
             }
             #else
@@ -239,6 +230,28 @@ struct yaHerdApp: App {
 
 
     @MainActor
+    private static func openMirroredStores(
+        at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil
+    ) async throws -> CoreDataAppPersistenceAssembly {
+        let assembly = try await CoreDataPersistenceAssembly.loadCloudKit(
+            storeURL: storeURL, mirroringEnabled: true,
+            allowLocalAdoption: allowLocalAdoption
+        )
+        let candidate = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
+            using: assembly, requestedHerdID: requestedHerdID
+        )
+        // Both environments must withhold an incomplete graph from feature views.
+        if candidate.currentHerdSelection.currentHerdID != nil {
+            do {
+                try await HerdImportReadiness.validateHomeReadiness(candidate)
+            } catch {
+                candidate.currentHerdSelection.deferCurrentHerdUntilImportReady()
+            }
+        }
+        return candidate
+    }
+
+    @MainActor
     private static func makeRuntime(
         persistence: CoreDataAppPersistenceAssembly,
         storageMode: AppLaunchStorageMode
@@ -252,20 +265,16 @@ struct yaHerdApp: App {
         NSLog("yaHerd active storage mode: %@", storageMode.displayName)
         #endif
         let validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)?
-        #if DEBUG
-        if storageMode == .cloudKitDevelopment {
+        if storageMode == .cloudKitDevelopment || storageMode == .cloudKitProduction {
             validateReadiness = { herd in
                 // Probe the exact selected root without changing live selection.
-                try await CloudKitDevelopmentLaunch.validateHomeReadiness(
+                try await HerdImportReadiness.validateHomeReadiness(
                     persistence.makeReadinessCandidate(for: herd)
                 )
             }
         } else {
             validateReadiness = nil
         }
-        #else
-        validateReadiness = nil
-        #endif
         let herdDirectory = HerdDirectoryController(
             repository: dependencies.herdRepository,
             selection: persistence.currentHerdSelection,
@@ -855,6 +864,73 @@ enum CloudKitDevelopmentLaunch: Equatable {
         return .mirrored(selectedHerdID: nil)
     }
 
+    static func nonStorageStartupMessage(for error: Error) -> String? {
+        if let configurationError = error as? CloudKitDevelopmentLaunchError {
+            return configurationError.localizedDescription
+        }
+        if error as? HerdRepositoryError == .missingHerd {
+            return "The selected or default Herd is not available yet. It may still " +
+                "be importing. No replacement Herd was created. Relaunch yaHerd " +
+                "to check again."
+        }
+        if error is CoreDataHerdMappingError {
+            return "A Herd is missing required fields. Its import may be " +
+                "incomplete. No data was changed. Relaunch yaHerd to check again."
+        }
+        if error is CoreDataAppHerdBootstrapError {
+            return "More than one owned Herd exists. Automatic development " +
+                "selection cannot choose one; no Herd data was changed."
+        }
+        if let readError = error as? CoreDataReadModelError {
+            if case .invalidHerdOwnership(
+                let entity, let id, let expected, let actual
+            ) = readError {
+                return "Cannot open imported \(entity) \(id): Herd link is " +
+                    "\(actual?.uuidString ?? "missing"), expected \(expected.uuidString). " +
+                    "No records were changed."
+            }
+            return "The imported Herd cannot safely open: \(readError.localizedDescription) " +
+                "No data was changed. Check the development iCloud records and ownership."
+        }
+        if let persistenceError = error as? CoreDataPersistenceError {
+            switch persistenceError {
+            case .duplicateApplicationID:
+                return "Duplicate application IDs prevent safe Herd selection. " +
+                    "No Herd was selected or modified. Resolve the duplicate " +
+                    "identity before using development iCloud mirroring."
+            case .unresolvedHerdStore:
+                return "The selected Herd's owning persistent store could not " +
+                    "be resolved. No Herd was selected or modified."
+            default:
+                break
+            }
+        }
+        return nil
+    }
+}
+
+enum CloudKitDevelopmentLaunchError: LocalizedError, Equatable {
+    case invalidSelectedHerdID
+    case schemaValidationRequired
+
+    var errorDescription: String? {
+        switch self {
+        case .schemaValidationRequired:
+            return "Run signed development schema validation using YAHERD_VALIDATE_ICLOUD_SCHEMA=1 " +
+                "and initialize the development schema if needed. After successful validation, " +
+                "enable YAHERD_ICLOUD_SCHEMA_VALIDATED=1 in the iCloud Development Run scheme. " +
+                "No Herd stores were opened."
+        case .invalidSelectedHerdID:
+            return "YAHERD_SELECTED_ICLOUD_HERD_ID must be an existing Herd UUID. " +
+                "Use it only with the signed development mirroring scheme to select a " +
+                "specific owned or shared Herd. No Herd records were changed."
+        }
+    }
+}
+#endif
+
+/// The same graph readiness policy applies to development and production.
+enum HerdImportReadiness {
     @MainActor
     static func validateHomeReadiness(
         _ persistence: CoreDataAppPersistenceAssembly
@@ -942,68 +1018,4 @@ enum CloudKitDevelopmentLaunch: Equatable {
         }
         return false
     }
-
-    static func nonStorageStartupMessage(for error: Error) -> String? {
-        if let configurationError = error as? CloudKitDevelopmentLaunchError {
-            return configurationError.localizedDescription
-        }
-        if error as? HerdRepositoryError == .missingHerd {
-            return "The selected or default Herd is not available yet. It may still " +
-                "be importing. No replacement Herd was created. Relaunch yaHerd " +
-                "to check again."
-        }
-        if error is CoreDataHerdMappingError {
-            return "A Herd is missing required fields. Its import may be " +
-                "incomplete. No data was changed. Relaunch yaHerd to check again."
-        }
-        if error is CoreDataAppHerdBootstrapError {
-            return "More than one owned Herd exists. Automatic development " +
-                "selection cannot choose one; no Herd data was changed."
-        }
-        if let readError = error as? CoreDataReadModelError {
-            if case .invalidHerdOwnership(
-                let entity, let id, let expected, let actual
-            ) = readError {
-                return "Cannot open imported \(entity) \(id): Herd link is " +
-                    "\(actual?.uuidString ?? "missing"), expected \(expected.uuidString). " +
-                    "No records were changed."
-            }
-            return "The imported Herd cannot safely open: \(readError.localizedDescription) " +
-                "No data was changed. Check the development iCloud records and ownership."
-        }
-        if let persistenceError = error as? CoreDataPersistenceError {
-            switch persistenceError {
-            case .duplicateApplicationID:
-                return "Duplicate application IDs prevent safe Herd selection. " +
-                    "No Herd was selected or modified. Resolve the duplicate " +
-                    "identity before using development iCloud mirroring."
-            case .unresolvedHerdStore:
-                return "The selected Herd's owning persistent store could not " +
-                    "be resolved. No Herd was selected or modified."
-            default:
-                break
-            }
-        }
-        return nil
-    }
 }
-
-enum CloudKitDevelopmentLaunchError: LocalizedError, Equatable {
-    case invalidSelectedHerdID
-    case schemaValidationRequired
-
-    var errorDescription: String? {
-        switch self {
-        case .schemaValidationRequired:
-            return "Run signed development schema validation using YAHERD_VALIDATE_ICLOUD_SCHEMA=1 " +
-                "and initialize the development schema if needed. After successful validation, " +
-                "enable YAHERD_ICLOUD_SCHEMA_VALIDATED=1 in the iCloud Development Run scheme. " +
-                "No Herd stores were opened."
-        case .invalidSelectedHerdID:
-            return "YAHERD_SELECTED_ICLOUD_HERD_ID must be an existing Herd UUID. " +
-                "Use it only with the signed development mirroring scheme to select a " +
-                "specific owned or shared Herd. No Herd records were changed."
-        }
-    }
-}
-#endif

@@ -143,6 +143,23 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
+      - name: Build production iCloud Release configuration
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_concurrency) || (github.event_name == 'pull_request' && steps.icloud_scope.outputs.required == 'true') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Compile the shipping code path for a device without provisioning.
+          # This does not archive, deploy schema, or contact the production database.
+          xcodebuild \
+            -project yaHerd.xcodeproj \
+            -scheme yaHerd \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$GITHUB_WORKSPACE/.build/ConcurrencyDerivedData" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
       - name: Run CloudKit Stage 4 regression tests
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_concurrency }}
         shell: bash
