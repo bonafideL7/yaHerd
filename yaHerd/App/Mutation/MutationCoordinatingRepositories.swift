@@ -421,6 +421,18 @@ struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.completeSession(id: id, review: review)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func reopenSession(id: UUID, expectedCompletedAt: Date) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.reopenSession(id: id, expectedCompletedAt: expectedCompletedAt)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
     func reopenSession(id: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.reopenSession(id: id)

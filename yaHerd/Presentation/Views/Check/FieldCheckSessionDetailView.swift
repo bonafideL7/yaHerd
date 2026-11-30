@@ -225,8 +225,9 @@ struct FieldCheckSessionDetailView: View {
                     if detail.isCompleted && !detail.isPastureArchived {
                         Menu {
                             Button {
+                                guard let completedAt = detail.completedAt else { return }
                                 Task { @MainActor in
-                                    await model.reopenSession(sessionID: sessionID, using: repository, mayContinue: { isPresentingOriginatingHerd })
+                                    await model.reopenSession(sessionID: sessionID, expectedCompletedAt: completedAt, using: repository, mayContinue: { isPresentingOriginatingHerd })
                                 }
                             } label: {
                                 Label("Reopen Check", systemImage: "lock.open")
@@ -353,7 +354,13 @@ struct FieldCheckSessionDetailView: View {
                         get: { model.errorMessage },
                         set: { model.errorMessage = $0 }
                     ),
-                    onFinish: completeCurrentSession
+                    onFinish: {
+                        completeCurrentSession(review: FieldCheckCompletionReview(
+                            detail: detail,
+                            quickCounts: model.quickAnimalTypeCountsDraft,
+                            notes: model.notesDraft
+                        ))
+                    }
                 )
             }
         }
@@ -1215,7 +1222,7 @@ struct FieldCheckSessionDetailView: View {
         }
     }
 
-    private func completeCurrentSession() {
+    private func completeCurrentSession(review: FieldCheckCompletionReview) {
         guard canEditActiveCheck,
               model.beginSessionCompletion() else {
             return
@@ -1224,6 +1231,7 @@ struct FieldCheckSessionDetailView: View {
         Task { @MainActor in
             await model.completeSession(
                 sessionID: sessionID,
+                review: review,
                 using: repository,
                 completionAlreadyAccepted: true,
                 mayContinue: { isPresentingOriginatingHerd }

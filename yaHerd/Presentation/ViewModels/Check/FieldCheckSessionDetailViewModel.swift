@@ -529,6 +529,7 @@ final class FieldCheckSessionDetailViewModel {
 
     func completeSession(
         sessionID: UUID,
+        review: FieldCheckCompletionReview,
         using repository: any FieldCheckSessionDetailRepository,
         completionAlreadyAccepted: Bool = false,
         mayContinue: @escaping @MainActor () -> Bool = { true }
@@ -557,7 +558,7 @@ final class FieldCheckSessionDetailViewModel {
 
             guard mayContinue() else { return false }
             do {
-                try await repository.completeSession(id: sessionID)
+                try await repository.completeSession(id: sessionID, review: review)
                 guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
@@ -571,12 +572,13 @@ final class FieldCheckSessionDetailViewModel {
 
     func reopenSession(
         sessionID: UUID,
+        expectedCompletedAt: Date,
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
         _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
-                try await repository.reopenSession(id: sessionID)
+                try await repository.reopenSession(id: sessionID, expectedCompletedAt: expectedCompletedAt)
                 guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true

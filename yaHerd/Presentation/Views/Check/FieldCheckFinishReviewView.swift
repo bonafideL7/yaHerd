@@ -86,6 +86,9 @@ struct FieldCheckFinishReviewView: View {
             } message: {
                 Text(confirmationMessage)
             }
+            .onChange(of: detail) { _, _ in showingUnseenConfirmation = false }
+            .onChange(of: quickAnimalTypeCounts) { _, _ in showingUnseenConfirmation = false }
+            .onChange(of: notes) { _, _ in showingUnseenConfirmation = false }
             .safeAreaInset(edge: .bottom) {
                 finishActionBar
             }
