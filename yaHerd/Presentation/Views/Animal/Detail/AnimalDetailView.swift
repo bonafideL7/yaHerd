@@ -512,11 +512,7 @@ struct AnimalDetailView: View {
         AnimalDetailTagsSection(detail: detail, onResolvePrimary: herdAuthorization.canUpdate ? { tagID in
             guard isViewingCurrentHerd, herdAuthorization.canUpdate else { return }
             do {
-                guard try repository.fetchAnimalDetail(id: animalID) == detail else {
-                    viewModel.errorMessage = "This animal changed. Refresh before resolving its primary tag."
-                    return
-                }
-                _ = try repository.promoteTag(animalID: animalID, tagID: tagID)
+                _ = try repository.resolvePrimaryTagConflict(expected: detail, primaryTagID: tagID)
                 viewModel.load(animalID: animalID, using: repository, pastureRepository: pastureReferenceDataReader)
             } catch {
                 viewModel.errorMessage = UserVisibleErrorMessage.make(error)
