@@ -116,7 +116,7 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
         )
 
         let completionTask = Task { @MainActor in
-            await model.completeSession(sessionID: sessionID, using: repository)
+            await model.completeSession(sessionID: sessionID, review: completionReview(model), using: repository)
         }
 
         for _ in 0..<20 {
@@ -172,7 +172,7 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
         }
 
         let completionTask = Task { @MainActor in
-            await model.completeSession(sessionID: sessionID, using: repository)
+            await model.completeSession(sessionID: sessionID, review: completionReview(model), using: repository)
         }
 
         for _ in 0..<20 {
@@ -218,7 +218,7 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
         }
 
         let completionTask = Task { @MainActor in
-            await model.completeSession(sessionID: sessionID, using: repository)
+            await model.completeSession(sessionID: sessionID, review: completionReview(model), using: repository)
         }
 
         for _ in 0..<20 {
@@ -259,7 +259,7 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
         await waitUntil { repository.quickCountUpdates.count == 1 }
 
         let completionTask = Task { @MainActor in
-            await model.completeSession(sessionID: sessionID, using: repository)
+            await model.completeSession(sessionID: sessionID, review: completionReview(model), using: repository)
         }
 
         for _ in 0..<20 {
@@ -319,6 +319,7 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
 
         await model.completeSession(
             sessionID: sessionID,
+            review: completionReview(model),
             using: repository,
             completionAlreadyAccepted: true
         )
@@ -346,7 +347,7 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
         XCTAssertTrue(model.load(sessionID: sessionID, using: repository))
         model.updateNotesDraft("Unsaved field note")
 
-        await model.completeSession(sessionID: sessionID, using: repository)
+        await model.completeSession(sessionID: sessionID, review: completionReview(model), using: repository)
 
         XCTAssertEqual(
             repository.completeSessionCalls,
@@ -575,6 +576,10 @@ final class FieldCheckSessionDetailViewModelTests: XCTestCase {
         XCTAssertTrue(model.hasLoaded)
     }
 
+    private func completionReview(_ model: FieldCheckSessionDetailViewModel) -> FieldCheckCompletionReview {
+        FieldCheckCompletionReview(detail: model.detail!, quickCounts: model.quickAnimalTypeCountsDraft, notes: model.notesDraft)
+    }
+
     private func makeTrackedCandidate(
         id: UUID = UUID(),
         tag: String,
@@ -738,6 +743,12 @@ private final class FieldCheckSessionDetailRepositorySpy:
         )
     }
 
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int] {
+        guard detail.quickAnimalTypeCounts == expectedCounts else { throw StaleFieldCheckCountsError() }
+        try await updateQuickAnimalTypeCounts(sessionID: sessionID, counts: counts)
+        return detail.quickAnimalTypeCounts
+    }
+
     func releaseFirstQuickCountWrite() {
         shouldBlockFirstQuickCountWrite = false
         let continuation = firstQuickCountContinuation
@@ -750,6 +761,11 @@ private final class FieldCheckSessionDetailRepositorySpy:
             throw notesFailure
         }
         detail = replacing(detail, notes: notes)
+    }
+
+    func updateNotes(sessionID: UUID, notes: String, expectedNotes: String) async throws {
+        guard detail.notes == expectedNotes else { throw StaleFieldCheckNotesError() }
+        try await updateNotes(sessionID: sessionID, notes: notes)
     }
 
     func setAnimalCheckCounted(
@@ -821,6 +837,11 @@ private final class FieldCheckSessionDetailRepositorySpy:
             completedAt: .now,
             replacesCompletedAt: true
         )
+    }
+
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws {
+        guard review.matches(detail) else { throw StaleFieldCheckSessionError() }
+        try await completeSession(id: id)
     }
 
     func reopenSession(id: UUID) async throws {
