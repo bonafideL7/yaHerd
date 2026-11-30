@@ -355,9 +355,19 @@ actor CoreDataPersistentHistoryConsumer {
                     }
 
                     if let animal = record as? CDAnimal {
-                        if let raw = animal.activeWorkingSession?.statusRawValue,
-                           let status = WorkingSessionStatus(rawValue: raw), status != .active {
-                            sessionConflicts += 1
+                        if let session = animal.activeWorkingSession {
+                            if let raw = session.statusRawValue,
+                               let status = WorkingSessionStatus(rawValue: raw), status != .active {
+                                sessionConflicts += 1
+                            }
+                            if animal.currentPasture != nil {
+                                sessionConflicts += 1
+                            }
+                            let queue = (session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? []
+                            if !queue.contains(where: { $0.animal?.objectID == animal.objectID }) {
+                                // A queue relationship may still arrive in a later import.
+                                incomplete += 1
+                            }
                         }
                         let tags = (animal.tags?.allObjects as? [CDAnimalTag]) ?? []
                         let active = tags.filter(\.isActive)

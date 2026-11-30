@@ -16,11 +16,7 @@ enum CoreDataWorkingLifecycleMutation {
     ) throws -> [CompletionEntry] {
         try validateSessionOwnership(session, herd: herd)
 
-        let queueItems = managedQueueItems(session)
-        try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            queueItems,
-            herdID: (try herd.requiredID())
-        )
+        let queueItems = try validatedQueueItems(session, herd: herd)
 
         var destinationsByQueueItemID: [UUID: UUID?] = [:]
         for assignment in assignments {
@@ -39,8 +35,6 @@ enum CoreDataWorkingLifecycleMutation {
         }
 
         return try queueItems.map { item in
-            try validateQueueOwnership(item, session: session, herd: herd)
-
             guard let assignedDestination = destinationsByQueueItemID[try item.requiredID()] else {
                 throw WorkingRepositoryError.assignmentSetDoesNotMatchSession
             }
@@ -156,14 +150,9 @@ enum CoreDataWorkingLifecycleMutation {
     ) throws {
         try validateSessionOwnership(session, herd: herd)
 
-        let queueItems = managedQueueItems(session)
-        try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            queueItems,
-            herdID: (try herd.requiredID())
-        )
+        let queueItems = try validatedQueueItems(session, herd: herd)
 
         for item in queueItems {
-            try validateQueueOwnership(item, session: session, herd: herd)
             guard let animal = item.animal else {
                 continue
             }
@@ -383,9 +372,32 @@ enum CoreDataWorkingLifecycleMutation {
         }
     }
 
-    private static func managedQueueItems(
-        _ session: CDWorkingSession
-    ) -> [CDWorkingQueueItem] {
-        (session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? []
+    static func validatedQueueItems(
+        _ session: CDWorkingSession,
+        herd: CDHerd
+    ) throws -> [CDWorkingQueueItem] {
+        let queueItems = (session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? []
+        let activeAnimals = (session.activeAnimals?.allObjects as? [CDAnimal]) ?? []
+        try CoreDataAnimalMutation.validateUniqueApplicationIDs(queueItems, herdID: herd.requiredID())
+        var animalIDs = Set<UUID>()
+        var linkedAnimals = Set<NSManagedObjectID>()
+        for item in queueItems {
+            try validateQueueOwnership(item, session: session, herd: herd)
+            guard animalIDs.insert(try WorkingMapper.queueAnimalID(from: item)).inserted else {
+                throw WorkingRepositoryError.conflictingSessionMembership
+            }
+            if let animal = item.animal {
+                linkedAnimals.insert(animal.objectID)
+            }
+        }
+        // Reopened sessions may retain historical queue entries for animals
+        // no longer in the pen. Only the inverse (a pen animal without a
+        // corresponding queue entry) is necessarily incomplete.
+        guard activeAnimals.allSatisfy({
+            linkedAnimals.contains($0.objectID) && $0.currentPasture == nil
+        }) else {
+            throw WorkingRepositoryError.conflictingSessionMembership
+        }
+        return queueItems
     }
 }
