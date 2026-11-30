@@ -309,8 +309,21 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         counts: [AnimalType: Int],
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
+        _ = try await persistQuickAnimalTypeCounts(sessionID: sessionID, counts: counts, expectedCounts: nil, beforeSave: beforeSave)
+    }
+
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int] {
+        try await persistQuickAnimalTypeCounts(sessionID: sessionID, counts: counts, expectedCounts: expectedCounts, beforeSave: nil)
+    }
+
+    private func persistQuickAnimalTypeCounts(
+        sessionID: UUID,
+        counts: [AnimalType: Int],
+        expectedCounts: [AnimalType: Int]?,
+        beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
+    ) async throws -> [AnimalType: Int] {
         let lookup = self.lookup
-        try await performWrite(beforeSave: beforeSave) { context, herd in
+        return try await performWrite(beforeSave: beforeSave) { context, herd in
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: sessionID,
@@ -320,13 +333,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw FieldCheckRepositoryError.sessionNotFound
             }
             try Self.ensureSessionIsEditable(session)
-            try Self.applyQuickAnimalTypeCounts(
-                Self.normalizedQuickAnimalTypeCounts(
-                    counts,
-                    for: session
-                ),
-                to: session
-            )
+            if let expectedCounts,
+               try Self.normalizedQuickAnimalTypeCounts(Self.currentQuickAnimalTypeCounts(for: session), for: session) != expectedCounts {
+                throw StaleFieldCheckCountsError()
+            }
+            let saved = try Self.normalizedQuickAnimalTypeCounts(counts, for: session)
+            try Self.applyQuickAnimalTypeCounts(saved, to: session)
+            return saved
         }
     }
 

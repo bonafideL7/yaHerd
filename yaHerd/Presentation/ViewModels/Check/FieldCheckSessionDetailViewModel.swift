@@ -284,6 +284,7 @@ final class FieldCheckSessionDetailViewModel {
             return
         }
 
+        let expectedCounts = quickAnimalTypeCountsDraft
         quickAnimalTypeCountsDraft = counts
         pendingQuickAnimalTypeCounts = counts
 
@@ -294,6 +295,7 @@ final class FieldCheckSessionDetailViewModel {
         quickCountMutationTask = Task { @MainActor in
             await drainQuickAnimalTypeCountUpdates(
                 sessionID: sessionID,
+                expectedCounts: expectedCounts,
                 using: repository,
                 mayContinue: mayContinue
             )
@@ -302,9 +304,11 @@ final class FieldCheckSessionDetailViewModel {
 
     private func drainQuickAnimalTypeCountUpdates(
         sessionID: UUID,
+        expectedCounts: [AnimalType: Int],
         using repository: any FieldCheckSessionDetailRepository,
         mayContinue: @escaping @MainActor () -> Bool
     ) async -> Bool {
+        var baseline = expectedCounts
         do {
             while let counts = pendingQuickAnimalTypeCounts {
                 // The repository resolves the selected Herd per write. An old
@@ -315,9 +319,10 @@ final class FieldCheckSessionDetailViewModel {
                     return false
                 }
                 pendingQuickAnimalTypeCounts = nil
-                try await repository.updateQuickAnimalTypeCounts(
+                baseline = try await repository.updateQuickAnimalTypeCounts(
                     sessionID: sessionID,
-                    counts: counts
+                    counts: counts,
+                    expectedCounts: baseline
                 )
             }
 
