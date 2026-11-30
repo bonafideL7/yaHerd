@@ -132,7 +132,7 @@ struct yaHerdApp: App {
                         initialize: initialize
                     )
                     let message = initialize
-                        ? "Development schema initialized. Inspect the record types, fields and indexes in CloudKit Console before deployment. No application Herd store was opened."
+                        ? "Development schema initialized. Inspect the record types, fields and indexes in the iCloud developer console before deployment. No application Herd store was opened."
                         : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
                     AppLaunchDiagnostics.record(
                         actualStorageMode: .cloudKitSchemaValidation
