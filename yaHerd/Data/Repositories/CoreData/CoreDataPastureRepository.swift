@@ -188,6 +188,14 @@ final class CoreDataPastureRepository:
     }
 
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot {
+        try updatePasture(id: id, input: input, expected: nil)
+    }
+
+    func update(id: UUID, input: PastureInput, expected: PastureInput) throws -> PastureDetailSnapshot {
+        try updatePasture(id: id, input: input, expected: expected)
+    }
+
+    private func updatePasture(id: UUID, input: PastureInput, expected: PastureInput?) throws -> PastureDetailSnapshot {
         let input = input.normalized
         if try nameExists(input.name, excluding: id) {
             throw PastureValidationError.duplicateName(input.name)
@@ -198,6 +206,20 @@ final class CoreDataPastureRepository:
             }
             if pasture.group != nil {
                 _ = try Self.fetchGroups(herd: herd, in: context)
+            }
+            if let expected {
+                let current = try Self.detail(pasture, herdID: herd.requiredID())
+                guard current.name == expected.name,
+                      current.acreage == expected.acreage,
+                      current.usableAcreage == expected.usableAcreage,
+                      current.targetAcresPerHead == expected.targetAcresPerHead else {
+                    throw StalePastureEditError()
+                }
+            }
+            guard try !Self.fetchPastures(herd: herd, in: context).contains(where: {
+                $0.id != id && $0.name?.caseInsensitiveCompare(input.name) == .orderedSame
+            }) else {
+                throw PastureValidationError.duplicateName(input.name)
             }
             pasture.name = input.name
             pasture.acreage = input.acreage.map(NSNumber.init(value:))
@@ -289,6 +311,14 @@ final class CoreDataPastureRepository:
     }
 
     func updateGroup(id: UUID, input: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
+        try updatePastureGroup(id: id, input: input, expected: nil)
+    }
+
+    func updateGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
+        try updatePastureGroup(id: id, input: input, expected: expected)
+    }
+
+    private func updatePastureGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput?) throws -> PastureGroupDetailSnapshot {
         let input = input.normalized
         if try groupNameExists(input.name, excluding: id) {
             throw PastureValidationError.duplicateName(input.name)
@@ -299,6 +329,19 @@ final class CoreDataPastureRepository:
             }
             if (group.pastures?.count ?? 0) > 0 {
                 _ = try Self.fetchPastures(herd: herd, in: context)
+            }
+            if let expected {
+                let current = try Self.groupDetail(group, herdID: herd.requiredID())
+                guard current.name == expected.name,
+                      current.grazeDays == expected.grazeDays,
+                      current.restDays == expected.restDays else {
+                    throw StalePastureEditError()
+                }
+            }
+            guard try !Self.fetchGroups(herd: herd, in: context).contains(where: {
+                $0.id != id && $0.name?.caseInsensitiveCompare(input.name) == .orderedSame
+            }) else {
+                throw PastureValidationError.duplicateName(input.name)
             }
             group.name = input.name
             group.grazeDays = Int64(input.grazeDays)

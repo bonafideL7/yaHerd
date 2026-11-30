@@ -91,6 +91,7 @@ struct PastureGroupEditorView: View {
                 }
                 try model.update(
                     id: baseline.id,
+                    expected: PastureGroupInput(name: baseline.name, grazeDays: baseline.grazeDays, restDays: baseline.restDays),
                     using: repository,
                     expectedHerdID: originatingHerdID,
                     expectedSelectionRevision: originatingSelectionRevision,
