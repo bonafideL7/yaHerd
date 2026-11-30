@@ -282,7 +282,7 @@ struct FieldCheckCompletionReview: Sendable {
         current.expectedHeadCountSnapshot == detail.expectedHeadCountSnapshot &&
         current.animalChecks == detail.animalChecks &&
         current.findings == detail.findings &&
-        current.quickAnimalTypeCounts == quickCounts &&
+        current.quickAnimalTypeCounts.allSatisfy { quickCounts[$0.key, default: 0] == $0.value } &&
         current.notes.trimmingCharacters(in: .whitespacesAndNewlines) ==
             notes.trimmingCharacters(in: .whitespacesAndNewlines)
     }
