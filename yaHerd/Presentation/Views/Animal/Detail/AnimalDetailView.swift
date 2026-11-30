@@ -189,10 +189,7 @@ struct AnimalDetailView: View {
             Text("Archived records are hidden from normal herd views but can be restored later.")
         }
         .sheet(item: $permanentDeleteReviewDetail) { reviewDetail in
-            AnimalPermanentDeleteReviewView(detail: reviewDetail) {
-                viewModel.delete(animalID: animalID, expected: reviewDetail, using: repository, selection: herdSelection)
-            }
-            .presentationDetents([.large])
+            permanentDeleteReview(for: reviewDetail)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if isViewingCurrentHerd && viewModel.isEditing {
@@ -301,6 +298,21 @@ struct AnimalDetailView: View {
             permanentDeleteReviewDetail = nil
             showingError = false
         }
+    }
+
+    private func permanentDeleteReview(for detail: AnimalDetailSnapshot) -> some View {
+        AnimalPermanentDeleteReviewView(detail: detail, onDelete: deleteReviewedAnimal)
+            .presentationDetents([.large])
+    }
+
+    private func deleteReviewedAnimal(_ detail: AnimalDetailSnapshot) {
+        guard isViewingCurrentHerd, herdAuthorization.canDelete else { return }
+        viewModel.delete(
+            animalID: animalID,
+            expected: detail,
+            using: repository,
+            selection: herdSelection
+        )
     }
 
     private func closeDestination() {
@@ -538,10 +550,7 @@ struct AnimalDetailView: View {
                 guard herdAuthorization.canDelete else { return nil }
                 return viewModel.preparePermanentDeleteReview(animalID: animalID, using: repository, selection: herdSelection)
             },
-            onDelete: { reviewDetail in
-                guard herdAuthorization.canDelete else { return }
-                viewModel.delete(animalID: animalID, expected: reviewDetail, using: repository, selection: herdSelection)
-            }
+            onDelete: deleteReviewedAnimal
         )
     }
 }
