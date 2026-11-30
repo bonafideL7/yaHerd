@@ -285,7 +285,14 @@ for path in Path("yaHerd").rglob("*.swift"):
             continue
         imported = swift_import.match(code)
         module = imported.group("module") if imported else None
-        if module and module not in approved_production_imports:
+        # Account binding uses Apple's local SHA-256 implementation to avoid
+        # persisting the raw CloudKit user record name. CryptoKit is not a
+        # transport or persistence framework; permit it only in this adapter.
+        account_binding_crypto = (
+            module == "CryptoKit"
+            and path == Path("yaHerd/Data/Persistence/CoreData/CoreDataPersistentContainer.swift")
+        )
+        if module and module not in approved_production_imports and not account_binding_crypto:
             failures.append(
                 f"{path}:{line_number}: unapproved production import {module}; "
                 "review local-only persistence boundary before approving this module"
