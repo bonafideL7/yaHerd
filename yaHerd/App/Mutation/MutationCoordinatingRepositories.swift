@@ -613,6 +613,12 @@ struct MutationPublishingWorkingRepository: WorkingRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        try writePolicy.validateCanWrite()
+        try base.updateTemplate(id: id, name: name, items: items, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
     func deleteTemplates(ids: [UUID]) throws {
         try writePolicy.validateCanWrite()
         try base.deleteTemplates(ids: ids)

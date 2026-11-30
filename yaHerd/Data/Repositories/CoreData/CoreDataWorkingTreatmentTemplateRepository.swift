@@ -104,6 +104,14 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         name: String,
         items: [WorkingTreatmentPlanItem]
     ) throws {
+        try updateTemplateFields(id: id, name: name, items: items, expected: nil)
+    }
+
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        try updateTemplateFields(id: id, name: name, items: items, expected: expected)
+    }
+
+    private func updateTemplateFields(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot?) throws {
         try WorkingTreatmentPlanRules.validate(items)
         let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -117,6 +125,16 @@ final class CoreDataWorkingTreatmentTemplateRepository:
                 throw WorkingRepositoryError.templateNotFound
             }
 
+            if let expected {
+                let current = WorkingTreatmentTemplateDetailSnapshot(
+                    id: try template.requiredID(),
+                    name: try WorkingMapper.treatmentTemplateName(template),
+                    plannedTreatments: try WorkingMapper.treatmentTemplateItems(template)
+                )
+                guard current == expected else {
+                    throw StaleTreatmentTemplateEditError()
+                }
+            }
             if try Self.templateNameExists(normalizedName, excluding: id, herd: herd, in: context) {
                 throw WorkingRepositoryError.duplicateTemplateName(normalizedName)
             }

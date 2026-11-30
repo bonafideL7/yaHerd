@@ -144,6 +144,19 @@ protocol WorkingTreatmentTemplateCreating {
 @MainActor
 protocol WorkingTreatmentTemplateUpdating {
     func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem]) throws
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws
+}
+
+struct StaleTreatmentTemplateEditError: LocalizedError {
+    var errorDescription: String? {
+        "This treatment set changed or was removed. Your draft is retained; reopen it before saving."
+    }
+}
+
+extension WorkingTreatmentTemplateUpdating {
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        throw StaleTreatmentTemplateEditError()
+    }
 }
 
 @MainActor
