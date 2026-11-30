@@ -70,6 +70,13 @@ struct MutationPublishingAnimalRepository: AnimalRepository {
         return result
     }
 
+    func resolvePrimaryTagConflict(expected: AnimalDetailSnapshot, primaryTagID: UUID?) throws -> AnimalDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.resolvePrimaryTagConflict(expected: expected, primaryTagID: primaryTagID)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+        return result
+    }
+
     func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws {
         try writePolicy.validateCanWrite()
         try base.deleteReviewedAnimal(expected)

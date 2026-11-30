@@ -790,6 +790,39 @@ final class CoreDataAnimalRepository:
         }
     }
 
+    func resolvePrimaryTagConflict(
+        expected: AnimalDetailSnapshot,
+        primaryTagID: UUID?
+    ) throws -> AnimalDetailSnapshot {
+        try performWrite { context, herd in
+            let animal = try self.requiredAnimal(
+                id: expected.id,
+                herdID: herd.requiredID(),
+                context: context
+            )
+            let current = try CoreDataAnimalProjection.detail(animal)
+            guard current == expected, current.hasPrimaryTagConflict else {
+                throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+            }
+            let tags = CoreDataAnimalProjection.managedTags(animal)
+            let active = tags.filter(\.isActive)
+            if let primaryTagID {
+                guard active.contains(where: { $0.id == primaryTagID }) else {
+                    throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+                }
+            } else {
+                guard active.isEmpty else {
+                    throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+                }
+            }
+            // Explicit user choice only. Do not reactivate or replace any tag.
+            try CoreDataAnimalMutation.enforceActivePrimary(in: tags, preferredPrimaryID: primaryTagID)
+            try CoreDataAnimalMutation.validateTagState(CoreDataAnimalMutation.aggregateTagStates(animal))
+            try CoreDataAnimalMutation.rotateRevision(animal)
+            return try CoreDataAnimalProjection.detail(animal)
+        }
+    }
+
     func promoteTag(
         animalID: UUID,
         tagID: UUID
