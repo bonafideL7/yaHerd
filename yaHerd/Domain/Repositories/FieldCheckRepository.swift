@@ -139,7 +139,24 @@ extension FieldCheckFindingWriting {
 @MainActor
 protocol FieldCheckSessionCompletionWriting {
     func completeSession(id: UUID) async throws
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws
     func reopenSession(id: UUID) async throws
+    func reopenSession(id: UUID, expectedCompletedAt: Date) async throws
+}
+
+struct StaleFieldCheckSessionError: LocalizedError {
+    var errorDescription: String? {
+        "This check changed or is no longer available. Review its current state before finishing or reopening."
+    }
+}
+
+extension FieldCheckSessionCompletionWriting {
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws {
+        throw StaleFieldCheckSessionError()
+    }
+    func reopenSession(id: UUID, expectedCompletedAt: Date) async throws {
+        throw StaleFieldCheckSessionError()
+    }
 }
 
 @MainActor

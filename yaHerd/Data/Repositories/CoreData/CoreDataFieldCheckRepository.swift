@@ -242,8 +242,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         try await completeSession(id: id, beforeSave: nil)
     }
 
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws {
+        try await completeSession(id: id, review: review, beforeSave: nil)
+    }
+
     func completeSession(
         id: UUID,
+        review: FieldCheckCompletionReview? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -257,6 +262,11 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw FieldCheckRepositoryError.sessionNotFound
             }
             _ = try FieldCheckMapper.startedAt(from: session)
+            if let review {
+                try Self.validateFieldCheckIdentity(herd: herd, in: context)
+                let current = try FieldCheckMapper.makeSessionDetail(from: session)
+                guard review.matches(current) else { throw StaleFieldCheckSessionError() }
+            }
             guard FieldCheckSessionLockRules.canEditSessionData(
                 completedAt: session.completedAt
             ) else {
@@ -272,8 +282,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         try await reopenSession(id: id, beforeSave: nil)
     }
 
+    func reopenSession(id: UUID, expectedCompletedAt: Date) async throws {
+        try await reopenSession(id: id, expectedCompletedAt: expectedCompletedAt, beforeSave: nil)
+    }
+
     func reopenSession(
         id: UUID,
+        expectedCompletedAt: Date? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -287,6 +302,12 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw FieldCheckRepositoryError.sessionNotFound
             }
             _ = try FieldCheckMapper.startedAt(from: session)
+            if let expectedCompletedAt {
+                guard session.completedAt == expectedCompletedAt,
+                      session.pastureArchivedAt == nil, session.pasture != nil else {
+                    throw StaleFieldCheckSessionError()
+                }
+            }
             session.completedAt = nil
         }
     }
