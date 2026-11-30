@@ -35,6 +35,14 @@ struct yaHerdApp: App {
                 case .storageUnavailable(let message):
                     StartupStorageFailureView(message: message)
 
+                case .accountProtectionBlocked(let error):
+                    AccountProtectionView(error: error) { allowAdoption in
+                        Task { @MainActor in
+                            bootstrapState = .loading
+                            await openApplication(allowLocalAdoption: allowAdoption)
+                        }
+                    }
+
                 case .developmentMirroringBlocked(let message):
                     ContentUnavailableView {
                         Label("iCloud Development Unavailable", systemImage: "icloud.slash")
@@ -56,20 +64,7 @@ struct yaHerdApp: App {
             .task {
                 guard !bootstrapStarted else { return }
                 bootstrapStarted = true
-                bootstrapState = await Self.bootstrap()
-                // Do not install an acceptance target until both stores have
-                // finished loading; recovery and local-only launches fail closed.
-                if case .ready(let runtime) = bootstrapState,
-                   !runtime.dataAccessMode.isRecoveryMode,
-                   runtime.persistenceLifetime.storageActivity.cloud != nil,
-                   let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly {
-                    invitations.install { invitation in
-                        try await persistence.acceptHerdInvitation(invitation)
-                        runtime.herdDirectory.refresh(reportErrors: false)
-                    }
-                } else {
-                    invitations.install { _ in throw HerdInvitationError.unavailable }
-                }
+                await openApplication(allowLocalAdoption: false)
             }
             .alert("Herd Invitation", isPresented: Binding(
                 get: { invitations.message != nil },
@@ -83,7 +78,24 @@ struct yaHerdApp: App {
     }
 
     @MainActor
-    private static func bootstrap() async -> AppBootstrapState {
+    private func openApplication(allowLocalAdoption: Bool) async {
+        bootstrapState = await Self.bootstrap(allowLocalAdoption: allowLocalAdoption)
+        // Install acceptance only after both verified stores are available.
+        if case .ready(let runtime) = bootstrapState,
+           !runtime.dataAccessMode.isRecoveryMode,
+           runtime.persistenceLifetime.storageActivity.cloud != nil,
+           let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly {
+            invitations.install { invitation in
+                try await persistence.acceptHerdInvitation(invitation)
+                runtime.herdDirectory.refresh(reportErrors: false)
+            }
+        } else {
+            invitations.install { _ in throw HerdInvitationError.unavailable }
+        }
+    }
+
+    @MainActor
+    private static func bootstrap(allowLocalAdoption: Bool) async -> AppBootstrapState {
         #if DEBUG
         // Only the explicitly named iCloud Development Xcode scheme enables
         // mirroring. No runtime variables or in-app preferences select a store.
@@ -133,7 +145,8 @@ struct yaHerdApp: App {
             case .mirrored(let selectedHerdID):
                 let cloudKitAssembly = try await CoreDataPersistenceAssembly.loadCloudKit(
                     storeURL: storeURL,
-                    mirroringEnabled: true
+                    mirroringEnabled: true,
+                    allowLocalAdoption: allowLocalAdoption
                 )
                 let candidate = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
                     using: cloudKitAssembly, requestedHerdID: selectedHerdID
@@ -161,6 +174,10 @@ struct yaHerdApp: App {
                 storageMode: storageMode
             ))
         } catch {
+            if let protectionError = error as? CloudKitStoreAccessError {
+                AppLaunchDiagnostics.record(actualStorageMode: .unavailable)
+                return .accountProtectionBlocked(protectionError)
+            }
             #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
             // Only the dedicated mirrored build treats an import or activation
             // failure as an iCloud problem rather than a SQLite load failure.
@@ -277,6 +294,7 @@ private enum AppBootstrapState {
     case loading
     case ready(AppRuntime)
     case storageUnavailable(String)
+    case accountProtectionBlocked(CloudKitStoreAccessError)
     case developmentMirroringBlocked(String)
     #if DEBUG
     case developmentSchemaResult(String)
@@ -403,7 +421,12 @@ private struct RunningAppView: View {
             }
             .onChange(of: storageActivity.snapshot.cloud?.accessState) { _, state in
                 herdAuthorization.refresh()
-                if state?.blocksHerdAccess == true { invitations.clearAvailability() }
+                if state?.blocksHerdAccess == true {
+                    invitations.clearAvailability()
+                    herdSharing.presentation = nil
+                    herdSharing.errorMessage = nil
+                    herdDirectory.refresh(reportErrors: false)
+                }
             }
             .onChange(of: runtime.dependencies.applicationMutationCenter.currentSequence) { _, _ in
                 herdAuthorization.refresh()
@@ -720,6 +743,62 @@ private struct RootAppView: View {
               ) else { return }
         deferredNavigationBaseline = nil
         navigationRestorationPayload = payload
+    }
+}
+
+private struct AccountProtectionView: View {
+    let error: CloudKitStoreAccessError
+    let retry: (Bool) -> Void
+    @State private var confirmAdoption = false
+    @State private var showDiagnostics = false
+    @StateObject private var recovery: RecoveryModeController
+
+    init(error: CloudKitStoreAccessError, retry: @escaping (Bool) -> Void) {
+        self.error = error
+        self.retry = retry
+        _recovery = StateObject(wrappedValue: RecoveryModeController(
+            context: RecoveryModeContext(startupError: error.localizedDescription, hasInMemoryStore: false),
+            automaticallyRefreshDiagnostics: false
+        ))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ContentUnavailableView {
+                Label("Herd Storage Protected", systemImage: "lock.icloud")
+            } description: {
+                Text(error.localizedDescription)
+            } actions: {
+                if error == .adoptionRequired {
+                    Button("Use My Local Herd Data") { confirmAdoption = true }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Try Again") { retry(false) }
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Storage Diagnostics") {
+                    recovery.refreshDiagnostics()
+                    showDiagnostics = true
+                }
+                .buttonStyle(.bordered)
+            }
+            .confirmationDialog("Synchronize existing local data?", isPresented: $confirmAdoption, titleVisibility: .visible) {
+                Button("Use Current Apple Account") { retry(true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only continue for your own known local-only data. The stores will be bound to the current account. This does not adopt another account's mirrored caches.")
+            }
+            .sheet(isPresented: $showDiagnostics) {
+                NavigationStack {
+                    RecoveryModeView(controller: recovery)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showDiagnostics = false }
+                            }
+                        }
+                }
+            }
+        }
     }
 }
 

@@ -97,14 +97,17 @@ final class CoreDataHerdRepository: HerdRepository {
                 }
 
                 do {
-                    var metadata = sharing[root.objectID] ?? .unavailable
+                    let metadata = sharing[root.objectID] ?? .unavailable
                     if category == .shared {
-                        // A cached shared root without its share is not proof
-                        // of removal; preserve offline and incomplete imports.
-                        if metadata == .noCachedShare { metadata = .unavailable }
-                        // Explicit removal from imported metadata is evidence
-                        // of lost access even before the root is purged.
-                        if metadata.access == .removed { continue }
+                        // Keep incomplete or revoked records on disk, but
+                        // never expose a shared root without locally known
+                        // accepted membership. Offline accepted metadata still
+                        // permits access; unavailable metadata does not.
+                        if metadata != .notConfigured,
+                           metadata.access != .readOnly && metadata.access != .readWrite {
+                            if metadata.access != .removed { hasIncompleteRoots = true }
+                            continue
+                        }
                     }
                     available.append(AccessibleHerd(
                         summary: try root.toSummary(),

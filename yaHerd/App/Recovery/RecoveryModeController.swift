@@ -50,7 +50,18 @@ final class RecoveryModeController: ObservableObject {
     return "yaHerd-Recovery-\(formatter.string(from: .now)).tar"
   }
 
-  func prepareExport() {
+  /// Only an explicitly requested backup of a known local-only store may
+  /// include database bytes. Mirrored or uncertain stores are diagnostics-only.
+  var canExportLocalBackup: Bool {
+    guard context.hasInMemoryStore,
+          let directory = try? applicationSupportDirectoryURL().appendingPathComponent("yaHerd", isDirectory: true)
+    else { return false }
+    let privateURL = directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
+    return !CloudKitStoreAccountBinding.mayContainCloudRecords(at: privateURL, fileManager: fileManager) &&
+        fileManager.fileExists(atPath: privateURL.path)
+  }
+
+  func prepareExport(includeLocalBackup: Bool = false) {
     guard !isPreparingExport else { return }
     isPreparingExport = true
     exportErrorMessage = nil
@@ -61,7 +72,7 @@ final class RecoveryModeController: ObservableObject {
       if let diagnosticsErrorMessage {
         throw RecoveryStoreInventoryError.unavailable(diagnosticsErrorMessage)
       }
-      let entries = try makeRecoveryArchiveEntries()
+      let entries = try makeRecoveryArchiveEntries(includeLocalBackup: includeLocalBackup)
       let archive = try RecoveryTarArchiveBuilder.makeArchive(entries: entries)
       exportDocument = RecoveryArchiveDocument(data: archive)
     } catch {
@@ -178,23 +189,26 @@ final class RecoveryModeController: ObservableObject {
     }
   }
 
-  private func makeRecoveryArchiveEntries() throws -> [RecoveryArchiveEntry] {
+  private func makeRecoveryArchiveEntries(includeLocalBackup: Bool) throws -> [RecoveryArchiveEntry] {
     let storeFiles = try recoverableStoreFiles()
+    guard !includeLocalBackup || canExportLocalBackup else {
+      throw RecoveryStoreInventoryError.unavailable("Account-protected or shared stores cannot be exported.")
+    }
+    let backupFiles = includeLocalBackup ? storeFiles.filter {
+      $0.archiveName == CoreDataPersistentContainer.storeFileName ||
+        $0.archiveName.hasPrefix(CoreDataPersistentContainer.storeFileName + "-")
+    } : []
     let diagnosticsData = try makeDiagnosticsJSON(
       snapshot: diagnostics,
-      storeFiles: storeFiles
+      storeFiles: storeFiles,
+      includesLocalBackup: includeLocalBackup
     )
     let readme = """
       yaHerd recovery export
 
-      This archive was created while yaHerd was running in read-only recovery mode.
-      Data changes were disabled and were not written to the in-memory recovery store.
-
-      Contents:
-      - RecoveryDiagnostics.json: launch, build, and local store file inventory details.
-      - Storage/: copies of discoverable Core Data SQLite and its journal files.
-
-      Keep this archive private. Store files may contain herd and animal records.
+      No repair, replacement, migration or write to the original stores was performed.
+      RecoveryDiagnostics.json contains build and file inventory metadata, not record contents.
+      \(includeLocalBackup ? "Storage/ contains the explicitly requested local-only database and journal files. Keep these files private." : "No database, journal, account binding, invitation or share metadata is included.")
       """
 
     var entries = [
@@ -210,7 +224,7 @@ final class RecoveryModeController: ObservableObject {
       ),
     ]
 
-    for file in storeFiles {
+    for file in backupFiles {
       let data = try Data(contentsOf: file.url, options: [.mappedIfSafe])
       entries.append(
         RecoveryArchiveEntry(
@@ -226,18 +240,19 @@ final class RecoveryModeController: ObservableObject {
 
   private func makeDiagnosticsJSON(
     snapshot: RecoveryStorageDiagnostics,
-    storeFiles: [RecoverableStoreFile]
+    storeFiles: [RecoverableStoreFile],
+    includesLocalBackup: Bool
   ) throws -> Data {
     let launchSnapshot = AppLaunchDiagnostics.snapshot()
     let payload: [String: Any] = [
       "generatedAt": ISO8601DateFormatter().string(from: snapshot.generatedAt),
       "recoveryEnteredAt": ISO8601DateFormatter().string(from: context.enteredAt),
       "actualStorageMode": launchSnapshot.actualStorageMode.rawValue,
-      "startupError": context.startupError,
+      "includesLocalBackup": includesLocalBackup,
       "bundleIdentifier": Bundle.main.bundleIdentifier ?? "Unknown",
       "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown",
       "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown",
-      "recoveryStoreIsInMemory": true,
+      "recoveryStoreIsInMemory": context.hasInMemoryStore,
       "dataMutationsAllowed": false,
       "recoverableStoreFiles": storeFiles.map { file in
         [

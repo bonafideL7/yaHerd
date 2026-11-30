@@ -390,12 +390,14 @@ final class CoreDataPersistenceAssembly {
     /// stay local to the loader rather than crossing Swift 6 actor boundaries.
     static func loadCloudKit(
         storeURL: URL,
-        mirroringEnabled: Bool
+        mirroringEnabled: Bool,
+        allowLocalAdoption: Bool = false
     ) async throws -> CoreDataPersistenceAssembly {
         CoreDataPersistenceAssembly(
             persistence: try await CoreDataPersistentContainer.loadCloudKit(
                 storeURL: storeURL,
-                mirroringEnabled: mirroringEnabled
+                mirroringEnabled: mirroringEnabled,
+                allowLocalAdoption: allowLocalAdoption
             )
         )
     }
