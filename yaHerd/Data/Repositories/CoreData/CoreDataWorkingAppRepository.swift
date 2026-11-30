@@ -149,6 +149,18 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         try await working.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID, expected: expected)
     }
 
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        try working.fetchSessionLifecycleReview(id: id)
+    }
+
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try await working.deleteSession(id: id, expected: expected)
+    }
+
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try await working.reopenSession(id: id, expected: expected)
+    }
+
     func deleteSession(id: UUID) async throws {
         try await working.deleteSession(id: id)
     }

@@ -156,6 +156,18 @@ extension WorkingQueueItemDataDeleting {
 @MainActor
 protocol WorkingSessionDeleting {
     func deleteSession(id: UUID) async throws
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview?
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws
+}
+
+extension WorkingSessionDeleting {
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        throw StaleWorkingSessionError()
+    }
+
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        throw StaleWorkingSessionError()
+    }
 }
 
 @MainActor
@@ -182,10 +194,15 @@ extension WorkingSessionCompleting {
 @MainActor
 protocol WorkingSessionReopening {
     func reopenSession(id: UUID) async throws
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws
 }
 
 @MainActor
 extension WorkingSessionReopening {
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        throw StaleWorkingSessionError()
+    }
+
     func reopenSession(id: UUID) async throws {
         throw WorkingRepositoryError.sessionReopenUnavailable
     }

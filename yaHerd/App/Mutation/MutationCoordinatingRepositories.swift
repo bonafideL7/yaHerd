@@ -662,6 +662,22 @@ struct MutationPublishingWorkingRepository: WorkingRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        try base.fetchSessionLifecycleReview(id: id)
+    }
+
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.deleteSession(id: id, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.reopenSession(id: id, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
     func deleteSession(id: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.deleteSession(id: id)

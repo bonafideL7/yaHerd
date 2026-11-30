@@ -9,7 +9,8 @@ import SwiftUI
 /// happens to be active when SwiftUI eventually dispatches the confirmation.
 @MainActor
 struct PendingWorkingSessionDeletion {
-    let session: WorkingSessionSummary
+    let review: WorkingSessionLifecycleReview
+    var session: WorkingSessionSummary { review.summary }
     let herdID: UUID
     let selectionRevision: UInt64
 
@@ -233,14 +234,25 @@ struct WorkingSessionsView: View {
               index < list.count else {
             return
         }
-        let request = PendingWorkingSessionDeletion(
-            session: list[index],
-            herdID: originatingHerdID,
-            selectionRevision: originatingSelectionRevision
-        )
-        guard request.isCurrent(in: herdSelection) else { return }
-        pendingDeletion = request
-        showingDeleteAlert = true
+        guard herdSelection.currentHerdID == originatingHerdID,
+              herdSelection.selectionRevision == originatingSelectionRevision else { return }
+        do {
+            guard let review = try repository.fetchSessionLifecycleReview(id: list[index].id),
+                  review.herdID == originatingHerdID,
+                  review.summary == list[index] else {
+                throw StaleWorkingSessionError()
+            }
+            pendingDeletion = PendingWorkingSessionDeletion(
+                review: review,
+                herdID: originatingHerdID,
+                selectionRevision: originatingSelectionRevision
+            )
+            showingDeleteAlert = true
+        } catch {
+            _ = viewModel.load()
+            errorMessage = UserVisibleErrorMessage.make(error)
+            showingError = true
+        }
     }
 
     private func deleteSession(_ pending: PendingWorkingSessionDeletion) {
@@ -258,6 +270,7 @@ struct WorkingSessionsView: View {
             do {
                 guard try await viewModel.deleteSession(
                     id: pending.session.id,
+                    expected: pending.review,
                     originatingHerdID: pending.herdID,
                     originatingSelectionRevision: pending.selectionRevision,
                     currentHerdSelection: herdSelection
@@ -267,6 +280,8 @@ struct WorkingSessionsView: View {
             } catch {
                 guard !Task.isCancelled,
                       pending.isCurrent(in: herdSelection) else { return }
+                pendingDeletion = nil
+                _ = viewModel.load()
                 errorMessage = UserVisibleErrorMessage.make(error)
                 showingError = true
             }
