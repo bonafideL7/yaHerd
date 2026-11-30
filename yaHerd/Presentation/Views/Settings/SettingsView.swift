@@ -173,6 +173,7 @@ private struct StorageActivityView: View {
             }
         } else if let cloud = activity.cloud {
             Section {
+                LabeledContent("Environment", value: AppLaunchDiagnostics.snapshot().actualStorageMode.displayName)
                 switch cloud.accessState {
                 case .accountChanged:
                     Label("Account changed. Reopen yaHerd using the original Apple Account.", systemImage: "exclamationmark.icloud")
@@ -1087,8 +1088,7 @@ struct HerdDirectoryView: View {
             // A canceled or superseded validation cannot publish old state.
             if Task.isCancelled || error is CancellationError ||
                 !openingState.isCurrent(attemptID) { return }
-            #if DEBUG
-            if CloudKitDevelopmentLaunch.isImportPending(error) {
+            if HerdImportReadiness.isImportPending(error) {
                 if directory.shouldContinueWaitingForHerd(id: herd.id) {
                     pendingHerd = herd
                 } else {
@@ -1097,7 +1097,6 @@ struct HerdDirectoryView: View {
                 }
                 return
             }
-            #endif
             pendingHerd = nil
             directory.report(error)
         }
