@@ -565,6 +565,9 @@ final class CoreDataAnimalRepository:
             guard !targetIDs.isEmpty else {
                 return
             }
+            guard targets.allSatisfy(\.isArchived) else {
+                throw AnimalValidationError.permanentDeleteRequiresArchive
+            }
             // An imported HealthRecord without its Animal link may belong to
             // one of these targets. Deleting now would make recovery impossible.
             try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
