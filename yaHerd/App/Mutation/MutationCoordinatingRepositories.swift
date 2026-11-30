@@ -327,6 +327,13 @@ struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int] {
+        try writePolicy.validateCanWrite()
+        let saved = try await base.updateQuickAnimalTypeCounts(sessionID: sessionID, counts: counts, expectedCounts: expectedCounts)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+        return saved
+    }
+
     func updateNotes(sessionID: UUID, notes: String) async throws {
         try writePolicy.validateCanWrite()
         try await base.updateNotes(sessionID: sessionID, notes: notes)

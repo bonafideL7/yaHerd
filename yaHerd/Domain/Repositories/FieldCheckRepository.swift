@@ -61,6 +61,19 @@ protocol FieldCheckSessionCreating {
 @MainActor
 protocol FieldCheckQuickCountUpdating {
     func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int]) async throws
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int]
+}
+
+struct StaleFieldCheckCountsError: LocalizedError {
+    var errorDescription: String? {
+        "Quick counts changed on another device. Review the updated counts before making another change."
+    }
+}
+
+extension FieldCheckQuickCountUpdating {
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int] {
+        throw StaleFieldCheckCountsError()
+    }
 }
 
 @MainActor
