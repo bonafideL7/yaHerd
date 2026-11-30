@@ -235,7 +235,7 @@ final class FieldCheckSessionDetailViewModel {
                 errorMessage = "Session notes changed or the session was removed. Your draft is retained; reopen the check before saving."
                 return false
             }
-            try await repository.updateNotes(sessionID: sessionID, notes: draft)
+            try await repository.updateNotes(sessionID: sessionID, notes: draft, expectedNotes: current.notes)
             guard mayContinue() else { return false }
             notesBaseline = draft
             refresh(sessionID: sessionID, using: repository)

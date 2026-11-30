@@ -66,6 +66,19 @@ protocol FieldCheckQuickCountUpdating {
 @MainActor
 protocol FieldCheckNotesUpdating {
     func updateNotes(sessionID: UUID, notes: String) async throws
+    func updateNotes(sessionID: UUID, notes: String, expectedNotes: String) async throws
+}
+
+struct StaleFieldCheckNotesError: LocalizedError {
+    var errorDescription: String? {
+        "Session notes changed or the session was removed. Your draft is retained; reopen the check before saving."
+    }
+}
+
+extension FieldCheckNotesUpdating {
+    func updateNotes(sessionID: UUID, notes: String, expectedNotes: String) async throws {
+        throw StaleFieldCheckNotesError()
+    }
 }
 
 @MainActor
