@@ -171,6 +171,7 @@ struct FieldCheckAnimalDetailView: View {
                                 sessionID: sessionID,
                                 findingID: finding.id,
                                 input: input,
+                                expected: finding,
                                 animalRepository: animalRepository,
                                 fieldCheckRepository: fieldCheckRepository,
                                 mayContinue: { isPresentingOriginatingHerd }
@@ -388,6 +389,7 @@ struct FieldCheckAnimalDetailView: View {
                         sessionID: sessionID,
                         findingID: finding.id,
                         status: status,
+                        expected: finding,
                         animalRepository: animalRepository,
                         fieldCheckRepository: fieldCheckRepository,
                         mayContinue: { isPresentingOriginatingHerd }
@@ -405,6 +407,7 @@ struct FieldCheckAnimalDetailView: View {
                                 animalID: animalID,
                                 sessionID: sessionID,
                                 findingID: finding.id,
+                                expected: finding,
                                 animalRepository: animalRepository,
                                 fieldCheckRepository: fieldCheckRepository,
                                 mayContinue: { isPresentingOriginatingHerd }

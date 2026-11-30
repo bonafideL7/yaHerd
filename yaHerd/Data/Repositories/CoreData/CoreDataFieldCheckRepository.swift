@@ -653,10 +653,15 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         )
     }
 
+    func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput, expected: FieldCheckFindingSnapshot) async throws {
+        try await updateFinding(sessionID: sessionID, findingID: findingID, input: input, expected: expected, beforeSave: nil)
+    }
+
     func updateFinding(
         sessionID: UUID,
         findingID: UUID,
         input: FieldCheckFindingInput,
+        expected: FieldCheckFindingSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -673,6 +678,9 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
             }
             try Self.ensureSessionIsEditable(session)
+            if let expected, try FieldCheckMapper.makeFindingSnapshot(from: finding) != expected {
+                throw StaleFieldCheckFindingError()
+            }
 
             let oldLinkedAnimalID = finding.animalIDSnapshot
             let oldShouldSyncMissing =
@@ -760,10 +768,15 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         )
     }
 
+    func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus, expected: FieldCheckFindingSnapshot) async throws {
+        try await updateFindingStatus(sessionID: sessionID, findingID: findingID, status: status, expected: expected, beforeSave: nil)
+    }
+
     func updateFindingStatus(
         sessionID: UUID,
         findingID: UUID,
         status: FieldCheckFindingStatus,
+        expected: FieldCheckFindingSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -780,6 +793,9 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
             }
             try Self.ensureSessionCanUpdateFindingStatus(session)
+            if let expected, try FieldCheckMapper.makeFindingSnapshot(from: finding) != expected {
+                throw StaleFieldCheckFindingError()
+            }
 
             let linkedAnimalID = finding.animalIDSnapshot
             finding.statusRawValue = status.rawValue
@@ -811,9 +827,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         )
     }
 
+    func deleteFinding(sessionID: UUID, findingID: UUID, expected: FieldCheckFindingSnapshot) async throws {
+        try await deleteFinding(sessionID: sessionID, findingID: findingID, expected: expected, beforeSave: nil)
+    }
+
     func deleteFinding(
         sessionID: UUID,
         findingID: UUID,
+        expected: FieldCheckFindingSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -830,6 +851,9 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
             }
             try Self.ensureSessionIsEditable(session)
+            if let expected, try FieldCheckMapper.makeFindingSnapshot(from: finding) != expected {
+                throw StaleFieldCheckFindingError()
+            }
 
             let linkedAnimalID = finding.animalIDSnapshot
             if try Self.findingType(finding) == .missingAnimal {
