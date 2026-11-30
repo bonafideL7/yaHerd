@@ -63,6 +63,29 @@ protocol WorkingQueueItemEditSaving {
         inSessionID sessionID: UUID,
         input: WorkingSessionAnimalEditInput
     ) async throws
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws
+}
+
+struct StaleWorkingEditorError: LocalizedError {
+    var errorDescription: String? {
+        "This animal or working session changed or was removed. Your draft is retained; reopen the editor before saving or deleting work."
+    }
+}
+
+extension WorkingQueueItemEditSaving {
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        throw StaleWorkingEditorError()
+    }
 }
 
 @MainActor
@@ -108,6 +131,21 @@ extension WorkingPrimaryTagReplacing {
 @MainActor
 protocol WorkingQueueItemDataDeleting {
     func deleteWorkData(forQueueItemID queueItemID: UUID, inSessionID sessionID: UUID) async throws
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws
+}
+
+extension WorkingQueueItemDataDeleting {
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        throw StaleWorkingEditorError()
+    }
 }
 
 @MainActor

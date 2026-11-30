@@ -96,6 +96,15 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         )
     }
 
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try await working.saveEdits(forQueueItemID: queueItemID, inSessionID: sessionID, input: input, expected: expected)
+    }
+
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
@@ -126,6 +135,14 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
             forQueueItemID: queueItemID,
             inSessionID: sessionID
         )
+    }
+
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try await working.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID, expected: expected)
     }
 
     func deleteSession(id: UUID) async throws {

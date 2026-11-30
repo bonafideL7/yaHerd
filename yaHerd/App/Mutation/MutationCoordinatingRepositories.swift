@@ -629,6 +629,27 @@ struct MutationPublishingWorkingRepository: WorkingRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.saveEdits(forQueueItemID: queueItemID, inSessionID: sessionID, input: input, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
     func deleteWorkData(forQueueItemID queueItemID: UUID, inSessionID sessionID: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID)

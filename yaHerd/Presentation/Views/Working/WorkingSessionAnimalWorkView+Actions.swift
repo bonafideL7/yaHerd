@@ -357,7 +357,8 @@ extension WorkingSessionAnimalWorkView {
                 try await repository.saveEdits(
                     forQueueItemID: snapshot.id,
                     inSessionID: snapshot.sessionID,
-                    input: input
+                    input: input,
+                    expected: snapshot
                 )
                 guard isPresentingCurrentHerd else { return }
                 dismiss()
@@ -423,7 +424,8 @@ extension WorkingSessionAnimalWorkView {
             do {
                 try await repository.deleteWorkData(
                     forQueueItemID: snapshot.id,
-                    inSessionID: snapshot.sessionID
+                    inSessionID: snapshot.sessionID,
+                    expected: snapshot
                 )
                 guard isPresentingCurrentHerd else { return }
                 dismiss()
