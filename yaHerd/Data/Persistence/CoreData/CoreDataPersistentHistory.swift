@@ -90,9 +90,10 @@ struct ImportedIntegritySummary: Equatable, Sendable {
     let primaryConflicts: Int
     let sessionConflicts: Int
     let logicalDuplicates: Int
+    var potentialPastureConflicts: Int = 0
 
     var conflictCount: Int {
-        duplicateIDs + foreignLinks + primaryConflicts + sessionConflicts + logicalDuplicates
+        duplicateIDs + foreignLinks + primaryConflicts + sessionConflicts + logicalDuplicates + potentialPastureConflicts
     }
 }
 
@@ -294,6 +295,8 @@ actor CoreDataPersistentHistoryConsumer {
             var primaryConflicts = 0
             var sessionConflicts = 0
             var logicalDuplicates = 0
+            var potentialPastureConflicts = 0
+            var pastureIDsByHerd: [NSManagedObjectID: Set<UUID>] = [:]
             var rootIDs = Set<UUID>()
             for entity in coordinator.managedObjectModel.entities {
                 guard let name = entity.name,
@@ -305,6 +308,7 @@ actor CoreDataPersistentHistoryConsumer {
                 var identities: [NSManagedObjectID: Set<UUID>] = [:]
                 var sessionAnimals: [NSManagedObjectID: Set<UUID>] = [:]
                 var templateNames: [NSManagedObjectID: [String]] = [:]
+                var pastureNames: [NSManagedObjectID: [String]] = [:]
                 var activeTagAssignments: [NSManagedObjectID: Set<ActiveTagAssignment>] = [:]
                 for record in records {
                     try Task.checkCancellation()
@@ -379,6 +383,18 @@ actor CoreDataPersistentHistoryConsumer {
                            let expected = item.animalIDSnapshot, actual != expected {
                             sessionConflicts += 1
                         }
+                    } else if record is CDPasture || record is CDPastureGroup {
+                        if let name = record.value(forKey: "name") as? String {
+                            if pastureNames[root.objectID, default: []].contains(where: {
+                                $0.caseInsensitiveCompare(name) == .orderedSame
+                            }) {
+                                logicalDuplicates += 1
+                            } else {
+                                pastureNames[root.objectID, default: []].append(name)
+                            }
+                        } else {
+                            incomplete += 1
+                        }
                     } else if let template = record as? CDWorkingTreatmentTemplate {
                         if let name = template.name {
                             let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,6 +421,27 @@ actor CoreDataPersistentHistoryConsumer {
                     }
 
                     if let animal = record as? CDAnimal {
+                        // A move imported after its destination was deleted can leave the
+                        // animal unassigned. Historical movement evidence is not proof of
+                        // the animal's location, so report only a potential conflict.
+                        if !animal.isArchived, animal.statusRawValue == AnimalStatus.active.rawValue,
+                           animal.currentPasture == nil, animal.activeWorkingSession == nil {
+                            let movements = (animal.movementRecords?.allObjects as? [CDMovementRecord]) ?? []
+                            if movements.allSatisfy({ $0.date != nil && $0.herd?.objectID == root.objectID &&
+                                $0.animal?.objectID == animal.objectID }),
+                               let latestDate = movements.compactMap(\.date).max() {
+                                let latest = movements.filter { $0.date == latestDate }
+                                if latest.count == 1, let destination = latest.first?.toPastureIDSnapshot {
+                                    if pastureIDsByHerd[root.objectID] == nil {
+                                        let pastures = (root.pastures?.allObjects as? [CDPasture]) ?? []
+                                        pastureIDsByHerd[root.objectID] = Set(pastures.compactMap(\.id))
+                                    }
+                                    if pastureIDsByHerd[root.objectID]?.contains(destination) == false {
+                                        potentialPastureConflicts += 1
+                                    }
+                                }
+                            }
+                        }
                         if let session = animal.activeWorkingSession {
                             if let raw = session.statusRawValue,
                                let status = WorkingSessionStatus(rawValue: raw), status != .active {
@@ -431,7 +468,7 @@ actor CoreDataPersistentHistoryConsumer {
             return ImportedIntegritySummary(
                 incomplete: incomplete, duplicateIDs: duplicates, foreignLinks: foreignLinks,
                 primaryConflicts: primaryConflicts, sessionConflicts: sessionConflicts,
-                logicalDuplicates: logicalDuplicates
+                logicalDuplicates: logicalDuplicates, potentialPastureConflicts: potentialPastureConflicts
             )
         }
         try contextFactory.validateHerdAccess()
@@ -440,7 +477,7 @@ actor CoreDataPersistentHistoryConsumer {
         }
         if counts.incomplete > 0 || counts.conflictCount > 0 {
             ReliabilityLog.persistence.warning(
-                "operation=import-integrity incomplete=\(counts.incomplete) duplicateIDs=\(counts.duplicateIDs) foreignLinks=\(counts.foreignLinks) primaryConflicts=\(counts.primaryConflicts) sessionConflicts=\(counts.sessionConflicts) logicalDuplicates=\(counts.logicalDuplicates)"
+                "operation=import-integrity incomplete=\(counts.incomplete) duplicateIDs=\(counts.duplicateIDs) foreignLinks=\(counts.foreignLinks) primaryConflicts=\(counts.primaryConflicts) sessionConflicts=\(counts.sessionConflicts) logicalDuplicates=\(counts.logicalDuplicates) potentialPastureConflicts=\(counts.potentialPastureConflicts)"
             )
         }
         return counts
