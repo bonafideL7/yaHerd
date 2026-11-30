@@ -111,6 +111,7 @@ private struct StorageActivityLink: View {
 private struct StorageActivityView: View {
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
 
     var body: some View {
         List {
@@ -167,6 +168,17 @@ private struct StorageActivityView: View {
             }
 
             if !cloud.accessState.blocksHerdAccess {
+                if let herdDirectory {
+                    Section("Last Import Integrity Check") {
+                        if !herdDirectory.hasObservedIntegrity {
+                            Text("No successful inspection observed this session.")
+                        } else {
+                            LabeledContent("Potential conflicts", value: String(herdDirectory.observedIntegrityConflicts))
+                            LabeledContent("Incomplete records or links", value: String(herdDirectory.observedIncompleteRecords))
+                            Text("These are observations across inspected stores, not a complete consistency check. Additional imports may resolve incomplete relationships. No automatic repair is performed.")
+                        }
+                    }
+                }
                 storeSection(title: "Owned Herds", activity: cloud.owned)
                 storeSection(title: "Shared Herds", activity: cloud.shared)
             }

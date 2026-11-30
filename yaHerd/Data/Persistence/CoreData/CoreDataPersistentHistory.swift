@@ -70,6 +70,19 @@ struct PersistentHistoryChanges: Sendable {
     }
 }
 
+struct ImportedIntegritySummary: Equatable, Sendable {
+    let incomplete: Int
+    let duplicateIDs: Int
+    let foreignLinks: Int
+    let primaryConflicts: Int
+    let sessionConflicts: Int
+    let logicalDuplicates: Int
+
+    var conflictCount: Int {
+        duplicateIDs + foreignLinks + primaryConflicts + sessionConflicts + logicalDuplicates
+    }
+}
+
 enum CoreDataHistoryError: Error {
     case unidentifiedStore
     case storeChanged
@@ -117,6 +130,7 @@ actor CoreDataPersistentHistoryConsumer {
     func run(
         wakeups: CoreDataHistoryWakeups,
         refreshInventory: @escaping @MainActor @Sendable () -> Bool,
+        reportIntegrity: @escaping @MainActor @Sendable (String, ImportedIntegritySummary?) -> Void = { _, _ in },
         publish: @escaping @MainActor @Sendable (PersistentHistoryChanges) -> Bool
     ) async {
         for await _ in wakeups.stream {
@@ -128,7 +142,7 @@ actor CoreDataPersistentHistoryConsumer {
 
             // One bounded retry handles a transient inventory, fetch, publication
             // or checkpoint failure. Later wakeups and foreground entry can retry.
-            let drained = await drain(wakeups: wakeups, publish: publish)
+            let drained = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
             if !inventoryReady || !drained {
                 do {
                     try await Task.sleep(for: .seconds(2))
@@ -137,13 +151,14 @@ actor CoreDataPersistentHistoryConsumer {
                 }
                 _ = await refreshInventory()
                 guard !contextFactory.herdImportState.blocksHerdAccess else { continue }
-                _ = await drain(wakeups: wakeups, publish: publish)
+                _ = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
             }
         }
     }
 
     private func drain(
         wakeups: CoreDataHistoryWakeups,
+        reportIntegrity: @MainActor @Sendable (String, ImportedIntegritySummary?) -> Void,
         publish: @MainActor @Sendable (PersistentHistoryChanges) -> Bool
     ) async -> Bool {
         let stores: [CoreDataHistoryStore]
@@ -178,9 +193,11 @@ actor CoreDataPersistentHistoryConsumer {
                     // Inspection is diagnostic, not a publication or repair gate.
                     // Missing links can still arrive in a later import.
                     do {
-                        try await inspectImportedIntegrity(store)
+                        let summary = try await inspectImportedIntegrity(store)
+                        await reportIntegrity(store.identifier, summary)
                     } catch {
                         Self.logFailure(error, storeID: store.identifier)
+                        await reportIntegrity(store.identifier, nil)
                     }
                     try Task.checkCancellation()
                     try contextFactory.validateHerdAccess()
@@ -210,7 +227,7 @@ actor CoreDataPersistentHistoryConsumer {
 
     /// Inspect a drained store after a successful import without changing records.
     /// Counts describe the current local graph, not a global consistency guarantee.
-    private func inspectImportedIntegrity(_ store: CoreDataHistoryStore) async throws {
+    private func inspectImportedIntegrity(_ store: CoreDataHistoryStore) async throws -> ImportedIntegritySummary {
         try contextFactory.validateHerdAccess()
         let context = contextFactory.makeReadContext()
         let counts = try await context.perform {
@@ -351,17 +368,22 @@ actor CoreDataPersistentHistoryConsumer {
                     }
                 }
             }
-            return (incomplete, duplicates, foreignLinks, primaryConflicts, sessionConflicts, logicalDuplicates)
+            return ImportedIntegritySummary(
+                incomplete: incomplete, duplicateIDs: duplicates, foreignLinks: foreignLinks,
+                primaryConflicts: primaryConflicts, sessionConflicts: sessionConflicts,
+                logicalDuplicates: logicalDuplicates
+            )
         }
         try contextFactory.validateHerdAccess()
         guard try contextFactory.historyStores().contains(store) else {
             throw CoreDataHistoryError.storeChanged
         }
-        if counts.0 + counts.1 + counts.2 + counts.3 + counts.4 + counts.5 > 0 {
+        if counts.incomplete > 0 || counts.conflictCount > 0 {
             ReliabilityLog.persistence.warning(
-                "operation=import-integrity incomplete=\(counts.0) duplicateIDs=\(counts.1) foreignLinks=\(counts.2) primaryConflicts=\(counts.3) sessionConflicts=\(counts.4) logicalDuplicates=\(counts.5)"
+                "operation=import-integrity incomplete=\(counts.incomplete) duplicateIDs=\(counts.duplicateIDs) foreignLinks=\(counts.foreignLinks) primaryConflicts=\(counts.primaryConflicts) sessionConflicts=\(counts.sessionConflicts) logicalDuplicates=\(counts.logicalDuplicates)"
             )
         }
+        return counts
     }
 
     private func consume(
