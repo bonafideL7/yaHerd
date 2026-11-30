@@ -63,43 +63,120 @@ enum CloudKitStoreAccountBinding {
             )
     }
 
+    private struct Binding: Codable {
+        let accountDigest: Data
+        let localIdentityDigest: Data?
+    }
+
+    // This is only corroborating evidence about a previously verified
+    // device account, not a CloudKit login or permission check. Do not
+    // assume an opaque identity object has a stable serialized form.
+    private static func localIdentityDigest() -> Data? {
+        guard let token = FileManager.default.ubiquityIdentityToken as? Data,
+              !token.isEmpty else { return nil }
+        return Data(SHA256.hash(data: token))
+    }
+
+    private static func isTransientTransportFailure(_ error: Error) -> Bool {
+        let failure = error as NSError
+        guard failure.domain == CKError.errorDomain,
+              let code = CKError.Code(rawValue: failure.code) else { return false }
+        switch code {
+        case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited, .zoneBusy:
+            return true
+        default:
+            return false
+        }
+    }
+
     static func verifyAndBind(
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool
     ) async throws {
+        let url = bindingURL(for: privateURL)
+        let existing: Binding?
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                let data = try Data(contentsOf: url)
+                existing = try JSONDecoder().decode(Binding.self, from: data)
+                guard existing?.accountDigest.count == 32 else {
+                    throw CloudKitStoreAccessError.bindingUnavailable
+                }
+            } catch {
+                throw CloudKitStoreAccessError.bindingUnavailable
+            }
+        } else {
+            existing = nil
+            guard !hasStoreArtifacts(at: sharedURL) else {
+                throw CloudKitStoreAccessError.unboundMirroredStore
+            }
+        }
+
         let cloud = CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
-        let digest: Data
+        let localIdentity = localIdentityDigest()
+        // Never fall back for sign-out, restricted access, temporary account
+        // unavailability, unknown errors, or an absent/mismatched local token.
+        // Native mirroring still performs its own account/record authorization.
         do {
             guard try await cloud.accountStatus() == .available else {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
+        } catch {
+            guard isTransientTransportFailure(error) else {
+                throw CloudKitStoreAccessError.accountUnavailable
+            }
+            // A transport failure is inconclusive. Try the user record ID
+            // independently; CloudKit may still have it in its local cache.
+        }
+
+        let digest: Data
+        do {
             let user = try await cloud.userRecordID()
             digest = Data(SHA256.hash(data: Data(user.recordName.utf8)))
         } catch {
-            // Do not expose account record names, transport payloads or URLs.
+            try Task.checkCancellation()
+            if isTransientTransportFailure(error),
+               let existing, let localIdentity,
+               existing.localIdentityDigest == localIdentity,
+               localIdentityDigest() == localIdentity {
+                // The same locally identified account was previously verified
+                // by CloudKit. Keep native offline caching and existing share
+                // authorization; no new store/account binding is created.
+                return
+            }
             throw CloudKitStoreAccessError.accountUnavailable
         }
         try Task.checkCancellation()
-        let url = bindingURL(for: privateURL)
-        if FileManager.default.fileExists(atPath: url.path) {
-            let existing: Data
-            do { existing = try Data(contentsOf: url) }
-            catch { throw CloudKitStoreAccessError.bindingUnavailable }
-            guard existing.count == digest.count else {
-                throw CloudKitStoreAccessError.bindingUnavailable
+
+        if let existing {
+            guard existing.accountDigest == digest else {
+                throw CloudKitStoreAccessError.differentAccount
             }
-            guard existing == digest else { throw CloudKitStoreAccessError.differentAccount }
+            // Refresh corroborating evidence only after exact CloudKit
+            // identity verification, never during an offline fallback.
+            if existing.localIdentityDigest != localIdentity,
+               let localIdentity, localIdentityDigest() == localIdentity {
+                do {
+                    try JSONEncoder().encode(Binding(
+                        accountDigest: digest, localIdentityDigest: localIdentity
+                    )).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch {
+                    throw CloudKitStoreAccessError.bindingUnavailable
+                }
+            }
             return
         }
-        guard !hasStoreArtifacts(at: sharedURL) else {
-            throw CloudKitStoreAccessError.unboundMirroredStore
-        }
+
         if hasStoreArtifacts(at: privateURL), !allowLocalAdoption {
             throw CloudKitStoreAccessError.adoptionRequired
         }
-        // Atomic, exclusive creation: never replace a binding, even after a
-        // failed store load. A racing launch must not adopt a different owner.
+        // Never adopt or reassign a store after a transport failure.
+        guard localIdentityDigest() == localIdentity else {
+            throw CloudKitStoreAccessError.accountUnavailable
+        }
         do {
-            try digest.write(to: url, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+            try JSONEncoder().encode(Binding(
+                accountDigest: digest, localIdentityDigest: localIdentity
+            )).write(to: url, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
         } catch {
             throw CloudKitStoreAccessError.bindingUnavailable
         }
@@ -410,7 +487,7 @@ final class CoreDataPersistentContainer {
     let accessMode: CoreDataStoreAccessMode
     let storeURL: URL?
     private let cloudKitEventObserver: (any NSObjectProtocol)?
-    private let accountObserver: (any NSObjectProtocol)?
+    private let accountObservers: [any NSObjectProtocol]
     private let importResults: HerdImportResults?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
@@ -451,7 +528,7 @@ final class CoreDataPersistentContainer {
         accessMode: CoreDataStoreAccessMode,
         storeURL: URL?,
         cloudKitEventObserver: (any NSObjectProtocol)? = nil,
-        accountObserver: (any NSObjectProtocol)? = nil,
+        accountObservers: [any NSObjectProtocol] = [],
         importResults: HerdImportResults? = nil,
         historyWakeups: CoreDataHistoryWakeups? = nil,
         historyObserver: (any NSObjectProtocol)? = nil
@@ -460,7 +537,7 @@ final class CoreDataPersistentContainer {
         self.accessMode = accessMode
         self.storeURL = storeURL
         self.cloudKitEventObserver = cloudKitEventObserver
-        self.accountObserver = accountObserver
+        self.accountObservers = accountObservers
         self.importResults = importResults
         self.historyWakeups = historyWakeups
         self.historyObserver = historyObserver
@@ -471,8 +548,8 @@ final class CoreDataPersistentContainer {
             NotificationCenter.default.removeObserver(historyObserver)
         }
         historyWakeups?.finish()
-        if let accountObserver {
-            NotificationCenter.default.removeObserver(accountObserver)
+        for observer in accountObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
         if let cloudKitEventObserver {
             NotificationCenter.default.removeObserver(cloudKitEventObserver)
@@ -702,10 +779,8 @@ final class CoreDataPersistentContainer {
         // Account transitions invalidate all reads/writes for this lifetime;
         // detach the old account's stores without deleting any SQLite files.
         let coordinator = container.persistentStoreCoordinator
-        let accountObserver = importResults.map { results in
-            NotificationCenter.default.addObserver(
-                forName: .CKAccountChanged, object: nil, queue: nil
-            ) { _ in
+        let accountObservers = importResults.map { results in
+            let invalidate: @Sendable (Notification) -> Void = { _ in
                 let attached = results.invalidateAccount()
                 historyWakeups?.finish()
                 NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
@@ -721,12 +796,17 @@ final class CoreDataPersistentContainer {
                     }
                 }
             }
-        }
+            return [Notification.Name.CKAccountChanged, .NSUbiquityIdentityDidChange].map { name in
+                NotificationCenter.default.addObserver(
+                    forName: name, object: nil, queue: nil, using: invalidate
+                )
+            }
+        } ?? []
         var storesLoaded = false
         defer {
             if !storesLoaded {
                 if let eventObserver { NotificationCenter.default.removeObserver(eventObserver) }
-                if let accountObserver { NotificationCenter.default.removeObserver(accountObserver) }
+                for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
                 if let historyObserver { NotificationCenter.default.removeObserver(historyObserver) }
                 historyWakeups?.finish()
             }
@@ -797,7 +877,7 @@ final class CoreDataPersistentContainer {
             accessMode: .readWrite,
             storeURL: storeDescriptions[0].url,
             cloudKitEventObserver: eventObserver,
-            accountObserver: accountObserver,
+            accountObservers: accountObservers,
             importResults: importResults,
             historyWakeups: historyWakeups,
             historyObserver: historyObserver
