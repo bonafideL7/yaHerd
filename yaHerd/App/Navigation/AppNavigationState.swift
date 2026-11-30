@@ -36,6 +36,7 @@ enum WorkflowRoute: Codable, Hashable {
 
 enum AppPresentedSheet: String, Codable, Identifiable, Hashable {
     case settings
+    case herdDirectory
     case addAnimal
     case addPasture
 

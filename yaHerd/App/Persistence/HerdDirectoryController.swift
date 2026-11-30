@@ -117,6 +117,14 @@ final class HerdDirectoryController {
 
     var selectedHerdID: UUID? { selection.currentHerdID }
 
+    /// Use the store-qualified root, not a name or an application UUID alone.
+    var selectedHerd: AccessibleHerd? {
+        guard !readImportState().blocksHerdAccess,
+              let id = selection.currentHerdID,
+              let root = selection.selectedRootIdentity else { return nil }
+        return herds.first { $0.id == id && $0.rootIdentity == root }
+    }
+
     var canCreateHerd: Bool {
         guard !hasIncompleteOwnedRoots else { return false }
         switch inventoryState {

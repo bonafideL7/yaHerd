@@ -13,6 +13,11 @@ struct HomeTabRootView: View {
             )
             .yaherdInlineLargeNavigationTitle("Home")
             .appSettingsToolbar()
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    HerdDirectoryButton()
+                }
+            }
         }
     }
 }

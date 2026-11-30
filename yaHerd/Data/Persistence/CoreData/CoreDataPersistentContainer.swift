@@ -82,6 +82,7 @@ struct CloudStoreActivity: Equatable, Sendable {
         case permission
         case storageQuota
         case service
+        case multiple
     }
 
     struct Outcome: Equatable, Sendable {
@@ -140,25 +141,9 @@ private final class HerdImportResults: Sendable {
                 error?.code == CKError.Code.notAuthenticated.rawValue
                 ? .accountUnavailable : .failed
         }
-        let issue: CloudStoreActivity.Issue?
-        if outcome == .failed, let error = event.error as NSError?,
-           error.domain == CKError.errorDomain {
-            switch error.code {
-            case CKError.Code.networkUnavailable.rawValue, CKError.Code.networkFailure.rawValue:
-                issue = .network
-            case CKError.Code.permissionFailure.rawValue:
-                issue = .permission
-            case CKError.Code.quotaExceeded.rawValue:
-                issue = .storageQuota
-            case CKError.Code.serviceUnavailable.rawValue, CKError.Code.requestRateLimited.rawValue,
-                 CKError.Code.zoneBusy.rawValue:
-                issue = .service
-            default:
-                issue = nil
-            }
-        } else {
-            issue = nil
-        }
+        let issue = outcome == .failed
+            ? event.error.flatMap { Self.activityIssue(for: $0 as NSError) }
+            : nil
         let value = Outcome(
             startDate: event.startDate, endDate: event.endDate, state: outcome, issue: issue
         )
@@ -191,6 +176,43 @@ private final class HerdImportResults: Sendable {
             }
             return true
         }
+    }
+
+    /// Core Data and CloudKit may wrap transfer failures. Classify nested
+    /// errors without exposing item IDs, error payloads or participant data.
+    /// A partial failure never implies an account-wide authorization loss.
+    private static func activityIssue(
+        for error: NSError, depth: Int = 0
+    ) -> CloudStoreActivity.Issue? {
+        guard depth < 8 else { return nil }
+        if error.domain == CKError.errorDomain {
+            switch error.code {
+            case CKError.Code.networkUnavailable.rawValue, CKError.Code.networkFailure.rawValue:
+                return .network
+            case CKError.Code.permissionFailure.rawValue, CKError.Code.notAuthenticated.rawValue:
+                return .permission
+            case CKError.Code.quotaExceeded.rawValue:
+                return .storageQuota
+            case CKError.Code.serviceUnavailable.rawValue, CKError.Code.requestRateLimited.rawValue,
+                 CKError.Code.zoneBusy.rawValue:
+                return .service
+            default:
+                break
+            }
+        }
+        var nested: [NSError] = []
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            nested.append(underlying)
+        }
+        if let partial = error.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error] {
+            nested.append(contentsOf: partial.values.map { $0 as NSError })
+        }
+        if let detailed = error.userInfo[NSDetailedErrorsKey] as? [NSError] {
+            nested.append(contentsOf: detailed)
+        }
+        let issues = nested.compactMap { activityIssue(for: $0, depth: depth + 1) }
+        guard let first = issues.first else { return nil }
+        return issues.allSatisfy { $0 == first } ? first : .multiple
     }
 
     func activity(for identifiers: [String]) -> [String: CloudStoreActivity] {

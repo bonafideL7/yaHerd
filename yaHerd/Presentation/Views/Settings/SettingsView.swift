@@ -10,6 +10,17 @@ import UIKit
 struct SettingsView: View {
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(\.recoveryModeController) private var recoveryModeController
+    @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
+    @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+
+    private var herdDirectorySubtitle: String {
+        if !dataAccessMode.isRecoveryMode,
+           storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess != true,
+           let herd = herdDirectory?.selectedHerd {
+            return "Current: \(herd.name)"
+        }
+        return "Choose, create or join a Herd."
+    }
 
     var body: some View {
         List {
@@ -37,7 +48,7 @@ struct SettingsView: View {
                 } label: {
                     SettingsRow(
                         title: "Herds",
-                        subtitle: "Choose or create a Herd.",
+                        subtitle: herdDirectorySubtitle,
                         systemImage: "square.stack.3d.up"
                     )
                 }
@@ -56,7 +67,7 @@ struct SettingsView: View {
                     HerdSetupView()
                 } label: {
                     SettingsRow(
-                        title: "Herd",
+                        title: "Herd Settings",
                         subtitle: "Configure tag colors and animal record behavior.",
                         systemImage: "tag"
                     )
@@ -95,13 +106,22 @@ struct SettingsView: View {
 }
 
 private struct StorageActivityLink: View {
+    @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(\.appDataAccessMode) private var dataAccessMode
+
+    private var subtitle: String {
+        if dataAccessMode.isRecoveryMode { return "Read-only recovery" }
+        guard let snapshot = storageActivity?.snapshot else { return "Storage information unavailable" }
+        return snapshot.cloud?.activityDescription ?? "Local storage only"
+    }
+
     var body: some View {
         NavigationLink {
             StorageActivityView()
         } label: {
             SettingsRow(
                 title: "Storage & iCloud",
-                subtitle: "Local saves and cloud activity.",
+                subtitle: subtitle,
                 systemImage: "icloud"
             )
         }
@@ -158,8 +178,20 @@ private struct StorageActivityView: View {
                     Label("Account changed. Reopen yaHerd to check access.", systemImage: "exclamationmark.icloud")
                 case .accountUnavailable:
                     Label("Account authorization unavailable. Check iCloud sign-in.", systemImage: "exclamationmark.icloud")
-                default:
-                    Text("iCloud manages transfers automatically when available.")
+                case .waiting:
+                    Label("Initial or renewed import pending", systemImage: "icloud.and.arrow.down")
+                    Text("Herd records may still be arriving. Available local Herds can be opened when their records and access are ready.")
+                case .failed:
+                    Label("An iCloud setup or import did not complete", systemImage: "exclamationmark.icloud")
+                    Text("Check the individual store operations below. Previously downloaded records may still be available.")
+                case .complete:
+                    Label("Latest required imports completed", systemImage: "icloud")
+                case .localOnly:
+                    Text("Synchronization is not enabled.")
+                }
+                if !cloud.accessState.blocksHerdAccess {
+                    Text(cloud.activityDescription)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 Text("iCloud")
@@ -222,8 +254,8 @@ private struct StorageActivityView: View {
         Section(title) {
             if let activity {
                 operationRow("Setup", outcome: activity.setup)
-                operationRow("Import", outcome: activity.importing)
-                operationRow("Export", outcome: activity.exporting)
+                operationRow("Download (import)", outcome: activity.importing)
+                operationRow("Upload (export)", outcome: activity.exporting)
             } else {
                 Text("Store activity unavailable")
                     .foregroundStyle(.secondary)
@@ -236,7 +268,11 @@ private struct StorageActivityView: View {
             VStack(alignment: .trailing, spacing: 4) {
                 Text(outcomeDescription(outcome))
                     .multilineTextAlignment(.trailing)
-                if let date = outcome?.endDate ?? outcome?.startDate {
+                if let outcome {
+                    let date = outcome.endDate ?? outcome.startDate
+                    Text(outcome.endDate == nil ? "Started" : "Ended")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Text(date, format: .dateTime.month().day().hour().minute().second())
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -259,9 +295,33 @@ private struct StorageActivityView: View {
             case .permission: return "Permission denied"
             case .storageQuota: return "Storage quota exceeded"
             case .service: return "Service temporarily unavailable"
+            case .multiple: return "Multiple transfer problems"
             case nil: return "Last operation unsuccessful"
             }
         }
+    }
+}
+
+private extension CloudStorageActivity {
+    /// A summary of observed operations, never a claim about unsent local
+    /// edits or server-side synchronization.
+    var activityDescription: String {
+        switch accessState {
+        case .accountChanged: return "iCloud account changed"
+        case .accountUnavailable: return "iCloud account unavailable"
+        case .localOnly: return "Local storage only"
+        default: break
+        }
+        let outcomes = [owned, shared].compactMap { $0 }.flatMap {
+            [$0.setup, $0.importing, $0.exporting].compactMap { $0 }
+        }
+        if outcomes.contains(where: { $0.issue == .permission }) { return "Recent iCloud permission error" }
+        if accessState == .failed || outcomes.contains(where: { $0.state == .failed }) {
+            return "Recent iCloud transfer issue"
+        }
+        if outcomes.contains(where: { $0.state == .waiting }) { return "iCloud activity in progress" }
+        if accessState == .waiting { return "Waiting for iCloud import" }
+        return "Local saves and observed iCloud activity"
     }
 }
 
@@ -513,6 +573,7 @@ struct HerdDirectoryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(HerdSharingController.self) private var sharing: HerdSharingController?
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController?
     @ObservedObject private var invitations = HerdInvitationInbox.shared
     @State private var showsLeaveConfirmation = false
     @State private var stopRoot: URL?
@@ -534,6 +595,8 @@ struct HerdDirectoryView: View {
             invitationSections
             availableHerdSection
             createHerdSection
+            joinHerdSection
+            selectedHerdAccessSection
             ownerSharingSection
             participantSharingSection
             membershipSection
@@ -697,7 +760,10 @@ struct HerdDirectoryView: View {
         }
         if invitations.availableCount > 0 {
             Section {
-                Label("Shared Herd invitation import completed", systemImage: "checkmark.circle")
+                Label("Shared Herd invitation import observed", systemImage: "checkmark.circle")
+                Text("Choose an available shared Herd below. Additional changes may still be arriving.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -723,14 +789,16 @@ struct HerdDirectoryView: View {
                             }
                         }
                         Spacer()
-                        if directory.selectedHerdID == herd.id {
+                        if directory.selectedHerd?.rootIdentity == herd.rootIdentity {
                             Image(systemName: "checkmark")
                                 .accessibilityLabel("Selected Herd")
                         }
                     }
                     .contentShape(Rectangle())
                 }
-                .disabled(dataAccessMode.isRecoveryMode || isCreating || isOpeningHerd)
+                .accessibilityAddTraits(directory.selectedHerd?.rootIdentity == herd.rootIdentity ? .isSelected : [])
+                .disabled(dataAccessMode.isRecoveryMode || isCreating || isOpeningHerd ||
+                          storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess == true)
             }
 
             if directory.inventoryState == .loading {
@@ -805,12 +873,64 @@ struct HerdDirectoryView: View {
     }
 
     @ViewBuilder
+    private var joinHerdSection: some View {
+        if !dataAccessMode.isRecoveryMode {
+            Section {
+                DisclosureGroup {
+                    if let cloud = storageActivity?.snapshot.cloud {
+                        if cloud.accessState.blocksHerdAccess {
+                            Text("Restore iCloud account access before opening an invitation.")
+                        } else {
+                            Text("Ask the Herd owner to send you an invitation with editing access. Open the invitation link on this device and accept it using your Apple Account.")
+                            Text("After acceptance, the shared Herd appears in this list when its local records are ready. You do not need to create a Herd to join one.")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Joining requires an iCloud-enabled launch of yaHerd. Open the owner's invitation in that build.")
+                    }
+                } label: {
+                    Label("Join a Herd", systemImage: "person.badge.plus")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var selectedHerdAccessSection: some View {
+        if let herd = directory.selectedHerd,
+           storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess != true,
+           let herdAuthorization {
+            Section {
+                LabeledContent("Herd", value: herd.name)
+                LabeledContent("Membership", value: herd.category == .owned ? "Owner" : "Participant")
+                if let description = sharingDescription(for: herd.sharingMetadata) {
+                    LabeledContent("Sharing") {
+                        Text(description)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                LabeledContent("Add records", value: herdAuthorization.canInsert ? "Allowed" : "Unavailable")
+                LabeledContent("Edit records", value: herdAuthorization.canUpdate ? "Allowed" : "Unavailable")
+                LabeledContent("Delete records", value: herdAuthorization.canDelete ? "Allowed" : "Unavailable")
+                if let restriction = herdAuthorization.writeRestrictionMessage {
+                    Text(restriction)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Current Herd Access")
+            } footer: {
+                Text("Permissions reflect locally known access. Individual records and later iCloud transfers are checked separately.")
+            }
+        }
+    }
+
+    @ViewBuilder
     private var ownerSharingSection: some View {
         if !dataAccessMode.isRecoveryMode,
            let sharing,
            let cloud = storageActivity?.snapshot.cloud,
            !cloud.accessState.blocksHerdAccess,
-           let herd = directory.herds.first(where: { $0.id == directory.selectedHerdID }),
+           let herd = directory.selectedHerd,
            herd.category == .owned,
            herd.sharingMetadata == .noCachedShare || herd.sharingMetadata.access == .owner {
             Section {
@@ -830,13 +950,15 @@ struct HerdDirectoryView: View {
                         )
                     }
                 }
-                .disabled(isCreating || isOpeningHerd || sharing.isPreparing || sharing.isStopping || sharingTask != nil)
+                .disabled(isCreating || isOpeningHerd || sharing.isPreparing || sharing.isStopping ||
+                          sharing.isLeaving || sharingTask != nil || herdAuthorization?.authorization.canManageSharing != true)
                 if herd.sharingMetadata.access == .owner {
                     Button("Stop Sharing", role: .destructive) {
                         stopRoot = herd.rootIdentity
                         showsStopConfirmation = true
                     }
-                    .disabled(sharing.isPreparing || sharing.isStopping || sharing.isLeaving || isCreating || isOpeningHerd)
+                    .disabled(sharing.isPreparing || sharing.isStopping || sharing.isLeaving || isCreating || isOpeningHerd ||
+                              herdAuthorization?.authorization.canManageSharing != true)
                     if sharing.isStopping { ProgressView("Removing participant access") }
                 }
             } header: {
@@ -853,7 +975,7 @@ struct HerdDirectoryView: View {
            let sharing,
            let cloud = storageActivity?.snapshot.cloud,
            !cloud.accessState.blocksHerdAccess,
-           let herd = directory.herds.first(where: { $0.id == directory.selectedHerdID }),
+           let herd = directory.selectedHerd,
            herd.category == .shared,
            herd.sharingMetadata.access == .readOnly || herd.sharingMetadata.access == .readWrite {
             Section {
@@ -902,10 +1024,8 @@ struct HerdDirectoryView: View {
 
     @ViewBuilder
     private var storageSection: some View {
-        if directory.selectedHerdID == nil {
-            Section("Storage") {
-                StorageActivityLink()
-            }
+        Section("Storage") {
+            StorageActivityLink()
         }
     }
 
