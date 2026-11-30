@@ -779,7 +779,8 @@ final class CoreDataPersistentContainer {
         // Account transitions invalidate all reads/writes for this lifetime;
         // detach the old account's stores without deleting any SQLite files.
         let coordinator = container.persistentStoreCoordinator
-        let accountObservers = importResults.map { results in
+        let accountObservers: [any NSObjectProtocol]
+        if let results = importResults {
             let invalidate: @Sendable (Notification) -> Void = { _ in
                 let attached = results.invalidateAccount()
                 historyWakeups?.finish()
@@ -796,12 +797,16 @@ final class CoreDataPersistentContainer {
                     }
                 }
             }
-            return [Notification.Name.CKAccountChanged, .NSUbiquityIdentityDidChange].map { name in
-                NotificationCenter.default.addObserver(
-                    forName: name, object: nil, queue: nil, using: invalidate
-                )
-            }
-        } ?? []
+            let accountObserver = NotificationCenter.default.addObserver(
+                forName: .CKAccountChanged, object: nil, queue: nil, using: invalidate
+            )
+            let identityObserver = NotificationCenter.default.addObserver(
+                forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: invalidate
+            )
+            accountObservers = [accountObserver, identityObserver]
+        } else {
+            accountObservers = []
+        }
         var storesLoaded = false
         defer {
             if !storesLoaded {
