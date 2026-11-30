@@ -1088,7 +1088,8 @@ struct HerdDirectoryView: View {
             // A canceled or superseded validation cannot publish old state.
             if Task.isCancelled || error is CancellationError ||
                 !openingState.isCurrent(attemptID) { return }
-            if HerdImportReadiness.isImportPending(error) {
+            if storageActivity?.snapshot.cloud != nil,
+               HerdImportReadiness.isImportPending(error) {
                 if directory.shouldContinueWaitingForHerd(id: herd.id) {
                     pendingHerd = herd
                 } else {
