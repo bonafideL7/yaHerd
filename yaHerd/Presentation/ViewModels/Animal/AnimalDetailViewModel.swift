@@ -373,13 +373,16 @@ final class AnimalDetailViewModel {
 
     func delete(
         animalID: UUID,
+        expected: AnimalDetailSnapshot,
         using repository: any AnimalDetailRepository,
         selection: AppCurrentHerdSelection
     ) {
         guard validateViewingSelection(selection) else { return }
         do {
-            _ = try fetchArchivedDetail(animalID: animalID, using: repository)
-            try repository.delete(ids: [animalID])
+            guard expected.id == animalID else {
+                throw AnimalAggregateTransactionError.staleRevision(animalID: animalID)
+            }
+            try repository.deleteReviewedAnimal(expected)
             didDelete = true
             errorMessage = nil
         } catch {
