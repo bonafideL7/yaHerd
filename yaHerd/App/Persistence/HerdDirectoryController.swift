@@ -47,6 +47,56 @@ final class HerdDirectoryController {
     private(set) var errorMessage: String?
 
     private var importedIntegrity: [String: ImportedIntegritySummary] = [:]
+    @ObservationIgnored private var requestInspection: (() -> UInt64)?
+    private var pendingInspectionRevision: UInt64?
+    private(set) var integrityInspectionFailed = false
+
+    var canInspectIntegrity: Bool {
+        requestInspection != nil && !readImportState().blocksHerdAccess
+    }
+
+    var isCheckingIntegrity: Bool { pendingInspectionRevision != nil }
+
+    var observedIntegritySummary: ImportedIntegritySummary? {
+        guard !readImportState().blocksHerdAccess, !importedIntegrity.isEmpty else { return nil }
+        let values = importedIntegrity.values
+        return ImportedIntegritySummary(
+            incomplete: values.reduce(0) { $0 + $1.incomplete },
+            duplicateIDs: values.reduce(0) { $0 + $1.duplicateIDs },
+            foreignLinks: values.reduce(0) { $0 + $1.foreignLinks },
+            primaryConflicts: values.reduce(0) { $0 + $1.primaryConflicts },
+            sessionConflicts: values.reduce(0) { $0 + $1.sessionConflicts },
+            logicalDuplicates: values.reduce(0) { $0 + $1.logicalDuplicates }
+        )
+    }
+
+    func configureIntegrityInspection(_ request: @escaping () -> UInt64) {
+        requestInspection = request
+    }
+
+    func recheckIntegrity() {
+        guard canInspectIntegrity, !isCheckingIntegrity, let requestInspection else { return }
+        integrityInspectionFailed = false
+        pendingInspectionRevision = requestInspection()
+    }
+
+    func recordCompletedIntegrityInspection(
+        revision: UInt64,
+        summaries: [String: ImportedIntegritySummary]?
+    ) {
+        guard pendingInspectionRevision == revision else { return }
+        pendingInspectionRevision = nil
+        guard !readImportState().blocksHerdAccess else {
+            importedIntegrity.removeAll()
+            integrityInspectionFailed = false
+            return
+        }
+        if let summaries {
+            importedIntegrity = summaries
+        } else {
+            integrityInspectionFailed = true
+        }
+    }
 
     var observedIntegrityConflicts: Int {
         guard !readImportState().blocksHerdAccess else { return 0 }
@@ -283,6 +333,8 @@ final class HerdDirectoryController {
                 selectionGeneration &+= 1
                 herds = []
                 importedIntegrity.removeAll()
+                pendingInspectionRevision = nil
+                integrityInspectionFailed = false
                 throw error
             }
             inventoryState = .unavailable

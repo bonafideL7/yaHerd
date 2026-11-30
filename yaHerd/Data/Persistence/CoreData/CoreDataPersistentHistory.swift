@@ -1,12 +1,14 @@
 @preconcurrency import CoreData
 import Foundation
 import OSLog
+import Synchronization
 
 /// All notifications are hints. A one-element buffer coalesces bursts without
 /// dropping a store: each wakeup enumerates every loaded mirrored store.
 final class CoreDataHistoryWakeups: Sendable {
     let stream: AsyncStream<Void>
     private let continuation: AsyncStream<Void>.Continuation
+    private let inspectionRevision = Mutex<UInt64>(0)
 
     init() {
         let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -15,6 +17,17 @@ final class CoreDataHistoryWakeups: Sendable {
     }
 
     func requestProcessing() { continuation.yield(()) }
+
+    var requestedInspectionRevision: UInt64 { inspectionRevision.withLock { $0 } }
+
+    func requestIntegrityInspection() -> UInt64 {
+        let revision = inspectionRevision.withLock { value in
+            value += 1
+            return value
+        }
+        requestProcessing()
+        return revision
+    }
     func finish() { continuation.finish() }
 }
 
@@ -122,6 +135,7 @@ actor CoreDataPersistentHistoryConsumer {
     // Previously incomplete reads still need a chance to reload. Remember
     // acknowledged completions by store identity, not by notification count.
     private var completedImports: [CoreDataHistoryStore: CloudStoreActivity.Outcome] = [:]
+    private var attemptedInspectionRevision: UInt64 = 0
 
     init(contextFactory: CoreDataContextFactory) {
         self.contextFactory = contextFactory
@@ -131,6 +145,7 @@ actor CoreDataPersistentHistoryConsumer {
         wakeups: CoreDataHistoryWakeups,
         refreshInventory: @escaping @MainActor @Sendable () -> Bool,
         reportIntegrity: @escaping @MainActor @Sendable (String, ImportedIntegritySummary?) -> Void = { _, _ in },
+        reportInspection: @escaping @MainActor @Sendable (UInt64, [String: ImportedIntegritySummary]?) -> Void = { _, _ in },
         publish: @escaping @MainActor @Sendable (PersistentHistoryChanges) -> Bool
     ) async {
         for await _ in wakeups.stream {
@@ -138,7 +153,10 @@ actor CoreDataPersistentHistoryConsumer {
             // Keep Stage 3 directory revalidation even for notifications that
             // contain no record history (for example a share metadata change).
             let inventoryReady = await refreshInventory()
-            guard !contextFactory.herdImportState.blocksHerdAccess else { continue }
+            guard !contextFactory.herdImportState.blocksHerdAccess else {
+                await inspectIfRequested(wakeups: wakeups, reportInspection: reportInspection)
+                continue
+            }
 
             // One bounded retry handles a transient inventory, fetch, publication
             // or checkpoint failure. Later wakeups and foreground entry can retry.
@@ -150,9 +168,41 @@ actor CoreDataPersistentHistoryConsumer {
                     return
                 }
                 _ = await refreshInventory()
-                guard !contextFactory.herdImportState.blocksHerdAccess else { continue }
-                _ = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
+                if !contextFactory.herdImportState.blocksHerdAccess {
+                    _ = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
+                }
             }
+            await inspectIfRequested(wakeups: wakeups, reportInspection: reportInspection)
+        }
+    }
+
+    // Explicit checks use the same consumer as import-triggered inspections.
+    // This keeps diagnostic results ordered and allows checking after a local
+    // correction even if no additional CloudKit import has completed.
+    private func inspectIfRequested(
+        wakeups: CoreDataHistoryWakeups,
+        reportInspection: @MainActor @Sendable (UInt64, [String: ImportedIntegritySummary]?) -> Void
+    ) async {
+        let revision = wakeups.requestedInspectionRevision
+        guard revision > attemptedInspectionRevision else { return }
+        attemptedInspectionRevision = revision
+        do {
+            try Task.checkCancellation()
+            try contextFactory.validateHerdAccess()
+            let stores = try contextFactory.historyStores()
+            var summaries: [String: ImportedIntegritySummary] = [:]
+            for store in stores {
+                summaries[store.identifier] = try await inspectImportedIntegrity(store)
+            }
+            try Task.checkCancellation()
+            try contextFactory.validateHerdAccess()
+            guard Set(try contextFactory.historyStores()) == Set(stores) else {
+                throw CoreDataHistoryError.storeChanged
+            }
+            await reportInspection(revision, summaries)
+        } catch {
+            Self.logFailure(error, storeID: nil)
+            await reportInspection(revision, nil)
         }
     }
 

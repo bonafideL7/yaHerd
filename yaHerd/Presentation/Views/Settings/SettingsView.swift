@@ -169,14 +169,39 @@ private struct StorageActivityView: View {
 
             if !cloud.accessState.blocksHerdAccess {
                 if let herdDirectory {
-                    Section("Last Import Integrity Check") {
-                        if !herdDirectory.hasObservedIntegrity {
-                            Text("No successful inspection observed this session.")
+                    Section {
+                        if let summary = herdDirectory.observedIntegritySummary {
+                            LabeledContent("Incomplete records or links", value: String(summary.incomplete))
+                            LabeledContent("Duplicate record identifiers", value: String(summary.duplicateIDs))
+                            LabeledContent("Invalid Herd or store relationships", value: String(summary.foreignLinks))
+                            LabeledContent("Primary tag conflicts", value: String(summary.primaryConflicts))
+                            LabeledContent("Session conflicts", value: String(summary.sessionConflicts))
+                            LabeledContent("Duplicate logical records", value: String(summary.logicalDuplicates))
+                            if summary.conflictCount > 0 {
+                                Text("Review affected records with the other Herd members. For primary tag conflicts, open the animal's tags and explicitly choose the correct primary tag. Do not delete records just to clear a warning.")
+                            }
+                            if summary.incomplete > 0 {
+                                Text("Allow imports to finish, then check again. Missing relationships may be temporary.")
+                            }
                         } else {
-                            LabeledContent("Potential conflicts", value: String(herdDirectory.observedIntegrityConflicts))
-                            LabeledContent("Incomplete records or links", value: String(herdDirectory.observedIncompleteRecords))
-                            Text("These are observations across inspected stores, not a complete consistency check. Additional imports may resolve incomplete relationships. No automatic repair is performed.")
+                            Text("No successful inspection observed this session.")
                         }
+                        if herdDirectory.integrityInspectionFailed {
+                            Text("The last check could not inspect all stores. Previous observations may be outdated. Try again.")
+                                .foregroundStyle(.secondary)
+                        }
+                        if herdDirectory.isCheckingIntegrity {
+                            ProgressView("Checking local records")
+                        } else {
+                            Button("Check Local Records Again") {
+                                herdDirectory.recheckIntegrity()
+                            }
+                            .disabled(!herdDirectory.canInspectIntegrity)
+                        }
+                    } header: {
+                        Text("Local Record Integrity")
+                    } footer: {
+                        Text("Checks inspect local records across the loaded stores without changing them. They do not confirm that iCloud has converged. Concurrent edits to the same field may overwrite a value on another device; overwritten values are not guaranteed to be recoverable. No automatic repair is performed.")
                     }
                 }
                 storeSection(title: "Owned Herds", activity: cloud.owned)
