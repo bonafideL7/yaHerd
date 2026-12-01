@@ -726,16 +726,13 @@ struct HerdDirectoryView: View {
             set: { sharing?.presentation = $0 }
         ), onDismiss: {
             directory.refresh(reportErrors: false)
-        }) { presentation in
-            NavigationStack {
-                HerdSharingInterface(controller: presentation.controller)
-                    .navigationTitle("Herd Sharing")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { sharing?.presentation = nil }
-                        }
+        }) { _ in
+            if let sharing {
+                NavigationStack {
+                    HerdSharingSettingsView(sharing: sharing) {
+                        directory.refresh(reportErrors: false)
                     }
+                }
             }
         }
         .confirmationDialog("Stop sharing this Herd?", isPresented: $showsStopConfirmation, titleVisibility: .visible) {
@@ -1067,21 +1064,21 @@ struct HerdDirectoryView: View {
                     guard sharingTask == nil else { return }
                     sharingTask = Task { @MainActor in
                         defer { sharingTask = nil }
-                        await sharing.open { directory.refresh(reportErrors: false) }
+                        await sharing.open(root: herd.rootIdentity) { directory.refresh(reportErrors: false) }
                     }
                 } label: {
                     if sharing.isPreparing {
                         ProgressView("Preparing Herd sharing")
                     } else {
                         Label(
-                            herd.sharingMetadata.access == .owner ? "Manage Sharing" : "Share Herd",
+                            herd.sharingMetadata.hasParticipantAccess ? "Manage Sharing" : "Invite People",
                             systemImage: "person.crop.circle.badge.plus"
                         )
                     }
                 }
                 .disabled(hasSelectionChange || isCreating || isCommittingSelection || sharing.isPreparing || sharing.isStopping ||
                           sharing.isLeaving || sharingTask != nil || herdAuthorization?.authorization.canManageSharing != true)
-                if herd.sharingMetadata.access == .owner {
+                if herd.sharingMetadata.hasParticipantAccess {
                     Button("Stop Sharing", role: .destructive) {
                         stopRoot = herd.rootIdentity
                         showsStopConfirmation = true
@@ -1093,7 +1090,7 @@ struct HerdDirectoryView: View {
             } header: {
                 Text("Sharing — \(herd.name)")
             } footer: {
-                Text("Manage individual participants in the sharing sheet. To remove everyone while keeping your Herd, use Stop Sharing here, not the native sheet’s stop action. Sharing actions do not delete Herd records.")
+                Text("Only you can invite or remove participants. Invited people can edit Herd records, not manage access. Removing access does not delete your Herd.")
             }
         }
     }
@@ -1156,14 +1153,15 @@ struct HerdDirectoryView: View {
         case .notConfigured:
             return nil
         case .noCachedShare:
-            return "No locally known share"
+            return "Not shared (last known)"
         case .unavailable:
             return "Sharing information unavailable"
         case let .shared(access, accepted, pending):
             switch access {
             case .owner:
                 if let accepted, let pending {
-                    return "Share owner · \(accepted) accepted · \(pending) pending (local)"
+                    if accepted == 0 && pending == 0 { return "Not shared (last known)" }
+                    return "\(accepted) accepted · \(pending) pending (local)"
                 }
                 return "Share owner (local)"
             case .readOnly:
@@ -1264,9 +1262,92 @@ struct HerdDirectoryOpeningState {
     }
 }
 
-private struct HerdSharingInterface: UIViewControllerRepresentable {
-    let controller: UIViewController
+private struct HerdSharingSettingsView: View {
+    let sharing: HerdSharingController
+    let onChange: @MainActor () -> Void
+    @State private var email = ""
+    @State private var removal: HerdSharingRoster.Participant?
+    @State private var copied = false
 
-    func makeUIViewController(context: Context) -> UIViewController { controller }
-    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
+    private var roster: HerdSharingRoster { sharing.presentation?.roster ?? .empty }
+    private var recipient: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        List {
+            Section {
+                TextField("Apple Account email", text: $email)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Invite") {
+                    let address = recipient
+                    Task { @MainActor in
+                        await sharing.update(.invite(email: address), onChange: onChange)
+                        email = ""
+                        copied = false
+                    }
+                }
+                .disabled(recipient.isEmpty || !recipient.contains("@") ||
+                          roster.participants.contains(where: \.hasRestrictedRole))
+            } header: {
+                Text("Invite People")
+            } footer: {
+                Text("Only the specified Apple Account can accept. Invitees can edit records, but cannot invite others.")
+            }
+            Section("Participants") {
+                if roster.participants.isEmpty {
+                    Text("No participants or pending invitations.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(roster.participants) { participant in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(participant.name)
+                        Text(participant.status).font(.footnote).foregroundStyle(.secondary)
+                        Button("Remove Access", role: .destructive) { removal = participant }
+                    }
+                }
+            }
+            if let url = roster.invitationURL {
+                Section {
+                    Button(copied ? "Invitation Link Copied" : "Copy Invitation Link") {
+                        UIPasteboard.general.url = url
+                        copied = true
+                    }
+                } footer: {
+                    Text("Send this link directly to the person you invited. It does not grant public access.")
+                }
+            } else if roster.participants.contains(where: { $0.status == "Invitation pending" }) {
+                Section {
+                    Text("Invitation saved. The link is not available yet.")
+                    Button("Check Invitation Link") {
+                        Task { await sharing.update(.load, onChange: onChange) }
+                    }
+                }
+            }
+            if sharing.isPreparing { ProgressView("Updating sharing…") }
+        }
+        .disabled(sharing.isPreparing)
+        .interactiveDismissDisabled(sharing.isPreparing)
+        .navigationTitle("Herd Sharing")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                ToolbarDoneButton(accessibilityLabel: "Close Herd Sharing") { sharing.presentation = nil }
+                    .disabled(sharing.isPreparing)
+            }
+        }
+        .confirmationDialog("Remove this person's access?", isPresented: Binding(
+            get: { removal != nil },
+            set: { if !$0 { removal = nil } }
+        ), titleVisibility: .visible) {
+            Button("Remove Access", role: .destructive) {
+                guard let participant = removal else { return }
+                removal = nil
+                Task { await sharing.update(.remove(participantID: participant.id), onChange: onChange) }
+            }
+            Button("Cancel", role: .cancel) { removal = nil }
+        } message: {
+            Text("Their access or pending invitation will be revoked. Your Herd records remain unchanged.")
+        }
+    }
 }

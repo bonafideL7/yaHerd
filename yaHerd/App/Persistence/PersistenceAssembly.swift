@@ -7,10 +7,9 @@ protocol PersistenceAssembly {
     var storageActivity: StorageActivitySnapshot { get }
     func selectedHerdAuthorization(recordIdentity: URL?) -> HerdAuthorization
 
-    func prepareSharingInterface(
-        onChange: @escaping @MainActor @Sendable () -> Void,
-        onFailure: @escaping @MainActor @Sendable () -> Void
-    ) async throws -> UIViewController
+    func manageSelectedHerdSharing(
+        expectedRoot: URL, action: HerdSharingAction
+    ) async throws -> HerdSharingRoster
 
     func verifySelectedHerdGraph() async throws -> HerdGraphVerification
     func stopSelectedHerdSharing(expectedRoot: URL) async throws
@@ -85,14 +84,14 @@ final class StorageActivityController {
     }
 }
 
-/// One presentation session per scene; native objects are hidden behind a
-/// generic UIKit controller. Selection changes invalidate a pending request.
+/// One owner-only roster presentation per scene. Selection changes discard it.
 @MainActor
 @Observable
 final class HerdSharingController {
     struct Presentation: Identifiable {
         let id: UUID
-        let controller: UIViewController
+        let root: URL
+        var roster: HerdSharingRoster
     }
 
     private(set) var graphVerification: HerdGraphVerification?
@@ -155,30 +154,35 @@ final class HerdSharingController {
         onChange()
     }
 
-    func open(onChange: @escaping @MainActor @Sendable () -> Void) async {
+    func open(root: URL, onChange: @escaping @MainActor @Sendable () -> Void) async {
         guard !isPreparing, !isStopping, !isLeaving, presentation == nil else { return }
         isPreparing = true
-        let sessionID = UUID()
         defer { isPreparing = false }
         do {
-            let controller = try await assembly.prepareSharingInterface(
-                onChange: onChange,
-                onFailure: { [weak self] in
-                    self?.errorMessage = "Sharing changes could not be saved. Check iCloud activity and try again."
-                    if self?.presentation?.id == sessionID {
-                        self?.presentation = nil
-                    }
-                    onChange()
-                }
-            )
+            let roster = try await assembly.manageSelectedHerdSharing(expectedRoot: root, action: .load)
             try Task.checkCancellation()
-            presentation = Presentation(id: sessionID, controller: controller)
-            onChange()
+            presentation = Presentation(id: UUID(), root: root, roster: roster)
         } catch is CancellationError {
-            onChange()
         } catch {
             errorMessage = error.localizedDescription
-            onChange()
+        }
+        onChange()
+    }
+
+    func update(_ action: HerdSharingAction, onChange: @escaping @MainActor () -> Void) async {
+        guard let session = presentation, !isPreparing, !isStopping, !isLeaving else { return }
+        isPreparing = true
+        defer { isPreparing = false; onChange() }
+        do {
+            let roster = try await assembly.manageSelectedHerdSharing(expectedRoot: session.root, action: action)
+            guard presentation?.id == session.id else { return }
+            presentation?.roster = roster
+        } catch {
+            guard presentation?.id == session.id else { return }
+            // A failed export can leave a changed server roster. Discard the
+            // stale link and reload before allowing any further operations.
+            presentation = nil
+            errorMessage = error.localizedDescription
         }
     }
 }
