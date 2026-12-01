@@ -188,76 +188,69 @@ struct yaHerdApp: App {
             #endif
             if iCloudPreference.isPaused && !isSchemaCommand {
                 let assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
-                persistence = CoreDataAppPersistenceAssembly.resolveHerdForChoice(using: assembly)
-                if persistence.currentHerdSelection.currentHerdID != nil {
-                    do {
-                        try await HerdImportReadiness.validateHomeReadiness(persistence)
-                    } catch {
-                        persistence.currentHerdSelection.deferCurrentHerdUntilImportReady()
-                    }
-                }
+                persistence = await resolveReadyHerd(using: assembly)
                 storageMode = .cloudKitPaused
             } else {
-            #if YAHERD_ICLOUD_PRODUCTION
-            if iCloudPreference.isEnabled {
-                persistence = try await openMirroredStores(
-                    at: storeURL, allowLocalAdoption: allowLocalAdoption
-                )
-                storageMode = .cloudKitProduction
-            } else {
-                persistence = try await CoreDataAppPersistenceAssembly.load(at: storeURL)
-                storageMode = .local
-            }
-            #elseif DEBUG
-            // Explicit schema commands remain independent of user consent;
-            // ordinary development startup stays local until iCloud is enabled.
-            let environment = ProcessInfo.processInfo.environment
-            switch try CloudKitDevelopmentLaunch.resolve(
-                enabled: developmentMirroringRequested &&
-                    (iCloudPreference.isEnabled ||
-                     CloudKitDevelopmentLaunch.hasSchemaCommand(environment)),
-                environment: environment,
-                resumingBoundStore: CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL)
-            ) {
-            case .disabled:
+                #if YAHERD_ICLOUD_PRODUCTION
+                if iCloudPreference.isEnabled {
+                    persistence = try await openMirroredStores(
+                        at: storeURL, allowLocalAdoption: allowLocalAdoption
+                    )
+                    storageMode = .cloudKitProduction
+                } else {
+                    persistence = try await CoreDataAppPersistenceAssembly.load(at: storeURL)
+                    storageMode = .local
+                }
+                #elseif DEBUG
+                // Explicit schema commands remain independent of user consent;
+                // ordinary development startup stays local until iCloud is enabled.
+                let environment = ProcessInfo.processInfo.environment
+                switch try CloudKitDevelopmentLaunch.resolve(
+                    enabled: developmentMirroringRequested &&
+                        (iCloudPreference.isEnabled ||
+                         CloudKitDevelopmentLaunch.hasSchemaCommand(environment)),
+                    environment: environment,
+                    resumingBoundStore: CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL)
+                ) {
+                case .disabled:
+                    persistence = try await CoreDataAppPersistenceAssembly.load(
+                        at: storeURL
+                    )
+                    storageMode = .local
+                case .schemaValidation(let initialize):
+                    do {
+                        try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(
+                            initialize: initialize
+                        )
+                        let message = initialize
+                            ? "Development schema initialized. Inspect the record types, fields and indexes in the iCloud developer console before deployment. No application Herd store was opened."
+                            : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
+                        AppLaunchDiagnostics.record(
+                            actualStorageMode: .cloudKitSchemaValidation
+                        )
+                        NSLog("yaHerd: %@", message)
+                        return .developmentSchemaResult(message)
+                    } catch {
+                        let message = "Development schema validation failed: " + error.localizedDescription
+                        AppLaunchDiagnostics.record(
+                            actualStorageMode: .cloudKitDevelopmentBlocked,
+                            startupError: message
+                        )
+                        return .developmentMirroringBlocked(message, storeURL)
+                    }
+                case .mirrored(let selectedHerdID):
+                    persistence = try await openMirroredStores(
+                        at: storeURL, allowLocalAdoption: allowLocalAdoption,
+                        requestedHerdID: selectedHerdID
+                    )
+                    storageMode = .cloudKitDevelopment
+                }
+                #else
                 persistence = try await CoreDataAppPersistenceAssembly.load(
                     at: storeURL
                 )
                 storageMode = .local
-            case .schemaValidation(let initialize):
-                do {
-                    try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(
-                        initialize: initialize
-                    )
-                    let message = initialize
-                        ? "Development schema initialized. Inspect the record types, fields and indexes in the iCloud developer console before deployment. No application Herd store was opened."
-                        : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
-                    AppLaunchDiagnostics.record(
-                        actualStorageMode: .cloudKitSchemaValidation
-                    )
-                    NSLog("yaHerd: %@", message)
-                    return .developmentSchemaResult(message)
-                } catch {
-                    let message = "Development schema validation failed: " + error.localizedDescription
-                    AppLaunchDiagnostics.record(
-                        actualStorageMode: .cloudKitDevelopmentBlocked,
-                        startupError: message
-                    )
-                    return .developmentMirroringBlocked(message, storeURL)
-                }
-            case .mirrored(let selectedHerdID):
-                persistence = try await openMirroredStores(
-                    at: storeURL, allowLocalAdoption: allowLocalAdoption,
-                    requestedHerdID: selectedHerdID
-                )
-                storageMode = .cloudKitDevelopment
-            }
-            #else
-            persistence = try await CoreDataAppPersistenceAssembly.load(
-                at: storeURL
-            )
-            storageMode = .local
-            #endif
+                #endif
             }
             return .ready(Self.makeRuntime(
                 persistence: persistence,
@@ -337,10 +330,17 @@ struct yaHerdApp: App {
             storeURL: storeURL, mirroringEnabled: true,
             allowLocalAdoption: allowLocalAdoption
         )
+        return await resolveReadyHerd(using: assembly, requestedHerdID: requestedHerdID)
+    }
+
+    @MainActor
+    private static func resolveReadyHerd(
+        using assembly: CoreDataPersistenceAssembly, requestedHerdID: UUID? = nil
+    ) async -> CoreDataAppPersistenceAssembly {
         let candidate = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
             using: assembly, requestedHerdID: requestedHerdID
         )
-        // Both environments must withhold an incomplete graph from feature views.
+        // Previously mirrored stores must withhold incomplete graphs from feature views.
         if candidate.currentHerdSelection.currentHerdID != nil {
             do {
                 try await HerdImportReadiness.validateHomeReadiness(candidate)

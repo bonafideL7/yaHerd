@@ -1110,24 +1110,28 @@ final class CoreDataPersistentContainer {
                 }
             }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            container.loadPersistentStores { _, error in
-                if let error {
-                    continuation.resume(
-                        throwing: CoreDataPersistenceError.storeLoadFailed(
-                            url: storeURL,
-                            description: error.localizedDescription
+                container.loadPersistentStores { _, error in
+                    if let error {
+                        continuation.resume(
+                            throwing: CoreDataPersistenceError.storeLoadFailed(
+                                url: storeURL,
+                                description: error.localizedDescription
+                            )
                         )
-                    )
-                } else {
-                    continuation.resume()
+                    } else {
+                        continuation.resume()
+                    }
                 }
-            }
             }
             if let pausedResults, !pausedResults.finishAttachment() {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
         } catch {
-            try? detachStores(from: container)
+            do {
+                try detachStores(from: container)
+            } catch {
+                ReliabilityLog.persistenceSaveFailure("partial-store-detach", error: error)
+            }
             throw error
         }
         loaded = true
