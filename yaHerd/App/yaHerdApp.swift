@@ -128,20 +128,8 @@ struct yaHerdApp: App {
         // Do not capture runtime or persistence in the task: old views and
         // pending repository operations must be able to release their owners.
         Task { @MainActor in
-            let didClose = await withTaskGroup(of: Bool.self) { group in
-                group.addTask { @MainActor in
-                    for await result in closed { return result }
-                    return false
-                }
-                group.addTask { @MainActor in
-                    do { try await Task.sleep(for: .seconds(15)) } catch {}
-                    return false
-                }
-                let result = await group.next() ?? false
-                group.cancelAll()
-                return result
-            }
-            guard didClose else {
+            var completion = closed.makeAsyncIterator()
+            guard await completion.next() == true else {
                 // Never attach another coordinator while the old one might
                 // still own stores. The saved preference survives a cold launch.
                 bootstrapState = .restartRequired

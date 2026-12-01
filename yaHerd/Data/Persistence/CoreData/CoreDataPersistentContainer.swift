@@ -565,8 +565,21 @@ final class CoreDataPersistentContainer {
     /// A replacement runtime may open stores only after this owner has been
     /// released by its factory, all feature dependencies and pending operations.
     func prepareForRuntimeReload() -> AsyncStream<Bool> {
-        let pair = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        reloadCompletion = pair.continuation
+        // The first result wins: successful store detachment, an error,
+        // or a timeout. The timer retains only the continuation, not this stack.
+        let pair = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let completion = pair.continuation
+        let timeout = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .seconds(15))
+            } catch {
+                return
+            }
+            completion.yield(false)
+            completion.finish()
+        }
+        completion.onTermination = { @Sendable _ in timeout.cancel() }
+        reloadCompletion = completion
         return pair.stream
     }
 
