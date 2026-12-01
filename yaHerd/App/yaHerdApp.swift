@@ -35,19 +35,34 @@ struct yaHerdApp: App {
                 case .storageUnavailable(let message):
                     StartupStorageFailureView(message: message)
 
-                case .accountProtectionBlocked(let error):
-                    AccountProtectionView(error: error) { allowAdoption in
-                        Task { @MainActor in
-                            bootstrapState = .loading
-                            await openApplication(allowLocalAdoption: allowAdoption)
-                        }
-                    }
+                case .accountProtectionBlocked(let error, let storeURL):
+                    AccountProtectionView(
+                        error: error, storeURL: storeURL,
+                        enableCloud: error == .mirroredStoreRequiresCloudKit &&
+                            !applicationSettings.iCloudStoragePreference.isEnabled &&
+                            ICloudStoragePreference.isSupportedByBuild ? {
+                                applicationSettings.iCloudStoragePreference = .syncLocalData
+                                retryStartup()
+                            } : nil,
+                        cancelActivation: canCancelActivation(at: storeURL) ? {
+                            applicationSettings.iCloudStoragePreference = .localOnly
+                            retryStartup()
+                        } : nil,
+                        retry: { retryStartup(allowLocalAdoption: $0) }
+                    )
 
-                case .developmentMirroringBlocked(let message):
+                case .developmentMirroringBlocked(let message, let storeURL):
                     ContentUnavailableView {
                         Label("iCloud Development Unavailable", systemImage: "icloud.slash")
                     } description: {
                         Text(message)
+                    } actions: {
+                        if canCancelActivation(at: storeURL) {
+                            Button("Use Local Storage") {
+                                applicationSettings.iCloudStoragePreference = .localOnly
+                                retryStartup()
+                            }
+                        }
                     }
 
                 #if DEBUG
@@ -78,8 +93,27 @@ struct yaHerdApp: App {
     }
 
     @MainActor
+    private func retryStartup(allowLocalAdoption: Bool = false) {
+        bootstrapState = .loading
+        Task { @MainActor in
+            await openApplication(allowLocalAdoption: allowLocalAdoption)
+        }
+    }
+
+    @MainActor
+    private func canCancelActivation(at storeURL: URL?) -> Bool {
+        guard applicationSettings.iCloudStoragePreference.isEnabled,
+              let storeURL, !CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL)
+        else { return false }
+        return true
+    }
+
+    @MainActor
     private func openApplication(allowLocalAdoption: Bool) async {
-        bootstrapState = await Self.bootstrap(allowLocalAdoption: allowLocalAdoption)
+        bootstrapState = await Self.bootstrap(
+            iCloudPreference: applicationSettings.iCloudStoragePreference,
+            allowLocalAdoption: allowLocalAdoption
+        )
         // Install acceptance only after both verified stores are available.
         if case .ready(let runtime) = bootstrapState,
            !runtime.dataAccessMode.isRecoveryMode,
@@ -95,31 +129,48 @@ struct yaHerdApp: App {
     }
 
     @MainActor
-    private static func bootstrap(allowLocalAdoption: Bool) async -> AppBootstrapState {
+    private static func bootstrap(
+        iCloudPreference: ICloudStoragePreference, allowLocalAdoption: Bool
+    ) async -> AppBootstrapState {
         #if DEBUG
-        // Only the explicitly named iCloud Development Xcode scheme enables
-        // mirroring. No runtime variables or in-app preferences select a store.
+        // The dedicated development configuration permits developer commands,
+        // but normal mirroring still requires explicit device-local consent.
         #if YAHERD_ICLOUD_DEVELOPMENT
         let developmentMirroringRequested = true
         #else
         let developmentMirroringRequested = false
         #endif
         #endif
+        var attemptedStoreURL: URL?
         do {
-            let storeURL = try CoreDataPersistentContainer.defaultStoreURL()
+            let storeURL = try CoreDataPersistentContainer.defaultStoreURL(
+                separateCloudStore: iCloudPreference.usesSeparateStore
+            )
+            attemptedStoreURL = storeURL
+            if iCloudPreference.isEnabled && !ICloudStoragePreference.isSupportedByBuild {
+                throw CloudKitStoreAccessError.mirroredStoreRequiresCloudKit
+            }
             let persistence: CoreDataAppPersistenceAssembly
             let storageMode: AppLaunchStorageMode
             #if YAHERD_ICLOUD_PRODUCTION
-            persistence = try await openMirroredStores(
-                at: storeURL, allowLocalAdoption: allowLocalAdoption
-            )
-            storageMode = .cloudKitProduction
+            if iCloudPreference.isEnabled {
+                persistence = try await openMirroredStores(
+                    at: storeURL, allowLocalAdoption: allowLocalAdoption
+                )
+                storageMode = .cloudKitProduction
+            } else {
+                persistence = try await CoreDataAppPersistenceAssembly.load(at: storeURL)
+                storageMode = .local
+            }
             #elseif DEBUG
-            // Ordinary Debug remains local-only. Only the signed development
-            // configuration permits schema commands or development mirroring.
+            // Explicit schema commands remain independent of user consent;
+            // ordinary development startup stays local until iCloud is enabled.
+            let environment = ProcessInfo.processInfo.environment
             switch try CloudKitDevelopmentLaunch.resolve(
-                enabled: developmentMirroringRequested,
-                environment: ProcessInfo.processInfo.environment
+                enabled: developmentMirroringRequested &&
+                    (iCloudPreference.isEnabled ||
+                     CloudKitDevelopmentLaunch.hasSchemaCommand(environment)),
+                environment: environment
             ) {
             case .disabled:
                 persistence = try await CoreDataAppPersistenceAssembly.load(
@@ -145,7 +196,7 @@ struct yaHerdApp: App {
                         actualStorageMode: .cloudKitDevelopmentBlocked,
                         startupError: message
                     )
-                    return .developmentMirroringBlocked(message)
+                    return .developmentMirroringBlocked(message, storeURL)
                 }
             case .mirrored(let selectedHerdID):
                 persistence = try await openMirroredStores(
@@ -167,7 +218,7 @@ struct yaHerdApp: App {
         } catch {
             if let protectionError = error as? CloudKitStoreAccessError {
                 AppLaunchDiagnostics.record(actualStorageMode: .unavailable)
-                return .accountProtectionBlocked(protectionError)
+                return .accountProtectionBlocked(protectionError, attemptedStoreURL)
             }
             #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
             // Only the dedicated mirrored build treats an import or activation
@@ -177,7 +228,7 @@ struct yaHerdApp: App {
                     actualStorageMode: .cloudKitDevelopmentBlocked,
                     startupError: message
                 )
-                return .developmentMirroringBlocked(message)
+                return .developmentMirroringBlocked(message, attemptedStoreURL)
             }
             #endif
             let primaryError = error
@@ -201,7 +252,7 @@ struct yaHerdApp: App {
                         dependencies: dependencies,
                         dataAccessMode: .recoveryReadOnly,
                         recoveryContext: RecoveryModeContext(
-                            startupError: startupMessage
+                            startupError: startupMessage, storeURL: attemptedStoreURL
                         ),
                         storageError: startupMessage,
                         herdSelection: persistence.currentHerdSelection,
@@ -303,8 +354,8 @@ private enum AppBootstrapState {
     case loading
     case ready(AppRuntime)
     case storageUnavailable(String)
-    case accountProtectionBlocked(CloudKitStoreAccessError)
-    case developmentMirroringBlocked(String)
+    case accountProtectionBlocked(CloudKitStoreAccessError, URL?)
+    case developmentMirroringBlocked(String, URL?)
     #if DEBUG
     case developmentSchemaResult(String)
     #endif
@@ -757,16 +808,26 @@ private struct RootAppView: View {
 
 private struct AccountProtectionView: View {
     let error: CloudKitStoreAccessError
+    let enableCloud: (() -> Void)?
+    let cancelActivation: (() -> Void)?
     let retry: (Bool) -> Void
     @State private var confirmAdoption = false
     @State private var showDiagnostics = false
     @StateObject private var recovery: RecoveryModeController
 
-    init(error: CloudKitStoreAccessError, retry: @escaping (Bool) -> Void) {
+    init(
+        error: CloudKitStoreAccessError, storeURL: URL?,
+        enableCloud: (() -> Void)?, cancelActivation: (() -> Void)?,
+        retry: @escaping (Bool) -> Void
+    ) {
         self.error = error
+        self.enableCloud = enableCloud
+        self.cancelActivation = cancelActivation
         self.retry = retry
         _recovery = StateObject(wrappedValue: RecoveryModeController(
-            context: RecoveryModeContext(startupError: error.localizedDescription, hasInMemoryStore: false),
+            context: RecoveryModeContext(
+                startupError: error.localizedDescription, hasInMemoryStore: false, storeURL: storeURL
+            ),
             automaticallyRefreshDiagnostics: false
         ))
     }
@@ -778,12 +839,19 @@ private struct AccountProtectionView: View {
             } description: {
                 Text(error.localizedDescription)
             } actions: {
-                if error == .adoptionRequired {
+                if let enableCloud {
+                    Button("Enable iCloud for These Stores", action: enableCloud)
+                        .buttonStyle(.borderedProminent)
+                } else if error == .adoptionRequired {
                     Button("Use My Local Herd Data") { confirmAdoption = true }
                         .buttonStyle(.borderedProminent)
                 } else {
                     Button("Try Again") { retry(false) }
                         .buttonStyle(.borderedProminent)
+                }
+                if let cancelActivation {
+                    Button("Use Local Storage", action: cancelActivation)
+                        .buttonStyle(.bordered)
                 }
                 Button("Storage Diagnostics") {
                     recovery.refreshDiagnostics()
@@ -839,12 +907,17 @@ private struct StartupStorageFailureView: View {
 }
 
 #if DEBUG
-/// Dedicated development build config enables the mirrored store topology.
-/// No UI preferences or Xcode Run arguments can silently switch modes.
+/// Dedicated development build config permits mirroring after user consent.
+/// Schema commands remain explicit developer-only operations.
 enum CloudKitDevelopmentLaunch: Equatable {
     case disabled
     case schemaValidation(initialize: Bool)
     case mirrored(selectedHerdID: UUID?)
+
+    static func hasSchemaCommand(_ environment: [String: String]) -> Bool {
+        environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1" ||
+            environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1"
+    }
 
     static func resolve(enabled: Bool, environment: [String: String]) throws -> Self {
         guard enabled else { return .disabled }

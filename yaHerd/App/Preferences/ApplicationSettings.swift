@@ -12,6 +12,7 @@ final class ApplicationSettings {
 
     @ObservationIgnored private let store: any ApplicationSettingsStore
 
+    private var iCloudStoragePreferenceValue: ICloudStoragePreference
     private var dashboardEnabledValue: Bool
     private var hiddenDashboardSectionsValue: Set<DashboardSection>
     private var hardDeleteAnimalsValue: Bool
@@ -30,6 +31,10 @@ final class ApplicationSettings {
     init(store: any ApplicationSettingsStore) {
         self.store = store
         ApplicationSettingsKeyMigrator.migrate(store: store)
+
+        self.iCloudStoragePreferenceValue = (
+            store.object(forKey: ApplicationSettingKey.iCloudStoragePreference.rawValue) as? String
+        ).flatMap(ICloudStoragePreference.init(rawValue:)) ?? .localOnly
 
         self.dashboardEnabledValue = Self.decodeBool(
             store.object(forKey: ApplicationSettingKey.dashboardEnabled.rawValue),
@@ -78,6 +83,15 @@ final class ApplicationSettings {
         )
 
         persistNormalizedValues()
+    }
+
+    var iCloudStoragePreference: ICloudStoragePreference {
+        get { iCloudStoragePreferenceValue }
+        set {
+            guard iCloudStoragePreferenceValue != newValue else { return }
+            iCloudStoragePreferenceValue = newValue
+            persistChange(key: .iCloudStoragePreference, encodedValue: newValue.rawValue)
+        }
     }
 
     var isDashboardEnabled: Bool {
@@ -209,6 +223,7 @@ final class ApplicationSettings {
     }
 
     func resetToDefaults() {
+        // Storage consent must not be reset by unrelated UI preferences.
         isDashboardEnabled = false
         hiddenDashboardSections = []
         hardDeleteAnimals = false
@@ -242,6 +257,8 @@ final class ApplicationSettings {
 
     private func encodedValue(for key: ApplicationSettingKey) -> Any? {
         switch key {
+        case .iCloudStoragePreference:
+            iCloudStoragePreference.rawValue
         case .dashboardEnabled:
             isDashboardEnabled
         case .dashboardHiddenSections:

@@ -19,6 +19,8 @@ Local work must not require a network connection. Persist successful local trans
 
 Existing development installations must retain their current-model local data, stable UUIDs, historical records, selected Herd identity where valid, and relationships when CloudKit support is enabled. Support for opening obsolete Core Data model versions is not required before the first release. Never silently replace, merge, duplicate, delete, or upload a Herd to the wrong Apple Account.
 
+Normal startup is local-first. iCloud is disabled by default and must be explicitly enabled in Settings > Storage & iCloud. A new local installation opens Home with its original default Herd, without waiting for iCloud or requiring onboarding. CloudKit configuration and developer schema commands do not constitute user consent. On activation, offer either intentional synchronization of the existing local data with account confirmation or connection to existing iCloud Herds while retaining the separate local database. Never automatically upload the local default Herd when connecting to an existing cloud account. Do not silently fall back to local access to account-bound caches.
+
 ### Explicit initial-scope decisions
 
 - Sharing boundary: one entire Herd and its owned data graph. No independent animal-level or pasture-level shares.
@@ -107,7 +109,7 @@ The stages below form an implementation order, not a status matrix. Maintain a s
 
 **Purpose:** A user can own multiple Herds and participate in others without a single-Herd startup assumption.
 
-1. Replace CoreDataAppHerdBootstrapper's zero/one/many implicit policy with explicit available-Herd discovery across private and shared stores. Initial CloudKit import may not be complete when the local query is empty.
+1. Retain the original zero/one default-Herd startup policy for local-only storage. After explicit iCloud activation, discover available Herds across private and shared stores instead. Initial CloudKit import may not be complete when the local query is empty.
 2. Provide explicit Create Herd and Join Herd flows; do not create a second "My Herd" automatically on every new device. Support deliberate offline Herd creation without confusing that creation with an empty iCloud database.
 3. Introduce minimal domain-facing Herd list/selection capabilities including stable application UUID, display name, owner/participant category and effective access where available.
 4. Make AppCurrentHerdSelection the authoritative application selection and coordinate it with AppNavigationState.selectedHerdID. Restore only selections still accessible; preserve coherent state if a read temporarily fails.
@@ -193,7 +195,7 @@ The stages below form an implementation order, not a status matrix. Maintain a s
 
 **Purpose:** Usable and supportable sharing, safe account transitions, and a verified production CloudKit configuration.
 
-1. Add a native Herd picker, Create/Join affordances, Share/Manage Sharing controls, participant detail/leave controls, permission indications and navigation consistent with current iOS 26 design. Keep Herd selection and sharing management in Settings > Herds while a Herd is open. When no Herd is selected, retain the required startup chooser. Do not add duplicate toolbar shortcuts or standalone management sheets.
+1. Add a native Herd picker, Create/Join affordances, Share/Manage Sharing controls, participant detail/leave controls, permission indications and navigation consistent with current iOS 26 design. Keep Herd selection and sharing management in Settings > Herds while a Herd is open. Only show the chooser when an accessible Herd cannot safely be selected, such as after explicit iCloud activation with pending imports, multiple Herds, or lost access. Normal local-first startup must open Home without the chooser. Do not add duplicate toolbar shortcuts or standalone management sheets.
 2. Surface meaningful iCloud availability/activity/error information. Distinguish local persistence, upload activity, pending import and permission errors. Do not label a Herd completely synchronized just because one device exported a transaction.
 3. Handle iCloud sign-out, account switch, unavailable account, share revocation, restored device and reinstall without exposing previous account content or uploading it under a different account. Inspect Apple's actual persistent-store/account behavior and choose an explicit safe protection strategy rather than assuming a store is automatically cleared.
 4. Preserve current read-only recovery and useful diagnostic export without unintentionally exporting private shared records or silently replacing the working database.

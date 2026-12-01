@@ -54,7 +54,7 @@ final class RecoveryModeController: ObservableObject {
   /// include database bytes. Mirrored or uncertain stores are diagnostics-only.
   var canExportLocalBackup: Bool {
     guard context.hasInMemoryStore,
-          let directory = try? applicationSupportDirectoryURL().appendingPathComponent("yaHerd", isDirectory: true)
+          let directory = try? storeDirectoryURL()
     else { return false }
     let privateURL = directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
     return !CloudKitStoreAccountBinding.mayContainCloudRecords(at: privateURL, fileManager: fileManager) &&
@@ -121,8 +121,7 @@ final class RecoveryModeController: ObservableObject {
     defer { isCheckingPersistentStore = false }
 
     do {
-      let directory = try applicationSupportDirectoryURL()
-        .appendingPathComponent("yaHerd", isDirectory: true)
+      let directory = try storeDirectoryURL()
       let sharedURL = directory.appendingPathComponent(
         CoreDataPersistentContainer.sharedStoreFileName
       )
@@ -274,8 +273,7 @@ final class RecoveryModeController: ObservableObject {
   /// Application Support, the yaHerd directory, or a replacement SQLite store.
   /// Resolve the same location used by the recovery file inventory.
   private func existingCoreDataStoreURL() throws -> URL {
-    let directory = try applicationSupportDirectoryURL()
-      .appendingPathComponent("yaHerd", isDirectory: true)
+    let directory = try storeDirectoryURL()
     let storeURL = directory.appendingPathComponent(
       CoreDataPersistentContainer.storeFileName
     )
@@ -301,12 +299,14 @@ final class RecoveryModeController: ObservableObject {
     return url
   }
 
-  private func recoverableStoreFiles() throws -> [RecoverableStoreFile] {
-    let appSupportURL = try applicationSupportDirectoryURL()
+  private func storeDirectoryURL() throws -> URL {
+    if let storeURL = context.storeURL { return storeURL.deletingLastPathComponent() }
+    return try applicationSupportDirectoryURL().appendingPathComponent("yaHerd", isDirectory: true)
+  }
 
-    // This path mirrors CoreDataPersistentContainer.defaultStoreURL without
-    // creating a directory merely to prepare diagnostics.
-    let directory = appSupportURL.appendingPathComponent("yaHerd", isDirectory: true)
+  private func recoverableStoreFiles() throws -> [RecoverableStoreFile] {
+    // Inspect the attempted store without creating a replacement directory.
+    let directory = try storeDirectoryURL()
     let storeNames = [
       CoreDataPersistentContainer.storeFileName,
       CoreDataPersistentContainer.sharedStoreFileName
