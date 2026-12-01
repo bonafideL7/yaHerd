@@ -604,7 +604,7 @@ private struct RootAppView: View {
         Group {
             if herdSelection.currentHerdID == nil && !dataAccessMode.isRecoveryMode {
                 NavigationStack {
-                    HerdDirectoryView()
+                    HerdDirectoryView(isStartup: true)
                 }
             } else if !dataAccessMode.isRecoveryMode && (
                 !hasRestoredNavigation || navigation.selectedHerdID != herdSelection.currentHerdID ||

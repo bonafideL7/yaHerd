@@ -117,6 +117,7 @@ final class HerdDirectoryController {
     }
 
     var selectedHerdID: UUID? { selection.currentHerdID }
+    var hasRememberedHerd: Bool { selection.hasRememberedHerd }
 
     /// Use the store-qualified root, not a name or an application UUID alone.
     var selectedHerd: AccessibleHerd? {

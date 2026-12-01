@@ -588,6 +588,12 @@ extension View {
 
 @MainActor
 struct HerdDirectoryView: View {
+    let isStartup: Bool
+
+    init(isStartup: Bool = false) {
+        self.isStartup = isStartup
+    }
+
     @Environment(HerdDirectoryController.self) private var directory
     @Environment(AppNavigationState.self) private var navigation
     @Environment(\.appDataAccessMode) private var dataAccessMode
@@ -611,19 +617,64 @@ struct HerdDirectoryView: View {
 
     private var isOpeningHerd: Bool { openingState.isOpening }
 
+    // An empty local inventory during import is not proof of a new account.
+    // Welcome new installations without treating that uncertainty as absence.
+    private var showsWelcome: Bool {
+        guard isStartup, !directory.hasRememberedHerd, directory.herds.isEmpty,
+              invitations.importingIdentities.isEmpty, invitations.availableCount == 0 else {
+            return false
+        }
+        switch directory.inventoryState {
+        case .loading, .waitingForImport, .available: return true
+        default: return false
+        }
+    }
+
+    private var isCheckingForHerds: Bool {
+        directory.inventoryState == .loading || directory.inventoryState == .waitingForImport
+    }
+
     var body: some View {
         List {
-            invitationSections
-            availableHerdSection
-            createHerdSection
-            joinHerdSection
-            selectedHerdAccessSection
-            ownerSharingSection
-            participantSharingSection
-            membershipSection
-            storageSection
+            if showsWelcome {
+                Section {
+                    Text("Manage your animals, pastures and herd records in one place.")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                createHerdSection
+                joinHerdSection
+                if isCheckingForHerds {
+                    Section {
+                        ProgressView("Checking for existing Herds…")
+                        Text("Already use yaHerd on another device? Wait here for your Herd to appear.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                invitationSections
+                availableHerdSection
+                createHerdSection
+                joinHerdSection
+                selectedHerdAccessSection
+                ownerSharingSection
+                participantSharingSection
+                membershipSection
+            }
+            if isStartup {
+                if storageActivity?.snapshot.cloud != nil {
+                    Section {
+                        DisclosureGroup("Troubleshooting") {
+                            StorageActivityLink()
+                        }
+                    }
+                }
+            } else {
+                storageSection
+            }
         }
-        .navigationTitle("Herds")
+        .navigationTitle(isStartup ? (showsWelcome ? "Welcome to yaHerd" : "Choose a Herd") : "Herds")
         .sheet(item: Binding(
             get: { sharing?.presentation },
             set: { sharing?.presentation = $0 }
@@ -757,7 +808,11 @@ struct HerdDirectoryView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Create a separate owned Herd with its own animals and pastures.")
+            Text(
+                isStartup && directory.inventoryState != .available
+                    ? "Create a new Herd only if you want to start fresh. If you already have a Herd, cancel and wait for it to appear."
+                    : "Create a new owned Herd with its own animals and pastures."
+            )
         }
         .alert("Herd Unavailable", isPresented: Binding(
             get: { directory.errorMessage != nil },
@@ -882,13 +937,18 @@ struct HerdDirectoryView: View {
                     showsCreatePrompt = true
                 } label: {
                     Label(
-                        directory.inventoryState == .available ? "Create Herd" : "Create Separate Herd",
+                        showsWelcome ? "Create a Herd" :
+                            (directory.inventoryState == .available ? "Create Herd" : "Create Separate Herd"),
                         systemImage: "plus"
                     )
                 }
                 .disabled(isCreating || isOpeningHerd || !directory.canCreateHerd)
             } footer: {
-                Text("Creating a Herd adds a separate owned Herd. It does not join an invitation or replace incomplete imported records.")
+                if showsWelcome {
+                    Text("Start a new Herd for your own animals and pastures.")
+                } else {
+                    Text("Creating a Herd adds a separate owned Herd. It does not join an invitation or replace incomplete imported records.")
+                }
             }
         }
     }
@@ -902,9 +962,13 @@ struct HerdDirectoryView: View {
                         if cloud.accessState.blocksHerdAccess {
                             Text("Restore iCloud account access before opening an invitation.")
                         } else {
-                            Text("Ask the Herd owner to send you an invitation with editing access. Open the invitation link on this device and accept it using your Apple Account.")
-                            Text("After acceptance, the shared Herd appears in this list when its local records are ready. You do not need to create a Herd to join one.")
-                                .foregroundStyle(.secondary)
+                            if isStartup {
+                                Text("Ask the Herd owner for an invitation, then open their link on this device. You do not need to create a Herd first.")
+                            } else {
+                                Text("Ask the Herd owner to send you an invitation with editing access. Open the invitation link on this device and accept it using your Apple Account.")
+                                Text("After acceptance, the shared Herd appears in this list when its local records are ready. You do not need to create a Herd to join one.")
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     } else {
                         Text("Joining requires an iCloud-enabled launch of yaHerd. Open the owner's invitation in that build.")
