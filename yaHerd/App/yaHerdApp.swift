@@ -29,10 +29,10 @@ struct yaHerdApp: App {
                 case .ready(let runtime):
                     RunningAppView(
                         runtime: runtime,
-                        applicationSettings: applicationSettings
+                        applicationSettings: applicationSettings,
+                        restartStorage: { restartStorage() }
                     )
                     .id(runtime.id)
-                    .environment(\.restartStorage, { restartStorage() })
 
                 case .restarting:
                     ProgressView("Restarting yaHerd…")
@@ -455,17 +455,6 @@ struct yaHerdApp: App {
 
 }
 
-private struct RestartStorageKey: EnvironmentKey {
-    static let defaultValue: (@MainActor @Sendable () -> Void)? = nil
-}
-
-extension EnvironmentValues {
-    var restartStorage: (@MainActor @Sendable () -> Void)? {
-        get { self[RestartStorageKey.self] }
-        set { self[RestartStorageKey.self] = newValue }
-    }
-}
-
 private enum AppBootstrapState {
     case loading
     case restarting
@@ -513,13 +502,16 @@ private struct RunningAppView: View {
 
     private let runtime: AppRuntime
     private let applicationSettings: ApplicationSettings
+    private let restartStorage: @MainActor () -> Void
 
     init(
         runtime: AppRuntime,
-        applicationSettings: ApplicationSettings
+        applicationSettings: ApplicationSettings,
+        restartStorage: @escaping @MainActor () -> Void
     ) {
         self.runtime = runtime
         self.applicationSettings = applicationSettings
+        self.restartStorage = restartStorage
         self._storageActivity = State(initialValue: StorageActivityController(
             assembly: runtime.persistenceLifetime, activePreference: runtime.activePreference
         ))
@@ -558,7 +550,8 @@ private struct RunningAppView: View {
             storageError: runtime.storageError,
             dataAccessMode: runtime.dataAccessMode,
             navigationRestorationValidator: navigationRestorationValidator,
-            navigationMutationRevision: runtime.dependencies.applicationMutationCenter.currentSequence
+            navigationMutationRevision: runtime.dependencies.applicationMutationCenter.currentSequence,
+            restartStorage: restartStorage
         )
             .environment(applicationSettings)
             .environment(runtime.herdSelection)
@@ -744,7 +737,7 @@ enum AppNavigationSceneStorageAccess {
 
 private struct RootAppView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.restartStorage) private var restartStorage
+    @Environment(StorageActivityController.self) private var storageActivity
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @Environment(HerdDirectoryController.self) private var herdDirectory
 
@@ -752,6 +745,7 @@ private struct RootAppView: View {
     let dataAccessMode: AppDataAccessMode
     let navigationRestorationValidator: any AppNavigationRestorationValidating
     let navigationMutationRevision: UInt64
+    let restartStorage: @MainActor () -> Void
 
     @State private var showsStorageError: Bool
     @State private var navigation = AppNavigationState()
@@ -764,8 +758,10 @@ private struct RootAppView: View {
         storageError: String?,
         dataAccessMode: AppDataAccessMode,
         navigationRestorationValidator: any AppNavigationRestorationValidating,
-        navigationMutationRevision: UInt64
+        navigationMutationRevision: UInt64,
+        restartStorage: @escaping @MainActor () -> Void
     ) {
+        self.restartStorage = restartStorage
         self.storageError = storageError
         self.dataAccessMode = dataAccessMode
         self.navigationRestorationValidator = navigationRestorationValidator
@@ -789,13 +785,16 @@ private struct RootAppView: View {
             }
         }
             .environment(navigation)
-            .environment(\.restartStorage, restartStorage.map { restart in
-                { @MainActor @Sendable in
-                    navigation.dismissSheet()
-                    navigationRestorationPayload = ""
-                    restart()
-                }
-            })
+            .onChange(of: storageActivity.restartRequested) { _, requested in
+                guard requested else { return }
+                navigation.resetForHerdChange(
+                    to: herdSelection.currentHerdID,
+                    rootIdentity: herdSelection.selectedRootIdentity,
+                    force: true
+                )
+                navigationRestorationPayload = ""
+                restartStorage()
+            }
             .task(id: scenePhase == .active && navigation.presentedSheet != .settings) {
                 guard scenePhase == .active, navigation.presentedSheet != .settings,
                       !dataAccessMode.isRecoveryMode else { return }
