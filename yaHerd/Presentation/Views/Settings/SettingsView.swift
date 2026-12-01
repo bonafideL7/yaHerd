@@ -153,7 +153,7 @@ private struct StorageActivityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Sync this device’s Herds to upload your local records after account confirmation. Connect to existing iCloud Herds to keep the local database separate and unchanged. Nothing is merged automatically.")
+            Text("Sync this device’s Herds to upload your local records after account confirmation. Connect to existing iCloud Herds to use the cloud records instead. Your local database is retained separately, not uploaded or merged.")
         }
     }
 
@@ -932,7 +932,7 @@ struct HerdDirectoryView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("Joining requires an iCloud-enabled launch of yaHerd. Open the owner's invitation in that build.")
+                        Text("Enable iCloud in Settings > Storage & iCloud, choose Connect to Existing iCloud Herds, then reopen yaHerd and the owner's invitation.")
                     }
                 } label: {
                     Label("Join a Herd", systemImage: "person.badge.plus")

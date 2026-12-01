@@ -225,7 +225,7 @@ This is a behavior and release verification plan for ChatGPT to follow during im
 
 **M01 — Existing populated store upgrade.** Setup: Install the prior local-only build with the representative data fixture. Steps: record counts/UUIDs and relationship/history samples; preserve a restorable original; install the new build; inspect all major features. **Pass:** No missing/duplicated data or changed application IDs, and previous CRUD behavior remains correct.
 
-**M02 — Empty upgrade and clean installation.** Setup: One originally empty local store and one fresh device. Steps: upgrade/launch while iCloud is present and absent. **Pass:** No accidental duplicate starter Herd, synthetic recovery upload, corrupt empty store or false "cloud empty" conclusion before import finishes.
+**M02 — Empty upgrade and clean installation.** Setup: One originally empty local store and one fresh device. Steps: upgrade/launch with iCloud accounts present and absent, without opting in; create local records; explicitly enable iCloud only when ready. **Pass:** Normal Home startup with exactly one local starter Herd and no cloud activity before opt-in; no duplicate cloud starter Herd, synthetic recovery upload, corrupt empty store or false "cloud empty" conclusion before import finishes.
 
 **M03 — Existing-store load failure/retry.** Setup: Safe backed-up current-model fixture and a controllable store-load failure. Steps: fail loading the store using supported development means, restore availability and relaunch. **Pass:** Original data remains recoverable; no silent reset, duplicate roots, destructive fallback or forced upload. If not inducible, state limitation.
 
@@ -237,7 +237,7 @@ This is a behavior and release verification plan for ChatGPT to follow during im
 
 ### 5.3 Herd selection and synchronization (Stages 2–4)
 
-**H01 — Initial cloud discovery without duplicate bootstrap.** Setup: A already owns Herd P in iCloud; A2 has no local store. Steps: launch A2 before and after import completes. **Pass:** P is discovered with its original UUID; no automatic second "My Herd" root.
+**H01 — Initial cloud discovery without duplicate bootstrap.** Setup: A already owns Herd P in iCloud; A2 has no local store. Steps: launch A2 locally, opt in using Connect to Existing iCloud Herds, reopen, and observe discovery before and after import completes. **Pass:** P is discovered with its original UUID; no local starter Herd is uploaded, and the separate local store remains unchanged.
 
 **H02 — Deliberate offline Herd creation.** Setup: Device offline with no selected Herd. Steps: explicitly create a Herd and animal, relaunch offline, reconnect. **Pass:** Exactly one new user-requested Herd persists and eventually exports with stable IDs.
 

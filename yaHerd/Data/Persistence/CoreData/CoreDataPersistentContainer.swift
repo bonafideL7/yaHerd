@@ -1870,7 +1870,7 @@ enum HerdInvitationError: LocalizedError, Sendable {
 
     var errorDescription: String? {
         switch self {
-        case .unavailable: "Invitation acceptance requires the iCloud-enabled Herd stores. Reopen the invitation in an iCloud-enabled build."
+        case .unavailable: "Invitation acceptance requires iCloud. If it is off, enable it in Settings > Storage & iCloud, reopen yaHerd, then open the invitation again."
         case .accountUnavailable: "iCloud account access is unavailable. Check your account and reopen the invitation."
         case .invalid: "This invitation is invalid, expired, or access has been removed. Ask the owner for a new invitation."
         case .network: "The invitation could not be accepted over the network. Reopen the invitation to retry."

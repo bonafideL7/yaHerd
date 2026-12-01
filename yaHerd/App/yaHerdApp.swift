@@ -223,7 +223,8 @@ struct yaHerdApp: App {
             #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
             // Only the dedicated mirrored build treats an import or activation
             // failure as an iCloud problem rather than a SQLite load failure.
-            if let message = CloudKitDevelopmentLaunch.nonStorageStartupMessage(for: error) {
+            if iCloudPreference.isEnabled,
+               let message = CloudKitDevelopmentLaunch.nonStorageStartupMessage(for: error) {
                 AppLaunchDiagnostics.record(
                     actualStorageMode: .cloudKitDevelopmentBlocked,
                     startupError: message
