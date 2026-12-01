@@ -1052,7 +1052,7 @@ final class CoreDataPersistentContainer {
         #else
         throw CoreDataPersistenceError.storeLoadFailed(
             url: nil,
-            description: "Schema validation requires the iCloud Development build configuration."
+            description: "Schema validation requires a signed Debug build."
         )
         #endif
     }
@@ -1064,7 +1064,7 @@ final class CoreDataPersistentContainer {
     }
 
     /// Uploads representative records to initialize the CloudKit DEVELOPMENT
-    /// schema. Only call from the explicitly opted-in development scheme.
+    /// schema. Only call from an explicit developer maintenance command.
     /// Never call during normal app launch or when provisioned for production.
     func initializeDevelopmentCloudKitSchema() throws {
         #if YAHERD_ICLOUD_DEVELOPMENT
@@ -1075,7 +1075,7 @@ final class CoreDataPersistentContainer {
         #else
         throw CoreDataPersistenceError.storeLoadFailed(
             url: nil,
-            description: "Schema initialization requires the signed iCloud Development Run configuration."
+            description: "Schema initialization requires a signed Debug build."
         )
         #endif
     }

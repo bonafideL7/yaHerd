@@ -232,7 +232,7 @@ private struct StorageActivityView: View {
             Text("Synchronization")
         } footer: {
             if !ICloudStoragePreference.isSupportedByBuild {
-                Text("This build does not support iCloud sync. For development, run the iCloud Development scheme.")
+                Text("This build does not support iCloud synchronization.")
             } else if isPaused {
                 Text("Owned records remain protected by their original account. Sync is off; shared Herds are not loaded.")
             } else {

@@ -201,7 +201,7 @@ struct yaHerdApp: App {
         iCloudPreference: ICloudStoragePreference, allowLocalAdoption: Bool
     ) async -> AppBootstrapState {
         #if DEBUG
-        // The dedicated development configuration permits developer commands,
+        // The Debug development configuration permits developer commands,
         // but normal mirroring still requires explicit device-local consent.
         #if YAHERD_ICLOUD_DEVELOPMENT
         let developmentMirroringRequested = true
@@ -245,12 +245,6 @@ struct yaHerdApp: App {
                 // Explicit schema commands remain independent of user consent;
                 // ordinary development startup stays local until iCloud is enabled.
                 let environment = ProcessInfo.processInfo.environment
-                #if YAHERD_ICLOUD_DEVELOPMENT
-                if !CloudKitDevelopmentLaunch.hasSchemaCommand(environment),
-                   environment["YAHERD_ICLOUD_SCHEMA_VALIDATED"] == "1" {
-                    try CloudKitDevelopmentLaunch.recordValidation()
-                }
-                #endif
                 switch try CloudKitDevelopmentLaunch.resolve(
                     enabled: developmentMirroringRequested &&
                         (iCloudPreference.isEnabled ||
@@ -320,7 +314,7 @@ struct yaHerdApp: App {
                 return .accountProtectionBlocked(protectionError, attemptedStoreURL)
             }
             #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
-            // Only the dedicated mirrored build treats an import or activation
+            // The development build treats an import or activation
             // failure as an iCloud problem rather than a SQLite load failure.
             if iCloudPreference.isEnabled,
                let message = CloudKitDevelopmentLaunch.nonStorageStartupMessage(for: error) {
@@ -1054,7 +1048,7 @@ private struct StartupStorageFailureView: View {
 }
 
 #if DEBUG
-/// Dedicated development build config permits mirroring after user consent.
+/// Debug permits development mirroring after user consent.
 /// Schema commands remain explicit developer-only operations.
 enum CloudKitDevelopmentLaunch: Equatable {
     case disabled
@@ -1083,7 +1077,7 @@ enum CloudKitDevelopmentLaunch: Equatable {
         return .mirrored(selectedHerdID: nil)
     }
 
-    // A development attestation belongs to the exact model and container,
+    // A successful validation belongs to the exact model and container,
     // not to a particular storage route or transient Xcode launch environment.
     private static let validationKey = "development.cloudKit.schemaValidation.v1"
 
@@ -1155,7 +1149,7 @@ enum CloudKitDevelopmentLaunchError: LocalizedError, Equatable {
         switch self {
         case .invalidSelectedHerdID:
             return "YAHERD_SELECTED_ICLOUD_HERD_ID must be an existing Herd UUID. " +
-                "Use it only with the signed development mirroring scheme to select a " +
+                "Use it only with a signed Debug build to select a " +
                 "specific owned or shared Herd. No Herd records were changed."
         }
     }
