@@ -728,7 +728,7 @@ struct HerdDirectoryView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .confirmationAction) {
                 ToolbarDoneButton(accessibilityLabel: "Save and Close Settings") {
                     commitSettings()
                 }
@@ -833,7 +833,7 @@ struct HerdDirectoryView: View {
 
     @ViewBuilder
     private var availableHerdSection: some View {
-        Section("Available Herds") {
+        Section {
             ForEach(directory.herds) { herd in
                 Button {
                     draftHerd = herd.rootIdentity == directory.selectedHerd?.rootIdentity ? nil : herd
@@ -917,6 +917,8 @@ struct HerdDirectoryView: View {
                     }
                 }
             }
+        } header: {
+            Text("Available Herds")
         } footer: {
             if hasSelectionChange {
                 Text("Tap the checkmark in the toolbar to apply your Herd selection. Sharing and permissions below refer to the current Herd until then.")
