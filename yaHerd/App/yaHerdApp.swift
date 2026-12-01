@@ -562,20 +562,6 @@ private struct RunningAppView: View {
                 guard !runtime.dataAccessMode.isRecoveryMode else { return }
                 herdDirectory.refresh(reportErrors: false)
             }
-            .task(id: scenePhase) {
-                guard scenePhase == .active, !runtime.dataAccessMode.isRecoveryMode else { return }
-                // Startup restoration belongs to the running application,
-                // not to a management screen the user must visit.
-                while herdDirectory.hasPendingStartupRestoration && !Task.isCancelled {
-                    await herdDirectory.restoreStartupHerdIfReady()
-                    guard herdDirectory.hasPendingStartupRestoration else { break }
-                    do {
-                        try await Task.sleep(for: .seconds(5))
-                    } catch {
-                        break
-                    }
-                }
-            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     storageActivity.refresh()
@@ -667,6 +653,7 @@ enum AppNavigationSceneStorageAccess {
 private struct RootAppView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(HerdDirectoryController.self) private var herdDirectory
 
     let storageError: String?
     let dataAccessMode: AppDataAccessMode
@@ -709,6 +696,21 @@ private struct RootAppView: View {
             }
         }
             .environment(navigation)
+            .task(id: scenePhase == .active && navigation.presentedSheet != .settings) {
+                guard scenePhase == .active, navigation.presentedSheet != .settings,
+                      !dataAccessMode.isRecoveryMode else { return }
+                // Let an explicit Settings draft take precedence over automatic
+                // startup selection. Resume restoration when Settings closes.
+                while herdDirectory.hasPendingStartupRestoration && !Task.isCancelled {
+                    await herdDirectory.restoreStartupHerdIfReady()
+                    guard herdDirectory.hasPendingStartupRestoration else { break }
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        break
+                    }
+                }
+            }
             .task {
                 guard !hasRestoredNavigation else { return }
                 guard dataAccessMode.isRecoveryMode || herdSelection.currentHerdID != nil else {
