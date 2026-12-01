@@ -83,6 +83,7 @@ final class CoreDataContextFactory: Sendable {
         try validateHerdAccess()
         guard let id = selection.id, let identity = selection.rootIdentity,
               !CoreDataPersistentContainer.isDeparted(identity) else { return .unavailable }
+        try validateSelectedHerdAccess(rootIdentity: identity)
         let context = makeReadContext(expectedHerdRoot: identity)
         let graph = try await context.perform {
             let lookup = CoreDataLookup()
@@ -97,7 +98,7 @@ final class CoreDataContextFactory: Sendable {
         let result = try persistence.withLock {
             try $0.verifyHerdMembership(rootID: graph.0, objectIDs: graph.1)
         }
-        try validateHerdAccess()
+        try validateSelectedHerdAccess(rootIdentity: identity)
         return result
     }
 
@@ -298,6 +299,12 @@ final class CoreDataContextFactory: Sendable {
     func validateHerdAccess() throws {
         guard !herdImportState.blocksHerdAccess else {
             throw HerdRepositoryError.accountUnavailable
+        }
+    }
+
+    func validateSelectedHerdAccess(rootIdentity: URL?) throws {
+        try persistence.withLock {
+            try $0.validateSelectedHerdAccess(rootIdentity: rootIdentity)
         }
     }
 

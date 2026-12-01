@@ -1250,13 +1250,14 @@ actor CoreDataReadModelActor:
         try contextFactory.validateHerdAccess()
         let origin = await currentSelection()
         guard let herdID = origin.id else { throw HerdRepositoryError.missingHerd }
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: origin.rootIdentity)
         let context = contextFactory.makeReadContext(expectedHerdRoot: origin.rootIdentity)
         let lookup = self.lookup
         let result = try await context.perform {
             try operation(context, herdID, lookup)
         }
         try Task.checkCancellation()
-        try contextFactory.validateHerdAccess()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: origin.rootIdentity)
         guard await currentSelection() == origin else { throw CancellationError() }
         return result
     }

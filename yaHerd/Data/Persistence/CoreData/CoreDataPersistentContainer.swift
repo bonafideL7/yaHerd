@@ -1491,6 +1491,39 @@ final class CoreDataPersistentContainer {
         return store
     }
 
+    /// A selected root can lose cached membership before the next directory
+    /// refresh. Never rely on an already-open UI selection to authorize reads.
+    func validateSelectedHerdAccess(rootIdentity: URL?) throws {
+        guard !herdImportState.blocksHerdAccess else {
+            throw HerdRepositoryError.accountUnavailable
+        }
+        guard importResults != nil else { return }
+        let coordinator = container.persistentStoreCoordinator
+        guard let rootIdentity, !Self.isDeparted(rootIdentity),
+              let rootID = coordinator.managedObjectID(forURIRepresentation: rootIdentity),
+              rootID.entity.name == CDHerd.coreDataEntityName,
+              let store = rootID.persistentStore,
+              coordinator.persistentStores.contains(where: { $0 === store }),
+              let options = container.persistentStoreDescriptions.first(where: { $0.url == store.url })?.cloudKitContainerOptions,
+              options.containerIdentifier == Self.cloudKitContainerIdentifier else {
+            throw HerdRepositoryError.missingHerd
+        }
+        switch options.databaseScope {
+        case .private:
+            break
+        case .shared:
+            let access = sharingMetadata(for: [rootID])[rootID]?.access
+            guard access == .readOnly || access == .readWrite else {
+                throw HerdRepositoryError.missingHerd
+            }
+        default:
+            throw HerdRepositoryError.missingHerd
+        }
+        guard !herdImportState.blocksHerdAccess else {
+            throw HerdRepositoryError.accountUnavailable
+        }
+    }
+
     func authorization(rootID: NSManagedObjectID, recordID: NSManagedObjectID) -> HerdAuthorization {
         guard accessMode == .readWrite, !herdImportState.blocksHerdAccess,
               !rootID.isTemporaryID, !recordID.isTemporaryID,

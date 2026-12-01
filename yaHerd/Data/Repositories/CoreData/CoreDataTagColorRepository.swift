@@ -88,7 +88,7 @@ final class CoreDataTagColorRepository: TagColorRepository {
             throw HerdRepositoryError.missingHerd
         }
 
-        try contextFactory.validateHerdAccess()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
         let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -462,7 +462,7 @@ final class CoreDataTagColorRepository: TagColorRepository {
             return []
         }
 
-        try contextFactory.validateHerdAccess()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
         let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard try lookup.herd(id: herdID, in: context) != nil else {
@@ -503,7 +503,7 @@ final class CoreDataTagColorRepository: TagColorRepository {
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        try contextFactory.validateHerdAccess()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
         let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
