@@ -109,7 +109,8 @@ enum CloudKitStoreAccountBinding {
     }
 
     static func verifyAndBind(
-        privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool
+        privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
+        requiresExistingBinding: Bool = false
     ) async throws {
         let url = bindingURL(for: privateURL)
         let existing: Binding?
@@ -127,6 +128,7 @@ enum CloudKitStoreAccountBinding {
                 throw CloudKitStoreAccessError.differentEnvironment
             }
         } else {
+            guard !requiresExistingBinding else { throw CloudKitStoreAccessError.bindingUnavailable }
             existing = nil
             guard !hasStoreArtifacts(at: sharedURL) else {
                 throw CloudKitStoreAccessError.unboundMirroredStore
@@ -545,6 +547,7 @@ final class CoreDataPersistentContainer {
     private let cloudKitEventObserver: (any NSObjectProtocol)?
     private let accountObservers: [any NSObjectProtocol]
     private let importResults: HerdImportResults?
+    private let pausedAccountResults: HerdImportResults?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
 
@@ -575,6 +578,7 @@ final class CoreDataPersistentContainer {
     }
 
     var herdImportState: HerdImportState {
+        if pausedAccountResults?.importState(for: []) == .accountChanged { return .accountChanged }
         guard let importResults else { return .localOnly }
         return importResults.importState(for: container.persistentStoreCoordinator.persistentStores.map(\.identifier))
     }
@@ -586,6 +590,7 @@ final class CoreDataPersistentContainer {
         cloudKitEventObserver: (any NSObjectProtocol)? = nil,
         accountObservers: [any NSObjectProtocol] = [],
         importResults: HerdImportResults? = nil,
+        pausedAccountResults: HerdImportResults? = nil,
         historyWakeups: CoreDataHistoryWakeups? = nil,
         historyObserver: (any NSObjectProtocol)? = nil
     ) {
@@ -595,6 +600,7 @@ final class CoreDataPersistentContainer {
         self.cloudKitEventObserver = cloudKitEventObserver
         self.accountObservers = accountObservers
         self.importResults = importResults
+        self.pausedAccountResults = pausedAccountResults
         self.historyWakeups = historyWakeups
         self.historyObserver = historyObserver
     }
@@ -620,6 +626,15 @@ final class CoreDataPersistentContainer {
             storeURL: storeURL,
             storeType: NSSQLiteStoreType,
             accessMode: accessMode
+        )
+    }
+
+    /// Open only the owned private store, without mirroring. The original
+    /// account must still be verified and shared records are never attached.
+    static func loadPausedCloudKit(storeURL: URL) async throws -> CoreDataPersistentContainer {
+        try await load(
+            storeURL: storeURL, storeType: NSSQLiteStoreType,
+            accessMode: .readWrite, pausedCloudKit: true
         )
     }
 
@@ -840,35 +855,9 @@ final class CoreDataPersistentContainer {
         // Subscribe before checking identity or attaching either store.
         // Account transitions invalidate all reads/writes for this lifetime;
         // detach the old account's stores without deleting any SQLite files.
-        let coordinator = container.persistentStoreCoordinator
-        let accountObservers: [any NSObjectProtocol]
-        if let results = importResults {
-            let invalidate: @Sendable (Notification) -> Void = { _ in
-                let attached = results.invalidateAccount()
-                historyWakeups?.finish()
-                NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
-                NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
-                if attached {
-                    coordinator.perform {
-                        for store in coordinator.persistentStores {
-                            do { try coordinator.remove(store) }
-                            catch {
-                                ReliabilityLog.persistence.error("operation=account-store-detach failed")
-                            }
-                        }
-                    }
-                }
-            }
-            let accountObserver = NotificationCenter.default.addObserver(
-                forName: .CKAccountChanged, object: nil, queue: nil, using: invalidate
-            )
-            let identityObserver = NotificationCenter.default.addObserver(
-                forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: invalidate
-            )
-            accountObservers = [accountObserver, identityObserver]
-        } else {
-            accountObservers = []
-        }
+        let accountObservers = importResults.map {
+            observeAccountChanges(container: container, results: $0, historyWakeups: historyWakeups)
+        } ?? []
         var storesLoaded = false
         defer {
             if !storesLoaded {
@@ -947,6 +936,36 @@ final class CoreDataPersistentContainer {
             historyWakeups: historyWakeups,
             historyObserver: historyObserver
         )
+    }
+
+    private static func observeAccountChanges(
+        container: NSPersistentContainer, results: HerdImportResults,
+        historyWakeups: CoreDataHistoryWakeups? = nil
+    ) -> [any NSObjectProtocol] {
+        let coordinator = container.persistentStoreCoordinator
+        let invalidate: @Sendable (Notification) -> Void = { _ in
+            let attached = results.invalidateAccount()
+            historyWakeups?.finish()
+            NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
+            NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
+            if attached {
+                coordinator.perform {
+                    for store in coordinator.persistentStores {
+                        do { try coordinator.remove(store) }
+                        catch {
+                            ReliabilityLog.persistence.error("operation=account-store-detach failed")
+                        }
+                    }
+                }
+            }
+        }
+        let accountObserver = NotificationCenter.default.addObserver(
+            forName: .CKAccountChanged, object: nil, queue: nil, using: invalidate
+        )
+        let identityObserver = NotificationCenter.default.addObserver(
+            forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: invalidate
+        )
+        return [accountObserver, identityObserver]
     }
 
     private static func detachStores(from container: NSPersistentContainer) throws {
@@ -1031,9 +1050,10 @@ final class CoreDataPersistentContainer {
     private static func load(
         storeURL: URL?,
         storeType: String,
-        accessMode: CoreDataStoreAccessMode
+        accessMode: CoreDataStoreAccessMode,
+        pausedCloudKit: Bool = false
     ) async throws -> CoreDataPersistentContainer {
-        if accessMode == .readWrite, let storeURL,
+        if !pausedCloudKit, accessMode == .readWrite, let storeURL,
            CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL) {
             throw CloudKitStoreAccessError.mirroredStoreRequiresCloudKit
         }
@@ -1065,7 +1085,31 @@ final class CoreDataPersistentContainer {
         }
         container.persistentStoreDescriptions = [description]
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        let pausedResults = pausedCloudKit ? HerdImportResults() : nil
+        let accountObservers = pausedResults.map {
+            observeAccountChanges(container: container, results: $0)
+        } ?? []
+        var loaded = false
+        defer {
+            if !loaded {
+                for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
+            }
+        }
+        do {
+            if let pausedResults {
+                guard let storeURL, FileManager.default.fileExists(atPath: storeURL.path) else {
+                    throw CloudKitStoreAccessError.bindingUnavailable
+                }
+                try await CloudKitStoreAccountBinding.verifyAndBind(
+                    privateURL: storeURL,
+                    sharedURL: storeURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
+                    allowLocalAdoption: false, requiresExistingBinding: true
+                )
+                guard pausedResults.importState(for: []) != .accountChanged else {
+                    throw CloudKitStoreAccessError.accountUnavailable
+                }
+            }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             container.loadPersistentStores { _, error in
                 if let error {
                     continuation.resume(
@@ -1078,13 +1122,23 @@ final class CoreDataPersistentContainer {
                     continuation.resume()
                 }
             }
+            }
+            if let pausedResults, !pausedResults.finishAttachment() {
+                throw CloudKitStoreAccessError.accountUnavailable
+            }
+        } catch {
+            try? detachStores(from: container)
+            throw error
         }
+        loaded = true
 
         let loadedStoreURL = container.persistentStoreCoordinator.persistentStores.first?.url
         return CoreDataPersistentContainer(
             container: container,
             accessMode: accessMode,
-            storeURL: loadedStoreURL ?? storeURL
+            storeURL: loadedStoreURL ?? storeURL,
+            accountObservers: accountObservers,
+            pausedAccountResults: pausedResults
         )
     }
 

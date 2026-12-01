@@ -4,8 +4,14 @@ nonisolated enum ICloudStoragePreference: String, Sendable {
     case syncLocalData
     case connectToExisting
 
-    var isEnabled: Bool { self != .localOnly }
-    var usesSeparateStore: Bool { self == .connectToExisting }
+    case pausedLocalData
+    case pausedExisting
+
+    var isEnabled: Bool { self == .syncLocalData || self == .connectToExisting }
+    var isPaused: Bool { self == .pausedLocalData || self == .pausedExisting }
+    var usesSeparateStore: Bool { self == .connectToExisting || self == .pausedExisting }
+    var paused: Self { usesSeparateStore ? .pausedExisting : .pausedLocalData }
+    var resumed: Self { usesSeparateStore ? .connectToExisting : .syncLocalData }
 
     static var isSupportedByBuild: Bool {
         #if YAHERD_ICLOUD_PRODUCTION || YAHERD_ICLOUD_DEVELOPMENT

@@ -9,6 +9,7 @@ enum AppLaunchStorageMode: String {
     case local
     case cloudKitDevelopment
     case cloudKitProduction
+    case cloudKitPaused
     case cloudKitDevelopmentBlocked
     case cloudKitSchemaValidation
     case recovery
@@ -22,6 +23,8 @@ enum AppLaunchStorageMode: String {
             "iCloud Development"
         case .cloudKitProduction:
             "iCloud Production"
+        case .cloudKitPaused:
+            "iCloud Sync Off"
         case .cloudKitDevelopmentBlocked:
             "iCloud Development Unavailable"
         case .cloudKitSchemaValidation:

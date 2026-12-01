@@ -130,14 +130,29 @@ private struct StorageActivityLink: View {
 }
 
 private struct StorageActivityView: View {
+    @Environment(AppNavigationState.self) private var navigation
     @Environment(ApplicationSettings.self) private var applicationSettings
     @State private var showsEnableICloud = false
+    @State private var showsDisableICloud = false
+    @State private var draftPreference: ICloudStoragePreference?
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
     @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
 
+    private var preference: ICloudStoragePreference {
+        draftPreference ?? applicationSettings.iCloudStoragePreference
+    }
+    private var isMirroring: Bool {
+        let mode = AppLaunchDiagnostics.snapshot().actualStorageMode
+        return mode == .cloudKitDevelopment || mode == .cloudKitProduction
+    }
+    private var isPaused: Bool {
+        AppLaunchDiagnostics.snapshot().actualStorageMode == .cloudKitPaused
+    }
+
     var body: some View {
         List {
+            syncSection
             if let activity = storageActivity?.snapshot {
                 statusSections(activity)
             } else {
@@ -145,16 +160,69 @@ private struct StorageActivityView: View {
             }
         }
         .navigationTitle("Storage & iCloud")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                ToolbarDoneButton(accessibilityLabel: "Save and Close Settings") {
+                    if let draftPreference {
+                        applicationSettings.iCloudStoragePreference = draftPreference
+                    }
+                    navigation.dismissSheet()
+                }
+            }
+        }
         .confirmationDialog("Enable iCloud", isPresented: $showsEnableICloud, titleVisibility: .visible) {
             Button("Sync This Device’s Herds") {
-                applicationSettings.iCloudStoragePreference = .syncLocalData
+                draftPreference = .syncLocalData
             }
             Button("Connect to Existing iCloud Herds") {
-                applicationSettings.iCloudStoragePreference = .connectToExisting
+                draftPreference = .connectToExisting
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Sync this device’s Herds to upload your local records after account confirmation. Connect to existing iCloud Herds to use the cloud records instead. Your local database is retained separately, not uploaded or merged.")
+        }
+        .confirmationDialog("Turn Off iCloud Sync?", isPresented: $showsDisableICloud, titleVisibility: .visible) {
+            Button("Turn Off Sync") { draftPreference = preference.paused }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("On the next launch, owned records remain on this device. Shared Herds from other owners will not be available. Verify recent changes on another device first; local changes may not have reached iCloud. The original Apple Account is still required to protect previously synchronized records. Turning sync back on resumes the same stores.")
+        }
+    }
+
+    private var syncSection: some View {
+        Section {
+            Toggle("iCloud Sync", isOn: Binding(
+                get: { preference.isEnabled },
+                set: { enabled in
+                    if enabled {
+                        if preference.isPaused {
+                            draftPreference = preference.resumed
+                        } else {
+                            showsEnableICloud = true
+                        }
+                    } else if isMirroring {
+                        showsDisableICloud = true
+                    } else {
+                        draftPreference = isPaused ? preference.paused : .localOnly
+                    }
+                }
+            ))
+            .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild)
+            LabeledContent("Current synchronization", value: isMirroring ? "On" : "Off")
+            if preference.isEnabled != isMirroring {
+                Text("Tap the checkmark to save your choice. Close and reopen yaHerd to apply it.")
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Synchronization")
+        } footer: {
+            if !ICloudStoragePreference.isSupportedByBuild {
+                Text("This build does not support iCloud sync. For development, run the iCloud Development scheme.")
+            } else if isPaused {
+                Text("Owned records remain protected by their original account. Sync is off; shared Herds are not loaded.")
+            } else {
+                Text("iCloud is optional. Changes take effect on the next app launch.")
+            }
         }
     }
 
@@ -163,7 +231,9 @@ private struct StorageActivityView: View {
         Section {
             if dataAccessMode.isRecoveryMode {
                 Label("Read-only recovery — changes are not saved", systemImage: "exclamationmark.triangle")
-            } else if activity.cloud?.accessState.blocksHerdAccess == true {
+            } else if activity.cloud?.accessState.blocksHerdAccess == true ||
+                        (isPaused && (herdDirectory?.inventoryState == .accountChanged ||
+                                      herdDirectory?.inventoryState == .accountUnavailable)) {
                 Text("Local save information is unavailable until account access is restored.")
             } else {
                 LabeledContent("Local storage", value: "Available")
@@ -257,22 +327,6 @@ private struct StorageActivityView: View {
                 }
                 storeSection(title: "Owned Herds", activity: cloud.owned)
                 storeSection(title: "Shared Herds", activity: cloud.shared)
-            }
-        } else {
-            Section("iCloud") {
-                if ICloudStoragePreference.isSupportedByBuild {
-                    if applicationSettings.iCloudStoragePreference.isEnabled {
-                        Text("Close and reopen yaHerd to enable iCloud. Until then, records remain local.")
-                        Button("Cancel iCloud Activation") {
-                            applicationSettings.iCloudStoragePreference = .localOnly
-                        }
-                    } else {
-                        Text("Your records are stored on this device. iCloud is optional.")
-                        Button("Enable iCloud…") { showsEnableICloud = true }
-                    }
-                } else {
-                    Text("Synchronization is not available in this build.")
-                }
             }
         }
     }

@@ -39,7 +39,7 @@ struct yaHerdApp: App {
                     AccountProtectionView(
                         error: error, storeURL: storeURL,
                         enableCloud: error == .mirroredStoreRequiresCloudKit &&
-                            !applicationSettings.iCloudStoragePreference.isEnabled &&
+                            applicationSettings.iCloudStoragePreference == .localOnly &&
                             ICloudStoragePreference.isSupportedByBuild ? {
                                 applicationSettings.iCloudStoragePreference = .syncLocalData
                                 retryStartup()
@@ -175,11 +175,29 @@ struct yaHerdApp: App {
                 separateCloudStore: iCloudPreference.usesSeparateStore
             )
             attemptedStoreURL = storeURL
-            if iCloudPreference.isEnabled && !ICloudStoragePreference.isSupportedByBuild {
+            if (iCloudPreference.isEnabled || iCloudPreference.isPaused) &&
+                !ICloudStoragePreference.isSupportedByBuild {
                 throw CloudKitStoreAccessError.mirroredStoreRequiresCloudKit
             }
             let persistence: CoreDataAppPersistenceAssembly
             let storageMode: AppLaunchStorageMode
+            #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
+            let isSchemaCommand = CloudKitDevelopmentLaunch.hasSchemaCommand(ProcessInfo.processInfo.environment)
+            #else
+            let isSchemaCommand = false
+            #endif
+            if iCloudPreference.isPaused && !isSchemaCommand {
+                let assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
+                persistence = CoreDataAppPersistenceAssembly.resolveHerdForChoice(using: assembly)
+                if persistence.currentHerdSelection.currentHerdID != nil {
+                    do {
+                        try await HerdImportReadiness.validateHomeReadiness(persistence)
+                    } catch {
+                        persistence.currentHerdSelection.deferCurrentHerdUntilImportReady()
+                    }
+                }
+                storageMode = .cloudKitPaused
+            } else {
             #if YAHERD_ICLOUD_PRODUCTION
             if iCloudPreference.isEnabled {
                 persistence = try await openMirroredStores(
@@ -240,6 +258,7 @@ struct yaHerdApp: App {
             )
             storageMode = .local
             #endif
+            }
             return .ready(Self.makeRuntime(
                 persistence: persistence,
                 storageMode: storageMode
@@ -346,7 +365,8 @@ struct yaHerdApp: App {
         NSLog("yaHerd active storage mode: %@", storageMode.displayName)
         #endif
         let validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)?
-        if storageMode == .cloudKitDevelopment || storageMode == .cloudKitProduction {
+        if storageMode == .cloudKitDevelopment || storageMode == .cloudKitProduction ||
+            storageMode == .cloudKitPaused {
             validateReadiness = { herd in
                 // Probe the exact selected root without changing live selection.
                 try await HerdImportReadiness.validateHomeReadiness(

@@ -402,6 +402,12 @@ final class CoreDataPersistenceAssembly {
         )
     }
 
+    static func loadPausedCloudKit(storeURL: URL) async throws -> CoreDataPersistenceAssembly {
+        CoreDataPersistenceAssembly(
+            persistence: try await CoreDataPersistentContainer.loadPausedCloudKit(storeURL: storeURL)
+        )
+    }
+
     static func inMemory() async throws -> CoreDataPersistenceAssembly {
         CoreDataPersistenceAssembly(persistence: try await CoreDataPersistentContainer.inMemory())
     }
