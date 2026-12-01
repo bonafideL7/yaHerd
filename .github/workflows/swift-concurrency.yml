@@ -105,9 +105,9 @@ jobs:
           set -euo pipefail
           bash Scripts/verify-concurrency.sh
 
-      # The Debug build above compiles the app. Compile the additional
-      # development-only CloudKit path when relevant files changed.
-      - name: Detect iCloud Development build scope
+      # Standard Debug now compiles the development CloudKit path. Verify
+      # the distinct production path whenever relevant files change.
+      - name: Detect production iCloud build scope
         if: ${{ github.event_name == 'pull_request' }}
         id: icloud_scope
         shell: bash
@@ -119,29 +119,11 @@ jobs:
           changed_files="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
           if grep -Eq '^(yaHerd\.xcodeproj/|yaHerd/[^/]+\.entitlements$|yaHerd/yaHerdApp\.swift$|yaHerd/App/|yaHerd/Data/(CoreData/|Persistence/|Repositories/CoreData/)|\.github/workflows/swift-concurrency\.yml$)' <<< "$changed_files"; then
             echo 'required=true' >> "$GITHUB_OUTPUT"
-            echo 'iCloud Development compilation required for affected source or settings.'
+            echo 'Production iCloud Release compilation required for affected source or settings.'
           else
             echo 'required=false' >> "$GITHUB_OUTPUT"
-            echo 'Dedicated iCloud Development compilation not needed; Debug simulator build still runs.'
+            echo 'Additional Release compilation not needed; Debug simulator build still runs.'
           fi
-
-      - name: Build dedicated iCloud Development configuration
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_concurrency) || (github.event_name == 'pull_request' && steps.icloud_scope.outputs.required == 'true') }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Compile the selected CloudKit-only code path. Signed-in iCloud
-          # synchronization requires a separate local/device validation.
-          # Hosted Apple Silicon CI needs only the arm64 simulator slice.
-          xcodebuild \
-            -project yaHerd.xcodeproj \
-            -scheme "yaHerd iCloud Development" \
-            -configuration iCloudDevelopment \
-            -destination "generic/platform=iOS Simulator" \
-            -derivedDataPath "$GITHUB_WORKSPACE/.build/ConcurrencyDerivedData" \
-            ARCHS=arm64 \
-            CODE_SIGNING_ALLOWED=NO \
-            build
 
       - name: Build production iCloud Release configuration
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_concurrency) || (github.event_name == 'pull_request' && steps.icloud_scope.outputs.required == 'true') }}
