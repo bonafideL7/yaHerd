@@ -2244,9 +2244,11 @@ actor CoreDataReadModelActor:
         )
         corruptCheckRequest.predicate = NSPredicate(
             format: """
+            (herd == %@ AND session == nil) OR
             (herd == %@ AND session.herd != %@) OR
             (session.herd == %@ AND herd != %@)
             """,
+            herd,
             herd,
             herd,
             herd,
@@ -2264,11 +2266,14 @@ actor CoreDataReadModelActor:
                     actualHerdID: check.herd.id
                 )
             }
+            guard let session = check.session else {
+                throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: check.id)
+            }
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckSession.coreDataEntityName,
-                id: check.session.id,
+                id: session.id,
                 expectedHerdID: herdID,
-                actualHerdID: check.session.herd.id
+                actualHerdID: session.herd.id
             )
         }
 
@@ -2334,12 +2339,15 @@ actor CoreDataReadModelActor:
                         actualHerdID: check.herd.id
                     )
                 }
-                guard check.session.objectID == session.objectID else {
+                guard let linkedSession = check.session else {
+                    throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: check.id)
+                }
+                guard linkedSession.objectID == session.objectID else {
                     throw CoreDataReadModelError.invalidSessionRelationship(
                         entity: CDFieldCheckAnimalCheck.coreDataEntityName,
                         id: check.id,
                         expectedSessionID: session.id,
-                        actualSessionID: check.session.id
+                        actualSessionID: linkedSession.id
                     )
                 }
             }
@@ -2381,6 +2389,9 @@ actor CoreDataReadModelActor:
         expectedSession: CDFieldCheckSession? = nil,
         herdID: UUID
     ) throws {
+        guard let session = finding.session else {
+            throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: finding.id)
+        }
         guard finding.herd.id == herdID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckFinding.coreDataEntityName,
@@ -2389,21 +2400,21 @@ actor CoreDataReadModelActor:
                 actualHerdID: finding.herd.id
             )
         }
-        guard finding.session.herd.id == herdID else {
+        guard session.herd.id == herdID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckSession.coreDataEntityName,
-                id: finding.session.id,
+                id: session.id,
                 expectedHerdID: herdID,
-                actualHerdID: finding.session.herd.id
+                actualHerdID: session.herd.id
             )
         }
         if let expectedSession,
-           finding.session.objectID != expectedSession.objectID {
+           session.objectID != expectedSession.objectID {
             throw CoreDataReadModelError.invalidSessionRelationship(
                 entity: CDFieldCheckFinding.coreDataEntityName,
                 id: finding.id,
                 expectedSessionID: expectedSession.id,
-                actualSessionID: finding.session.id
+                actualSessionID: session.id
             )
         }
     }

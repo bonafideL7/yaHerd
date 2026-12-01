@@ -251,7 +251,7 @@
         <attribute name="missingConfirmedAt" optional="YES" attributeType="Date"/>
         <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckAnimalChecks" inverseEntity="Herd"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="fieldCheckAnimalChecks" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="animalChecks" inverseEntity="FieldCheckSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="animalChecks" inverseEntity="FieldCheckSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
@@ -270,7 +270,7 @@
         <attribute name="pastureNameSnapshot" optional="NO" attributeType="String"/>
         <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckFindings" inverseEntity="Herd"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="fieldCheckFindings" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="findings" inverseEntity="FieldCheckSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="findings" inverseEntity="FieldCheckSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
@@ -334,7 +334,7 @@
         <relationship name="collectedFromPasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="workingCollectedQueueItems" inverseEntity="Pasture"/>
         <relationship name="destinationPasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="workingDestinationQueueItems" inverseEntity="Pasture"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="workingQueueItems" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="queueItems" inverseEntity="WorkingSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="queueItems" inverseEntity="WorkingSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
@@ -351,7 +351,7 @@
         <attribute name="animalIDSnapshot" optional="NO" attributeType="UUID"/>
         <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingTreatmentRecords" inverseEntity="Herd"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="workingTreatmentRecords" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="treatmentRecords" inverseEntity="WorkingSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="treatmentRecords" inverseEntity="WorkingSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>

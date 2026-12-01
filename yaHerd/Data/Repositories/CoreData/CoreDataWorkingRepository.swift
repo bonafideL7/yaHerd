@@ -2,6 +2,8 @@
 import Foundation
 
 enum CoreDataWorkingRepositoryError: Error, Equatable {
+    case missingTreatmentSession(recordID: UUID)
+    case missingQueueSession(queueItemID: UUID)
     case invalidHerdOwnership(
         relationship: String,
         expectedHerdID: UUID,
@@ -415,6 +417,10 @@ final class CoreDataWorkingRepository:
                 throw WorkingRepositoryError.sessionNotFound
             }
 
+            // An imported queue row can temporarily lack its session link and
+            // therefore disappear from session.queueItems. Reject deletion
+            // before restoring animals or deleting session-owned history.
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
             try Self.validateSessionGraph(
                 session,
                 herdID: herd.id
@@ -879,19 +885,27 @@ final class CoreDataWorkingRepository:
             entityName: CDWorkingQueueItem.coreDataEntityName
         )
         queueRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        let queueItems = try context.fetch(queueRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            context.fetch(queueRequest),
+            queueItems,
             herdID: herd.id
         )
+        for item in queueItems where item.session == nil {
+            throw CoreDataWorkingRepositoryError.missingQueueSession(queueItemID: item.id)
+        }
 
         let treatmentRequest = NSFetchRequest<CDWorkingTreatmentRecord>(
             entityName: CDWorkingTreatmentRecord.coreDataEntityName
         )
         treatmentRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        let treatmentRecords = try context.fetch(treatmentRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            context.fetch(treatmentRequest),
+            treatmentRecords,
             herdID: herd.id
         )
+        for record in treatmentRecords where record.session == nil {
+            throw CoreDataWorkingRepositoryError.missingTreatmentSession(recordID: record.id)
+        }
 
         // Health and pregnancy checks also belong to the Animal aggregate.
         // Validate their complete Herd scope, including standalone records,
@@ -1006,18 +1020,21 @@ final class CoreDataWorkingRepository:
                 expectedHerdID: herdID,
                 actualHerdID: record.herd.id
             )
-            guard record.session.herd.id == herdID else {
+            guard let owningSession = record.session else {
+                throw CoreDataWorkingRepositoryError.missingTreatmentSession(recordID: record.id)
+            }
+            guard owningSession.herd.id == herdID else {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "WorkingTreatmentRecord.session",
                     expectedHerdID: herdID,
-                    actualHerdID: record.session.herd.id
+                    actualHerdID: owningSession.herd.id
                 )
             }
-            guard record.session.objectID == session.objectID else {
+            guard owningSession.objectID == session.objectID else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "WorkingTreatmentRecord.session",
                     expectedSessionID: session.id,
-                    actualSessionID: record.session.id
+                    actualSessionID: owningSession.id
                 )
             }
             if let animal = record.animal {
@@ -1219,18 +1236,21 @@ private extension CoreDataWorkingRepository {
         session: CDWorkingSession,
         herdID: UUID
     ) throws {
-        guard queueItem.session.herd.id == herdID else {
+        guard let owningSession = queueItem.session else {
+            throw CoreDataWorkingRepositoryError.missingQueueSession(queueItemID: queueItem.id)
+        }
+        guard owningSession.herd.id == herdID else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.session",
                 expectedHerdID: herdID,
-                actualHerdID: queueItem.session.herd.id
+                actualHerdID: owningSession.herd.id
             )
         }
-        guard queueItem.session.objectID == session.objectID else {
+        guard owningSession.objectID == session.objectID else {
             throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                 relationship: "WorkingQueueItem.session",
                 expectedSessionID: session.id,
-                actualSessionID: queueItem.session.id
+                actualSessionID: owningSession.id
             )
         }
     }
