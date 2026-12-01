@@ -34,7 +34,7 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
         case .unboundMirroredStore:
             "Existing mirrored store files have no verified account binding. They have been left untouched. For development, use a known local-only backup or a clean installation instead of adopting these caches."
         case .adoptionRequired:
-            "An existing private store has no verified account binding. Only proceed if it contains your original local-only Herd data and you intend to synchronize it with your currently signed-in Apple Account."
+            "An existing private store has no verified account binding or authorization to synchronize local data. Existing store files have not been replaced."
         case .bindingUnavailable:
             "The local account binding could not be read or saved. Existing files have not been replaced."
         case .mirroredStoreRequiresCloudKit:
