@@ -259,6 +259,9 @@ enum CoreDataHerdSharingError: LocalizedError, Equatable, Sendable {
     case publicShareUnsupported
     case invalidRecipient
     case unsafeParticipant
+    case sharingNetworkUnavailable
+    case sharingPermissionDenied
+    case sharingConflict
 
     var errorDescription: String? {
         switch self {
@@ -275,6 +278,9 @@ enum CoreDataHerdSharingError: LocalizedError, Equatable, Sendable {
         case .publicShareUnsupported: "This Herd has public sharing enabled. Invitation-only sharing cannot safely open it."
         case .invalidRecipient: "Enter another person's Apple Account email address."
         case .unsafeParticipant: "Remove existing participants with unrestricted or unidentified access before inviting anyone else."
+        case .sharingNetworkUnavailable: "iCloud sharing is temporarily unavailable. Check your connection and try again."
+        case .sharingPermissionDenied: "iCloud denied this sharing operation. Check your account and ownership."
+        case .sharingConflict: "Sharing changed on another device. Reopen sharing before trying again."
         }
     }
 }
@@ -1483,6 +1489,15 @@ final class CoreDataPersistentContainer {
         guard let importResults else { throw CoreDataHerdSharingError.notConfigured }
         guard let share = try mirrored.fetchShares(matching: [id])[id] else {
             if case .load = action {
+                // The cached absence of a share is conclusive only after the
+                // private store's initial import. Do not claim an empty roster
+                // while an existing share may still be arriving.
+                guard let identifier = store.identifier,
+                      let activity = importResults.activity(for: [identifier])[identifier],
+                      activity.setup?.state == .complete,
+                      activity.importing?.state == .complete else {
+                    throw CoreDataHerdSharingError.awaitingPrivateImport
+                }
                 completion(.success(.empty))
                 return
             }
@@ -1503,7 +1518,23 @@ final class CoreDataPersistentContainer {
             ReliabilityLog.persistence.error(
                 "operation=owner-sharing domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
             )
-            completion(.failure(CoreDataHerdSharingError.operationFailed))
+            if failure.domain == CKError.errorDomain,
+               let code = CKError.Code(rawValue: failure.code) {
+                switch code {
+                case .notAuthenticated:
+                    completion(.failure(HerdRepositoryError.accountUnavailable))
+                case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited, .zoneBusy:
+                    completion(.failure(CoreDataHerdSharingError.sharingNetworkUnavailable))
+                case .permissionFailure:
+                    completion(.failure(CoreDataHerdSharingError.sharingPermissionDenied))
+                case .serverRecordChanged:
+                    completion(.failure(CoreDataHerdSharingError.sharingConflict))
+                default:
+                    completion(.failure(CoreDataHerdSharingError.operationFailed))
+                }
+            } else {
+                completion(.failure(CoreDataHerdSharingError.operationFailed))
+            }
         }
         let fetchAndApply: @Sendable (CKShare.Participant?) -> Void = { recipient in
             guard isAuthorized() else {
@@ -1531,7 +1562,7 @@ final class CoreDataPersistentContainer {
                     return
                 case .invite:
                     guard let recipient, !recipient.isEqual(owner),
-                          recipient.userIdentity.userRecordID != nil else {
+                          Self.hasNamedSharingIdentity(recipient) else {
                         completion(.failure(CoreDataHerdSharingError.invalidRecipient))
                         return
                     }
@@ -1592,8 +1623,15 @@ final class CoreDataPersistentContainer {
         }
     }
 
+    private static func hasNamedSharingIdentity(_ participant: CKShare.Participant) -> Bool {
+        // CloudKit can vet a specified email at acceptance even if the
+        // recipient does not yet have a resolved user record ID.
+        participant.userIdentity.userRecordID != nil ||
+            participant.userIdentity.lookupInfo?.emailAddress?.isEmpty == false
+    }
+
     private static func hasUnsafeSharingRole(_ participant: CKShare.Participant) -> Bool {
-        participant.role != .privateUser || participant.userIdentity.userRecordID == nil
+        participant.role != .privateUser || !hasNamedSharingIdentity(participant)
     }
 
     private static func ownerRoster(_ share: CKShare) -> HerdSharingRoster {
@@ -1617,7 +1655,7 @@ final class CoreDataPersistentContainer {
             }
             return HerdSharingRoster.Participant(
                 id: guest.participantID, name: displayName, status: status,
-                hasRestrictedRole: unsafe
+                requiresReview: unsafe, isPending: guest.acceptanceStatus == .pending
             )
         }
         let canCopy = !guests.contains(where: hasUnsafeSharingRole) &&

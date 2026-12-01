@@ -1,6 +1,5 @@
 import Observation
 import SwiftUI
-import UIKit
 
 @MainActor
 protocol PersistenceAssembly {

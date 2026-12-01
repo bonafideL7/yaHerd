@@ -15,7 +15,7 @@ struct HerdSummary: Identifiable, Equatable, Sendable {
 }
 
 /// Last locally available share information, not a live server authorization.
-/// No participant identities, invitation URLs or transport objects leave persistence.
+/// Inventory metadata contains no participant identities or invitation URLs.
 enum HerdSharingMetadata: Equatable, Sendable {
     enum Access: Equatable, Sendable {
         case owner
@@ -49,7 +49,8 @@ struct HerdSharingRoster: Sendable {
         let id: String
         let name: String
         let status: String
-        let hasRestrictedRole: Bool
+        let requiresReview: Bool
+        let isPending: Bool
     }
 
     let participants: [Participant]
