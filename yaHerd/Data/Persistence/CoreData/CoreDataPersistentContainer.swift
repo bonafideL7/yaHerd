@@ -257,6 +257,8 @@ enum CoreDataHerdSharingError: LocalizedError, Equatable, Sendable {
     case incompleteMembership
     case operationFailed
     case publicShareUnsupported
+    case invalidRecipient
+    case unsafeParticipant
 
     var errorDescription: String? {
         switch self {
@@ -271,6 +273,8 @@ enum CoreDataHerdSharingError: LocalizedError, Equatable, Sendable {
         case .incompleteMembership: "The complete share membership is not yet available. Check iCloud activity and try again."
         case .operationFailed: "iCloud could not prepare the Herd share. Check iCloud activity and try again."
         case .publicShareUnsupported: "This Herd has public sharing enabled. Invitation-only sharing cannot safely open it."
+        case .invalidRecipient: "Enter another person's Apple Account email address."
+        case .unsafeParticipant: "Remove existing participants with unrestricted or unidentified access before inviting anyone else."
         }
     }
 }
@@ -1464,90 +1468,161 @@ final class CoreDataPersistentContainer {
 
     /// Withdraw every guest's access without deleting the owner's share zone.
     /// Keeping the private zone and its object identities intact is intentional.
-    func stopOwnedSharing(
+    /// Fetch the current server roster for each operation. Never present an
+    /// anonymous invitation or grant administrator privileges. The owner
+    /// may remove participants without deleting the underlying share zone.
+    func manageOwnedSharing(
         rootIdentity: URL,
-        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+        action: HerdSharingAction,
+        completion: @escaping @Sendable (Result<HerdSharingRoster, Error>) -> Void
     ) throws {
         guard let id = container.persistentStoreCoordinator.managedObjectID(forURIRepresentation: rootIdentity),
               id.entity.name == CDHerd.coreDataEntityName,
-              let store = id.persistentStore else {
-            throw HerdRepositoryError.missingHerd
-        }
+              let store = id.persistentStore else { throw HerdRepositoryError.missingHerd }
         let mirrored = try ownedSharingContainer(for: id)
-        guard let share = try mirrored.fetchShares(matching: [id])[id],
-              share.currentUserParticipant?.role == .owner,
-              share.currentUserParticipant?.acceptanceStatus == .accepted,
-              share.publicPermission == .none else {
+        guard let importResults else { throw CoreDataHerdSharingError.notConfigured }
+        guard let share = try mirrored.fetchShares(matching: [id])[id] else {
+            if case .load = action {
+                completion(.success(.empty))
+                return
+            }
+            throw CoreDataHerdSharingError.incompleteMembership
+        }
+        guard share.currentUserParticipant?.role == .owner,
+              share.currentUserParticipant?.acceptanceStatus == .accepted else {
             throw CoreDataHerdSharingError.notOwned
         }
-        // Read the current server roster before changing it. Do not overwrite
-        // participants added by another device using an old cached share.
-        guard let importResults else { throw CoreDataHerdSharingError.notConfigured }
-        let database = CKContainer(identifier: Self.cloudKitContainerIdentifier).privateCloudDatabase
-        database.fetch(withRecordID: share.recordID) { record, error in
-            if let error {
-                completion(.failure(HerdInvitationError.classify(error)))
+        let cloud = CKContainer(identifier: Self.cloudKitContainerIdentifier)
+        let database = cloud.privateCloudDatabase
+        let isAuthorized: @Sendable () -> Bool = {
+            !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess &&
+                mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store })
+        }
+        let fail: @Sendable (Error) -> Void = { error in
+            let failure = error as NSError
+            ReliabilityLog.persistence.error(
+                "operation=owner-sharing domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
+            )
+            completion(.failure(CoreDataHerdSharingError.operationFailed))
+        }
+        let fetchAndApply: @Sendable (CKShare.Participant?) -> Void = { recipient in
+            guard isAuthorized() else {
+                completion(.failure(HerdRepositoryError.accountUnavailable))
                 return
             }
-            guard let current = record as? CKShare,
-                  current.currentUserParticipant?.role == .owner,
-                  current.currentUserParticipant?.acceptanceStatus == .accepted,
-                  !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess,
-                  mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store }) else {
-                completion(.failure(CoreDataHerdSharingError.notOwned))
-                return
-            }
-            current.publicPermission = .none
-            for participant in current.participants where participant.role != .owner {
-                current.removeParticipant(participant)
-            }
-            mirrored.persistUpdatedShare(current, in: store) { _, error in
-                if let error {
-                    completion(.failure(HerdInvitationError.classify(error)))
-                } else {
-                    completion(.success(()))
+            database.fetch(withRecordID: share.recordID) { record, error in
+                if let error { fail(error); return }
+                guard isAuthorized(), let current = record as? CKShare,
+                      let owner = current.currentUserParticipant,
+                      owner.role == .owner, owner.acceptanceStatus == .accepted else {
+                    completion(.failure(CoreDataHerdSharingError.notOwned))
+                    return
+                }
+                // A public share needs explicit owner remediation, not an
+                // implicit permission change while reading or inviting.
+                guard current.publicPermission == .none else {
+                    completion(.failure(CoreDataHerdSharingError.publicShareUnsupported))
+                    return
+                }
+                let guests = current.participants.filter { $0.role != .owner && $0.acceptanceStatus != .removed }
+                switch action {
+                case .load:
+                    completion(.success(Self.ownerRoster(current)))
+                    return
+                case .invite:
+                    guard let recipient, !recipient.isEqual(owner),
+                          recipient.userIdentity.userRecordID != nil else {
+                        completion(.failure(CoreDataHerdSharingError.invalidRecipient))
+                        return
+                    }
+                    guard !guests.contains(where: Self.hasUnsafeSharingRole) else {
+                        completion(.failure(CoreDataHerdSharingError.unsafeParticipant))
+                        return
+                    }
+                    recipient.role = .privateUser
+                    recipient.permission = .readWrite
+                    // Reinviting the same identity is idempotent.
+                    current.addParticipant(recipient)
+                case .remove(let participantID):
+                    guard let guest = guests.first(where: { $0.participantID == participantID }) else {
+                        completion(.success(Self.ownerRoster(current)))
+                        return
+                    }
+                    current.removeParticipant(guest)
+                case .removeAll:
+                    for guest in guests { current.removeParticipant(guest) }
+                }
+                guard isAuthorized() else {
+                    completion(.failure(HerdRepositoryError.accountUnavailable))
+                    return
+                }
+                // Core Data owns the mirrored share cache and exports updates.
+                // Wait for the export before exposing an invitation URL.
+                mirrored.persistUpdatedShare(current, in: store) { _, error in
+                    if let error { fail(error); return }
+                    guard isAuthorized() else {
+                        completion(.failure(HerdRepositoryError.accountUnavailable))
+                        return
+                    }
+                    database.fetch(withRecordID: current.recordID) { record, error in
+                        if let error { fail(error); return }
+                        guard isAuthorized(), let saved = record as? CKShare,
+                              saved.publicPermission == .none,
+                              saved.currentUserParticipant?.role == .owner,
+                              saved.currentUserParticipant?.acceptanceStatus == .accepted else {
+                            completion(.failure(CoreDataHerdSharingError.notOwned))
+                            return
+                        }
+                        completion(.success(Self.ownerRoster(saved)))
+                    }
                 }
             }
         }
+        if case .invite(let email) = action {
+            cloud.fetchShareParticipant(withEmailAddress: email) { participant, error in
+                if let error { fail(error); return }
+                guard let participant else {
+                    completion(.failure(CoreDataHerdSharingError.invalidRecipient))
+                    return
+                }
+                fetchAndApply(participant)
+            }
+        } else {
+            fetchAndApply(nil)
+        }
     }
 
-    /// Resolve the native share under the persistence lock, then create UIKit
-    /// objects outside the lock on the main actor. The closure retains only
-    /// the framework objects required by this presentation, not this wrapper.
-    func makeOwnedSharingPresentation(
-        rootIdentity: URL,
-        onChange: @escaping @MainActor @Sendable () -> Void,
-        onFailure: @escaping @MainActor @Sendable () -> Void
-    ) throws -> @MainActor @Sendable () -> UIViewController {
-        guard let rootID = container.persistentStoreCoordinator.managedObjectID(forURIRepresentation: rootIdentity) else {
-            throw HerdRepositoryError.missingHerd
-        }
-        let mirrored = try ownedSharingContainer(for: rootID)
-        guard let share = try mirrored.fetchShares(matching: [rootID])[rootID],
-              share.currentUserParticipant?.role == .owner,
-              share.currentUserParticipant?.acceptanceStatus == .accepted,
-              let store = rootID.persistentStore,
-              let importResults else {
-            throw CoreDataHerdSharingError.notOwned
-        }
-        // Never expose a public share through the invitation-only workflow.
-        // Changing an existing public share would revoke access without consent.
-        guard share.publicPermission == .none else {
-            throw CoreDataHerdSharingError.publicShareUnsupported
-        }
-        return { @MainActor in
-            let controller = UICloudSharingController(
-                share: share,
-                container: CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
+    private static func hasUnsafeSharingRole(_ participant: CKShare.Participant) -> Bool {
+        participant.role != .privateUser || participant.userIdentity.userRecordID == nil
+    }
+
+    private static func ownerRoster(_ share: CKShare) -> HerdSharingRoster {
+        let guests = share.participants.filter { $0.role != .owner && $0.acceptanceStatus != .removed }
+        let participants = guests.enumerated().map { index, guest in
+            let name = guest.userIdentity.nameComponents.map {
+                PersonNameComponentsFormatter.localizedString(from: $0, style: .default)
+            }
+            let displayName = guest.userIdentity.lookupInfo?.emailAddress ??
+                name.flatMap { $0.isEmpty ? nil : $0 } ?? "Participant \(index + 1)"
+            let unsafe = hasUnsafeSharingRole(guest)
+            let status: String
+            if unsafe {
+                status = "Unverified or delegated access"
+            } else if guest.acceptanceStatus == .pending {
+                status = "Invitation pending"
+            } else if guest.acceptanceStatus == .accepted {
+                status = guest.permission == .readWrite ? "Can edit records" : "Read-only access"
+            } else {
+                status = "Access unknown"
+            }
+            return HerdSharingRoster.Participant(
+                id: guest.participantID, name: displayName, status: status,
+                hasRestrictedRole: unsafe
             )
-            controller.availablePermissions = [.allowPrivate, .allowReadWrite]
-            let delegate = OwnedSharingDelegate(
-                mirrored: mirrored, store: store, importResults: importResults,
-                onChange: onChange, onFailure: onFailure
-            )
-            controller.delegate = delegate
-            return OwnedSharingHost(controller: controller, sharingDelegate: delegate)
         }
+        let canCopy = !guests.contains(where: hasUnsafeSharingRole) &&
+            guests.contains { $0.acceptanceStatus == .pending }
+        return HerdSharingRoster(participants: participants, invitationURL: canCopy ? share.url : nil)
     }
 
     /// Resolve permissions for an exact persisted object, never from a UI
@@ -1766,105 +1841,6 @@ final class CoreDataPersistentContainer {
             throw CoreDataPersistenceError.modelNotFound(name: modelName)
         }
         return model
-    }
-}
-
-/// Native sharing is the only UI that receives a transport object. The
-/// surrounding SwiftUI feature owns presentation and dismissal, not shares.
-@MainActor
-private final class OwnedSharingHost: UIViewController {
-    private let controller: UICloudSharingController
-    private let sharingDelegate: OwnedSharingDelegate
-
-    init(controller: UICloudSharingController, sharingDelegate: OwnedSharingDelegate) {
-        self.controller = controller
-        self.sharingDelegate = sharingDelegate
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        addChild(controller)
-        controller.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(controller.view)
-        NSLayoutConstraint.activate([
-            controller.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            controller.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            controller.view.topAnchor.constraint(equalTo: view.topAnchor),
-            controller.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        controller.didMove(toParent: self)
-    }
-}
-
-@MainActor
-private final class OwnedSharingDelegate: NSObject, UICloudSharingControllerDelegate {
-    private let mirrored: NSPersistentCloudKitContainer
-    private let store: NSPersistentStore
-    private let importResults: HerdImportResults
-    private let onChange: @MainActor @Sendable () -> Void
-    private let onFailure: @MainActor @Sendable () -> Void
-
-    init(
-        mirrored: NSPersistentCloudKitContainer,
-        store: NSPersistentStore,
-        importResults: HerdImportResults,
-        onChange: @escaping @MainActor @Sendable () -> Void,
-        onFailure: @escaping @MainActor @Sendable () -> Void
-    ) {
-        self.mirrored = mirrored
-        self.store = store
-        self.importResults = importResults
-        self.onChange = onChange
-        self.onFailure = onFailure
-    }
-
-    func itemTitle(for csc: UICloudSharingController) -> String? { "Herd" }
-
-    func cloudSharingController(_ csc: UICloudSharingController, failedToSaveShareWithError error: Error) {
-        let failure = error as NSError
-        ReliabilityLog.persistence.error(
-            "operation=share-ui-save domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-        )
-        onFailure()
-    }
-
-    func cloudSharingControllerDidSaveShare(_ csc: UICloudSharingController) {
-        guard let share = csc.share, share.publicPermission == .none,
-              share.currentUserParticipant?.role == .owner,
-              !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess,
-              mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store }) else {
-            onFailure()
-            return
-        }
-        // Retain the result handlers until export completes, independently
-        // of the lifetime of the sheet or its weak UIKit delegate.
-        let onChange = self.onChange
-        let onFailure = self.onFailure
-        mirrored.persistUpdatedShare(share, in: store) { _, error in
-            let failed = error != nil
-            if let error {
-                let failure = error as NSError
-                ReliabilityLog.persistence.error(
-                    "operation=share-ui-persist domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-                )
-            }
-            Task { @MainActor in
-                if failed { onFailure() } else { onChange() }
-            }
-        }
-    }
-
-    func cloudSharingControllerDidStopSharing(_ csc: UICloudSharingController) {
-        // Native stop may already have removed the server share. Never purge
-        // the owner's zone as a follow-up: that would delete the Herd graph.
-        // Refresh inventory and surface the uncertain cache state rather than
-        // claiming that a native stop safely preserved every record.
-        onChange()
-        onFailure()
     }
 }
 

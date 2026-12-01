@@ -31,10 +31,38 @@ enum HerdSharingMetadata: Equatable, Sendable {
     case unavailable
     case shared(access: Access, acceptedParticipants: Int?, pendingInvitations: Int?)
 
+    /// An existing share zone does not mean anyone has been invited.
+    var hasParticipantAccess: Bool {
+        guard case let .shared(.owner, accepted?, pending?) = self else { return false }
+        return accepted > 0 || pending > 0
+    }
+
     var access: Access? {
         guard case let .shared(access, _, _) = self else { return nil }
         return access
     }
+}
+
+/// Transient owner-only roster; never stored in preferences or logged.
+struct HerdSharingRoster: Sendable {
+    struct Participant: Identifiable, Sendable {
+        let id: String
+        let name: String
+        let status: String
+        let hasRestrictedRole: Bool
+    }
+
+    let participants: [Participant]
+    let invitationURL: URL?
+
+    static let empty = Self(participants: [], invitationURL: nil)
+}
+
+enum HerdSharingAction: Sendable {
+    case load
+    case invite(email: String)
+    case remove(participantID: String)
+    case removeAll
 }
 
 /// A complete local Herd root available in an owned or joined persistent store.

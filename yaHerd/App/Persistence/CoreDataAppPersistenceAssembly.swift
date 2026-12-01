@@ -138,25 +138,26 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         return result
     }
 
-    func prepareSharingInterface(
-        onChange: @escaping @MainActor @Sendable () -> Void,
-        onFailure: @escaping @MainActor @Sendable () -> Void
-    ) async throws -> UIViewController {
+    func manageSelectedHerdSharing(
+        expectedRoot: URL, action: HerdSharingAction
+    ) async throws -> HerdSharingRoster {
         let snapshot = selection.snapshot
-        guard let rootIdentity = snapshot.rootIdentity else {
-            throw HerdRepositoryError.missingHerd
-        }
-        let result = try await prepareSelectedHerdShare()
-        guard selection.snapshot == snapshot else {
+        guard snapshot.rootIdentity == expectedRoot else {
             throw CoreDataHerdSharingError.selectionChanged
         }
-        guard case .existing(membership: .complete) = result else {
-            throw CoreDataHerdSharingError.incompleteMembership
+        if case .invite = action {
+            let result = try await prepareSelectedHerdShare()
+            guard case .existing(membership: .complete) = result else {
+                throw CoreDataHerdSharingError.incompleteMembership
+            }
         }
         try Task.checkCancellation()
-        return try assembly.contextFactory.makeOwnedSharingController(
-            rootIdentity: rootIdentity, onChange: onChange, onFailure: onFailure
+        guard selection.snapshot == snapshot else { throw CoreDataHerdSharingError.selectionChanged }
+        let roster = try await assembly.contextFactory.manageOwnedSharing(
+            rootIdentity: expectedRoot, action: action
         )
+        guard selection.snapshot == snapshot else { throw CoreDataHerdSharingError.selectionChanged }
+        return roster
     }
 
     func acceptHerdInvitation(_ invitation: HerdInvitation) async throws {
@@ -171,7 +172,7 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         guard selection.selectedRootIdentity == expectedRoot else {
             throw CoreDataHerdSharingError.selectionChanged
         }
-        try await assembly.contextFactory.stopOwnedSharing(rootIdentity: expectedRoot)
+        _ = try await manageSelectedHerdSharing(expectedRoot: expectedRoot, action: .removeAll)
     }
 
     func leaveSelectedHerd() async throws {

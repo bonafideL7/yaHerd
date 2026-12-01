@@ -163,20 +163,6 @@ final class CoreDataContextFactory: Sendable {
         return discovered
     }
 
-    @MainActor
-    func makeOwnedSharingController(
-        rootIdentity: URL,
-        onChange: @escaping @MainActor @Sendable () -> Void,
-        onFailure: @escaping @MainActor @Sendable () -> Void
-    ) throws -> UIViewController {
-        let presentation = try persistence.withLock {
-            try $0.makeOwnedSharingPresentation(
-                rootIdentity: rootIdentity, onChange: onChange, onFailure: onFailure
-            )
-        }
-        return presentation()
-    }
-
     func acceptHerdInvitation(_ invitation: HerdInvitation) async throws {
         try validateHerdAccess()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -214,7 +200,10 @@ final class CoreDataContextFactory: Sendable {
         historyWakeups?.requestProcessing()
     }
 
-    func stopOwnedSharing(rootIdentity: URL) async throws {
+    func manageOwnedSharing(
+        rootIdentity: URL, action: HerdSharingAction
+    ) async throws -> HerdSharingRoster {
+        try Task.checkCancellation()
         try validateHerdAccess()
         let reserved = sharePreparationInProgress.withLock { active in
             guard !active else { return false }
@@ -223,16 +212,20 @@ final class CoreDataContextFactory: Sendable {
         }
         guard reserved else { throw CoreDataHerdSharingError.inProgress }
         defer { sharePreparationInProgress.withLock { $0 = false } }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        let roster = try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<HerdSharingRoster, Error>) in
             do {
                 try persistence.withLock {
-                    try $0.stopOwnedSharing(rootIdentity: rootIdentity) { result in
+                    try $0.manageOwnedSharing(rootIdentity: rootIdentity, action: action) { result in
                         continuation.resume(with: result)
                     }
                 }
             } catch { continuation.resume(throwing: error) }
         }
         historyWakeups?.requestProcessing()
+        try validateHerdAccess()
+        try Task.checkCancellation()
+        return roster
     }
 
     var cloudStoreActivity: [String: CloudStoreActivity] {
