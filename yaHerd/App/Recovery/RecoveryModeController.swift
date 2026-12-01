@@ -180,7 +180,7 @@ final class RecoveryModeController: ObservableObject {
       storeURL: storeURL,
       accessMode: .readOnly
     )
-    let context = assembly.contextFactory.makeReadContext()
+    let context = try assembly.contextFactory.makeReadContext()
     return try context.performAndWait {
       try context.count(for: NSFetchRequest<CDHerd>(
         entityName: CDHerd.coreDataEntityName
