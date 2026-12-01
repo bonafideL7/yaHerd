@@ -663,7 +663,6 @@ struct HerdDirectoryView: View {
             ownerSharingSection
             participantSharingSection
             membershipSection
-            storageSection
         }
         .navigationTitle("Herds")
         .sheet(item: Binding(
@@ -1093,13 +1092,6 @@ struct HerdDirectoryView: View {
             } footer: {
                 Text("This checks the selected Herd's local graph and cached record zones, not delivery to another device.")
             }
-        }
-    }
-
-    @ViewBuilder
-    private var storageSection: some View {
-        Section("Storage") {
-            StorageActivityLink()
         }
     }
 
