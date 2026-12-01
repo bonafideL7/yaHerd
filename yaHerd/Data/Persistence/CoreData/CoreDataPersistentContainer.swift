@@ -560,27 +560,27 @@ final class CoreDataPersistentContainer {
     private let pausedAccountResults: HerdImportResults?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
-    private var reloadCompletion: AsyncStream<Bool>.Continuation?
+    private(set) var isRetiring = false
+    private var observersRemoved = false
+    // Accessed only while the factory's persistence mutex is held. Contexts
+    // are weakly tracked so pending work, not retained UI, determines readiness.
+    private let activeContexts = NSHashTable<NSManagedObjectContext>.weakObjects()
 
-    /// A replacement runtime may open stores only after this owner has been
-    /// released by its factory, all feature dependencies and pending operations.
-    func prepareForRuntimeReload() -> AsyncStream<Bool> {
-        // The first result wins: successful store detachment, an error,
-        // or a timeout. The timer retains only the continuation, not this stack.
-        let pair = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let completion = pair.continuation
-        let timeout = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .seconds(15))
-            } catch {
-                return
-            }
-            completion.yield(false)
-            completion.finish()
+    func beginRuntimeReload() {
+        isRetiring = true
+        historyWakeups?.finish()
+    }
+
+    func closeRetiredStoresIfIdle() -> Bool? {
+        guard isRetiring, activeContexts.allObjects.isEmpty else { return nil }
+        removeObservers()
+        do {
+            try Self.detachStores(from: container)
+            return true
+        } catch {
+            ReliabilityLog.persistenceSaveFailure("runtime-store-detach", error: error)
+            return false
         }
-        completion.onTermination = { @Sendable _ in timeout.cancel() }
-        reloadCompletion = completion
-        return pair.stream
     }
 
     var cloudStoreActivity: [String: CloudStoreActivity] {
@@ -610,6 +610,7 @@ final class CoreDataPersistentContainer {
     }
 
     var herdImportState: HerdImportState {
+        if isRetiring { return .accountUnavailable }
         if pausedAccountResults?.importState(for: []) == .accountChanged { return .accountChanged }
         guard let importResults else { return .localOnly }
         return importResults.importState(for: container.persistentStoreCoordinator.persistentStores.map(\.identifier))
@@ -638,6 +639,12 @@ final class CoreDataPersistentContainer {
     }
 
     deinit {
+        removeObservers()
+    }
+
+    private func removeObservers() {
+        guard !observersRemoved else { return }
+        observersRemoved = true
         if let historyObserver {
             NotificationCenter.default.removeObserver(historyObserver)
         }
@@ -647,16 +654,6 @@ final class CoreDataPersistentContainer {
         }
         if let cloudKitEventObserver {
             NotificationCenter.default.removeObserver(cloudKitEventObserver)
-        }
-        if let reloadCompletion {
-            do {
-                try Self.detachStores(from: container)
-                reloadCompletion.yield(true)
-            } catch {
-                ReliabilityLog.persistenceSaveFailure("runtime-store-detach", error: error)
-                reloadCompletion.yield(false)
-            }
-            reloadCompletion.finish()
         }
     }
 
@@ -1018,8 +1015,17 @@ final class CoreDataPersistentContainer {
     }
 
     #if DEBUG
-    /// An explicitly requested development-only operation against disposable
-    /// stores. The user's private and shared SQLite files are never opened.
+    static func developmentSchemaFingerprint() throws -> String {
+        let hashes = try loadModel().entityVersionHashesByName
+        let signature = hashes.keys.sorted().map { name in
+            name + ":" + (hashes[name]?.base64EncodedString() ?? "")
+        }.joined(separator: "|")
+        return Data(SHA256.hash(data: Data((cloudKitContainerIdentifier + "|" + signature).utf8)))
+            .base64EncodedString()
+    }
+
+    /// Development-only validation against disposable stores. Schema writes
+    /// require the explicit initialization command. User stores are untouched.
     static func runDevelopmentSchemaValidation(initialize: Bool) async throws {
         #if YAHERD_ICLOUD_DEVELOPMENT
         let fileManager = FileManager.default
@@ -1192,8 +1198,11 @@ final class CoreDataPersistentContainer {
         container.persistentStoreCoordinator
     }
 
-    func makeBackgroundContext() -> NSManagedObjectContext {
-        container.newBackgroundContext()
+    func makeBackgroundContext() throws -> NSManagedObjectContext {
+        guard !isRetiring else { throw HerdRepositoryError.accountUnavailable }
+        let context = container.newBackgroundContext()
+        activeContexts.add(context)
+        return context
     }
 
     /// Sharing uses the actual configured private store, not the filename or
@@ -1317,6 +1326,9 @@ final class CoreDataPersistentContainer {
     ) throws {
         // Create and use the context inside the persistence boundary. No
         // queue-confined managed objects are imported into the mutex region.
+        guard !isRetiring, !herdImportState.blocksHerdAccess else {
+            throw HerdRepositoryError.accountUnavailable
+        }
         guard let importResults,
               let mirrored = container as? NSPersistentCloudKitContainer else {
             throw CoreDataHerdSharingError.notConfigured
