@@ -282,6 +282,7 @@ private struct StorageActivityView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .accessibilityLabel("Elapsed since operation started")
+                            .accessibilityValue(Text(date, style: .relative))
                     }
                     if outcome.consecutiveFailures > 0 {
                         Text("Consecutive observed failures: \(outcome.consecutiveFailures)")

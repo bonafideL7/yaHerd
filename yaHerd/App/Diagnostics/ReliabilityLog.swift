@@ -17,8 +17,9 @@ enum ReliabilityLog {
     }
 
     nonisolated static func persistenceFailure(_ operation: String, error: Error) {
+        let failure = error as NSError
         persistence.error(
-            "operation=\(operation, privacy: .public) failed error=\(String(describing: error), privacy: .private)"
+            "operation=\(operation, privacy: .public) failed domain=\(failure.domain, privacy: .public) code=\(failure.code) error=\(String(describing: error), privacy: .private)"
         )
     }
 
