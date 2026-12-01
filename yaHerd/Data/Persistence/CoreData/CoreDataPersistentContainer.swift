@@ -626,7 +626,8 @@ final class CoreDataPersistentContainer {
     }
 
     static func defaultStoreURL(
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        separateCloudStore: Bool = false
     ) throws -> URL {
         let applicationSupport = try fileManager.url(
             for: .applicationSupportDirectory,
@@ -634,7 +635,11 @@ final class CoreDataPersistentContainer {
             appropriateFor: nil,
             create: true
         )
-        let directory = applicationSupport.appendingPathComponent("yaHerd", isDirectory: true)
+        // Connecting to existing cloud Herds must not upload the local
+        // default Herd or discard the local-only database.
+        let directory = applicationSupport.appendingPathComponent(
+            separateCloudStore ? "yaHerd-iCloud" : "yaHerd", isDirectory: true
+        )
         try fileManager.createDirectory(
             at: directory,
             withIntermediateDirectories: true

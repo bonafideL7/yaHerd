@@ -129,6 +129,8 @@ private struct StorageActivityLink: View {
 }
 
 private struct StorageActivityView: View {
+    @Environment(ApplicationSettings.self) private var applicationSettings
+    @State private var showsEnableICloud = false
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
     @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
@@ -142,6 +144,17 @@ private struct StorageActivityView: View {
             }
         }
         .navigationTitle("Storage & iCloud")
+        .confirmationDialog("Enable iCloud", isPresented: $showsEnableICloud, titleVisibility: .visible) {
+            Button("Sync This Device’s Herds") {
+                applicationSettings.iCloudStoragePreference = .syncLocalData
+            }
+            Button("Connect to Existing iCloud Herds") {
+                applicationSettings.iCloudStoragePreference = .connectToExisting
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Sync this device’s Herds to upload your local records after account confirmation. Connect to existing iCloud Herds to keep the local database separate and unchanged. Nothing is merged automatically.")
+        }
     }
 
     @ViewBuilder
@@ -246,7 +259,19 @@ private struct StorageActivityView: View {
             }
         } else {
             Section("iCloud") {
-                Text("Synchronization is not enabled for this launch.")
+                if ICloudStoragePreference.isSupportedByBuild {
+                    if applicationSettings.iCloudStoragePreference.isEnabled {
+                        Text("Close and reopen yaHerd to enable iCloud. Until then, records remain local.")
+                        Button("Cancel iCloud Activation") {
+                            applicationSettings.iCloudStoragePreference = .localOnly
+                        }
+                    } else {
+                        Text("Your records are stored on this device. iCloud is optional.")
+                        Button("Enable iCloud…") { showsEnableICloud = true }
+                    }
+                } else {
+                    Text("Synchronization is not available in this build.")
+                }
             }
         }
     }

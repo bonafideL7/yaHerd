@@ -42,12 +42,23 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         selectionPreferences: UserDefaults = .standard
     ) async throws -> CoreDataAppPersistenceAssembly {
         let assembly = try await CoreDataPersistenceAssembly.load(storeURL: storeURL)
+        // Only a successfully opened, non-mirrored single store may use the
+        // original default-Herd bootstrap. Never create one during cloud import.
+        if let ids = try? CoreDataAppHerdBootstrapper.fetchHerdIDs(using: assembly.contextFactory),
+           ids.count <= 1 {
+            let id = try await CoreDataAppHerdBootstrapper.resolveOrCreateCurrentHerdID(assembly: assembly)
+            return resolveHerdForChoice(
+                using: assembly, requestedHerdID: id,
+                rememberRequestedHerd: true, selectionPreferences: selectionPreferences
+            )
+        }
         return resolveHerdForChoice(using: assembly, selectionPreferences: selectionPreferences)
     }
 
     static func resolveHerdForChoice(
         using assembly: CoreDataPersistenceAssembly,
         requestedHerdID: UUID? = nil,
+        rememberRequestedHerd: Bool = false,
         selectionPreferences: UserDefaults = .standard
     ) -> CoreDataAppPersistenceAssembly {
         let selection = AppCurrentHerdSelection(defaults: selectionPreferences)
@@ -56,7 +67,7 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
             let inventory = try repository.fetchHerdInventory()
             if let requestedHerdID {
                 try selection.selectAccessibleHerd(
-                    requestedHerdID, from: inventory.herds, remember: false
+                    requestedHerdID, from: inventory.herds, remember: rememberRequestedHerd
                 )
             } else {
                 // Never auto-pick the first imported root just because other
