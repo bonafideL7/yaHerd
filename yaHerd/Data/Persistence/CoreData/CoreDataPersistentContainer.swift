@@ -163,6 +163,11 @@ enum CloudKitStoreAccountBinding {
         }
         try Task.checkCancellation()
 
+        // An account transition during the asynchronous CloudKit identity
+        // lookup must not authorize a cached store, even before notifications arrive.
+        guard localIdentityDigest() == localIdentity else {
+            throw CloudKitStoreAccessError.accountUnavailable
+        }
         if let existing {
             guard existing.accountDigest == digest else {
                 throw CloudKitStoreAccessError.differentAccount
@@ -186,10 +191,7 @@ enum CloudKitStoreAccountBinding {
         if hasStoreArtifacts(at: privateURL), !allowLocalAdoption {
             throw CloudKitStoreAccessError.adoptionRequired
         }
-        // Never adopt or reassign a store after a transport failure.
-        guard localIdentityDigest() == localIdentity else {
-            throw CloudKitStoreAccessError.accountUnavailable
-        }
+        // The verified identity is unchanged; never bind on transport fallback.
         do {
             try JSONEncoder().encode(Binding(
                 accountDigest: digest, localIdentityDigest: localIdentity,
@@ -1127,7 +1129,9 @@ final class CoreDataPersistentContainer {
         }
         guard let participant = share.currentUserParticipant,
               participant.acceptanceStatus == .accepted,
-              (participant.role == .owner) == (options.databaseScope == .private) else {
+              (options.databaseScope == .private
+                ? participant.role == .owner
+                : participant.role == .privateUser && share.publicPermission == .none) else {
             return .unavailable
         }
         guard shares.values.allSatisfy({ $0.recordID == share.recordID }) else {
@@ -1272,7 +1276,8 @@ final class CoreDataPersistentContainer {
         }
         let metadata = invitation.metadata
         guard metadata.containerIdentifier == Self.cloudKitContainerIdentifier,
-              metadata.participantRole != .owner,
+              metadata.share.publicPermission == .none,
+              metadata.participantRole == .privateUser,
               metadata.participantPermission == .readWrite else { throw HerdInvitationError.invalid }
         // Repeated deliveries use the same native share identity. A previously
         // accepted, locally registered share need not be accepted again.
@@ -1283,8 +1288,9 @@ final class CoreDataPersistentContainer {
         if !wasDeparted, metadata.participantStatus == .accepted,
            cached.contains(where: {
                $0.recordID == metadata.share.recordID &&
+               $0.publicPermission == .none &&
                $0.currentUserParticipant?.acceptanceStatus == .accepted &&
-               $0.currentUserParticipant?.role != .owner &&
+               $0.currentUserParticipant?.role == .privateUser &&
                $0.currentUserParticipant?.permission == .readWrite
            }) {
             completion(.success(()))
@@ -1323,8 +1329,9 @@ final class CoreDataPersistentContainer {
                   mirrored.persistentStoreDescriptions.contains(where: {
                       $0.url == store.url && $0.cloudKitContainerOptions?.databaseScope == .shared
                   }),
+                  share.publicPermission == .none,
                   share.currentUserParticipant?.acceptanceStatus == .accepted,
-                  share.currentUserParticipant?.role != .owner else { return nil }
+                  share.currentUserParticipant?.role == .privateUser else { return nil }
             let identity = HerdInvitation.identity(container: Self.cloudKitContainerIdentifier, record: share.recordID)
             return identities.contains(identity) ? identity : nil
         })
@@ -1509,7 +1516,8 @@ final class CoreDataPersistentContainer {
             guard let share = try? mirrored.fetchShares(matching: [rootID])[rootID],
                   let participant = share.currentUserParticipant else { return .denied() }
             if participant.acceptanceStatus == .removed { return .denied(.revoked) }
-            guard participant.acceptanceStatus == .accepted, participant.role != .owner else { return .denied() }
+            guard share.publicPermission == .none,
+                  participant.acceptanceStatus == .accepted, participant.role == .privateUser else { return .denied() }
             guard participant.permission == .readWrite else { return .denied() }
             role = .participant
             // Both callers verify the child's Herd relationship and store
@@ -1604,12 +1612,14 @@ final class CoreDataPersistentContainer {
             case .accepted:
                 if participant.role == .owner {
                     access = .owner
-                } else {
+                } else if participant.role == .privateUser, share.publicPermission == .none {
                     switch participant.permission {
                     case .readOnly: access = .readOnly
                     case .readWrite: access = .readWrite
                     default: access = .unknown
                     }
+                } else {
+                    access = .unknown
                 }
             default: access = .unknown
             }
