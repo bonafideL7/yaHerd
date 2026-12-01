@@ -62,6 +62,7 @@ protocol PastureCreating {
 protocol PastureUpdating {
     @discardableResult
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot
+    func update(id: UUID, input: PastureInput, expected: PastureInput) throws -> PastureDetailSnapshot
 }
 
 @MainActor
@@ -104,6 +105,7 @@ protocol PastureGroupCreating {
 protocol PastureGroupUpdating {
     @discardableResult
     func updateGroup(id: UUID, input: PastureGroupInput) throws -> PastureGroupDetailSnapshot
+    func updateGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput) throws -> PastureGroupDetailSnapshot
 }
 
 @MainActor
@@ -155,3 +157,21 @@ protocol PastureRepository: PastureListRepository,
                             PastureGroupListRepository,
                             PastureGroupDetailRepository,
                             PastureGroupEditorRepository {}
+
+struct StalePastureEditError: LocalizedError {
+    var errorDescription: String? {
+        "This record changed or was removed. Your draft is retained; reopen the editor before saving."
+    }
+}
+
+extension PastureUpdating {
+    func update(id: UUID, input: PastureInput, expected: PastureInput) throws -> PastureDetailSnapshot {
+        throw StalePastureEditError()
+    }
+}
+
+extension PastureGroupUpdating {
+    func updateGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
+        throw StalePastureEditError()
+    }
+}

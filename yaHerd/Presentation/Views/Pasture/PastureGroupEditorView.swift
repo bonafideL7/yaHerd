@@ -3,10 +3,13 @@ import SwiftUI
 struct PastureGroupEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.pastureFeatureDependencies) private var pastureDependencies
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
     private var repository: any PastureGroupEditorRepository { pastureDependencies.groupEditorRepository }
 
     @State private var model = PastureGroupFormViewModel()
     @State private var hasPreparedForm = false
+    @State private var originatingHerdID: UUID?
+    @State private var originatingSelectionRevision: UInt64?
 
     private let group: PastureGroupDetailSnapshot?
     private let onSave: (() -> Void)?
@@ -64,6 +67,8 @@ struct PastureGroupEditorView: View {
     private func prepareFormIfNeeded() {
         guard !hasPreparedForm else { return }
         hasPreparedForm = true
+        originatingHerdID = herdSelection.currentHerdID
+        originatingSelectionRevision = herdSelection.selectionRevision
         if let group {
             model.populate(from: group)
         }
@@ -71,10 +76,34 @@ struct PastureGroupEditorView: View {
 
     private func save() {
         do {
-            if let group {
-                try model.update(id: group.id, using: repository)
+            guard let originatingHerdID, let originatingSelectionRevision,
+                  herdSelection.currentHerdID == originatingHerdID,
+                  herdSelection.selectionRevision == originatingSelectionRevision else {
+                throw CancellationError()
+            }
+            if let baseline = group {
+                guard let current = try pastureDependencies.groupDetailRepository.fetchPastureGroupDetail(id: baseline.id),
+                      current.name == baseline.name,
+                      current.grazeDays == baseline.grazeDays,
+                      current.restDays == baseline.restDays else {
+                    model.errorMessage = "This group changed or was removed. Your draft is retained; reopen the editor before saving."
+                    return
+                }
+                try model.update(
+                    id: baseline.id,
+                    expected: PastureGroupInput(name: baseline.name, grazeDays: baseline.grazeDays, restDays: baseline.restDays),
+                    using: repository,
+                    expectedHerdID: originatingHerdID,
+                    expectedSelectionRevision: originatingSelectionRevision,
+                    selection: herdSelection
+                )
             } else {
-                try model.create(using: repository)
+                try model.create(
+                    using: repository,
+                    expectedHerdID: originatingHerdID,
+                    expectedSelectionRevision: originatingSelectionRevision,
+                    selection: herdSelection
+                )
             }
             onSave?()
             dismiss()

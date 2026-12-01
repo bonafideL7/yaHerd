@@ -2,12 +2,15 @@
 import Foundation
 
 enum CoreDataAnimalStatusReferenceRepositoryError: LocalizedError, Equatable, Sendable {
-    case invalidBaseStatus(referenceID: UUID, value: String)
+    case invalidBaseStatus(referenceID: UUID, value: String?)
+    case invalidName(referenceID: UUID)
 
     var errorDescription: String? {
         switch self {
         case .invalidBaseStatus:
             return "The animal status reference contains an invalid persisted base-status value."
+        case .invalidName:
+            return "The animal status reference has no valid name."
         }
     }
 }
@@ -44,15 +47,19 @@ final class CoreDataAnimalStatusReferenceRepository: AnimalStatusReferenceReadin
             throw HerdRepositoryError.missingHerd
         }
 
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
 
+            try CoreDataAnimalMutation.validateLinkedStatusReferences(herd: herd, in: context)
+
             let request = NSFetchRequest<CDAnimalStatusReference>(
                 entityName: CDAnimalStatusReference.coreDataEntityName
             )
+            try lookup.scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(format: "herd == %@", herd)
             request.sortDescriptors = [
                 NSSortDescriptor(key: "name", ascending: true),
@@ -60,24 +67,18 @@ final class CoreDataAnimalStatusReferenceRepository: AnimalStatusReferenceReadin
             ]
 
             let references = try context.fetch(request)
-            let grouped = Dictionary(grouping: references, by: \.id)
-            if let duplicate = grouped.first(where: { $0.value.count > 1 }) {
-                throw CoreDataPersistenceError.duplicateApplicationID(
-                    entity: CDAnimalStatusReference.coreDataEntityName,
-                    id: duplicate.key,
-                    herdID: herd.id
-                )
-            }
+            try CoreDataAnimalMutation.validateUniqueApplicationIDs(references, herdID: herd.requiredID())
             return try references.map { reference in
-                guard let baseStatus = AnimalStatus(rawValue: reference.baseStatusRawValue) else {
+                guard let value = reference.baseStatusRawValue,
+                      let baseStatus = AnimalStatus(rawValue: value) else {
                     throw CoreDataAnimalStatusReferenceRepositoryError.invalidBaseStatus(
-                        referenceID: reference.id,
+                        referenceID: (try reference.requiredID()),
                         value: reference.baseStatusRawValue
                     )
                 }
                 return AnimalStatusReferenceOption(
-                    id: reference.id,
-                    name: reference.name,
+                    id: (try reference.requiredID()),
+                    name: try CoreDataAnimalProjection.statusReferenceName(reference),
                     baseStatus: baseStatus
                 )
             }

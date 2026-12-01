@@ -1,12 +1,27 @@
 import SwiftUI
 
+enum FieldCheckFindingSaveError: LocalizedError {
+    case unavailable
+    case failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "This check cannot currently be edited. Your draft has been retained."
+        case .failed(let message): message
+        }
+    }
+}
+
 struct FieldCheckFindingEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     let suggestedTypes: [FieldCheckFindingType]
     let animals: [FieldCheckAnimalCheckSnapshot]
     let finding: FieldCheckFindingSnapshot?
-    let onSave: (FieldCheckFindingInput) -> Void
+    let validateSave: () throws -> Bool
+    let onSave: (FieldCheckFindingInput) async throws -> Void
+    @State private var saveError: String?
+    @State private var isSaving = false
 
     @State private var recordedAt: Date
     @State private var type: FieldCheckFindingType
@@ -21,11 +36,13 @@ struct FieldCheckFindingEditorView: View {
         finding: FieldCheckFindingSnapshot? = nil,
         initialType: FieldCheckFindingType? = nil,
         initialAnimalID: UUID? = nil,
-        onSave: @escaping (FieldCheckFindingInput) -> Void
+        validateSave: @escaping () throws -> Bool = { true },
+        onSave: @escaping (FieldCheckFindingInput) async throws -> Void
     ) {
         self.suggestedTypes = suggestedTypes
         self.animals = animals
         self.finding = finding
+        self.validateSave = validateSave
         self.onSave = onSave
 
         let resolvedType = finding?.type ?? initialType ?? suggestedTypes.first ?? .generalObservation
@@ -67,7 +84,8 @@ struct FieldCheckFindingEditorView: View {
     }
 
     private var canSave: Bool {
-        !requiresLinkedAnimal || selectedAnimalID != nil
+        if selectedAnimalID != nil { return selectedAnimal != nil }
+        return !requiresLinkedAnimal
     }
 
     private var selectedAnimal: FieldCheckAnimalCheckSnapshot? {
@@ -76,7 +94,9 @@ struct FieldCheckFindingEditorView: View {
     }
 
     private var selectedAnimalSummary: String {
-        guard let selectedAnimal else { return "None" }
+        guard let selectedAnimal else {
+            return selectedAnimalID == nil ? "None" : "Animal no longer available"
+        }
 
         let trimmedName = selectedAnimal.animalName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmedName.isEmpty
@@ -120,6 +140,8 @@ struct FieldCheckFindingEditorView: View {
                     .lineLimit(3...5)
             }
         }
+        .disabled(isSaving)
+        .interactiveDismissDisabled(isSaving)
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -127,34 +149,54 @@ struct FieldCheckFindingEditorView: View {
                 ToolbarCancelButton {
                     dismiss()
                 }
+                .disabled(isSaving)
             }
 
             ToolbarItem(placement: .confirmationAction) {
                 ToolbarSaveButton {
-                    onSave(
-                        FieldCheckFindingInput(
-                            recordedAt: recordedAt,
-                            type: type,
-                            severity: severity,
-                            status: status,
-                            note: note,
-                            animalID: selectedAnimalID
-                        )
+                    do {
+                        guard try validateSave() else {
+                            saveError = "This finding or session changed. Your draft is retained; reopen the editor before saving."
+                            return
+                        }
+                    } catch {
+                        saveError = UserVisibleErrorMessage.make(error)
+                        return
+                    }
+                    let input = FieldCheckFindingInput(
+                        recordedAt: recordedAt,
+                        type: type,
+                        severity: severity,
+                        status: status,
+                        note: note,
+                        animalID: selectedAnimalID
                     )
-                    dismiss()
+                    isSaving = true
+                    Task { @MainActor in
+                        defer { isSaving = false }
+                        do {
+                            try await onSave(input)
+                            dismiss()
+                        } catch {
+                            saveError = UserVisibleErrorMessage.make(error)
+                        }
+                    }
                 }
-                .disabled(!canSave)
+                .disabled(!canSave || isSaving)
             }
+        }
+        .alert("Unable to Save Finding", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(saveError ?? "")
         }
         .onChange(of: type) { _, newType in
             severity = FieldCheckFindingRules.defaultSeverity(for: newType)
         }
-        .onChange(of: animals.compactMap(\.animalID)) { _, currentAnimalIDs in
-            guard let selectedAnimalID,
-                  !currentAnimalIDs.contains(selectedAnimalID)
-            else { return }
-            self.selectedAnimalID = nil
-        }
+ 
     }
 
     private var animalLinkSection: some View {

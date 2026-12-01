@@ -9,9 +9,10 @@ import SwiftUI
 
 @main
 struct yaHerdApp: App {
+    @UIApplicationDelegateAdaptor(HerdInvitationAppDelegate.self) private var invitationDelegate
+    @StateObject private var invitations = HerdInvitationInbox.shared
     @State private var bootstrapState: AppBootstrapState = .loading
     @State private var bootstrapStarted = false
-
     private let applicationSettings: ApplicationSettings
 
     init() {
@@ -33,39 +34,152 @@ struct yaHerdApp: App {
 
                 case .storageUnavailable(let message):
                     StartupStorageFailureView(message: message)
+
+                case .accountProtectionBlocked(let error):
+                    AccountProtectionView(error: error) { allowAdoption in
+                        Task { @MainActor in
+                            bootstrapState = .loading
+                            await openApplication(allowLocalAdoption: allowAdoption)
+                        }
+                    }
+
+                case .developmentMirroringBlocked(let message):
+                    ContentUnavailableView {
+                        Label("iCloud Development Unavailable", systemImage: "icloud.slash")
+                    } description: {
+                        Text(message)
+                    }
+
+                #if DEBUG
+                case .developmentSchemaResult(let message):
+                    ContentUnavailableView {
+                        Label("iCloud Schema Validation", systemImage: "icloud")
+                    } description: {
+                        Text(message)
+                    }
+
+                #endif
                 }
             }
             .task {
                 guard !bootstrapStarted else { return }
                 bootstrapStarted = true
-                bootstrapState = await Self.bootstrap()
+                await openApplication(allowLocalAdoption: false)
+            }
+            .alert("Herd Invitation", isPresented: Binding(
+                get: { invitations.message != nil },
+                set: { if !$0 { invitations.message = nil } }
+            )) {
+                Button("OK", role: .cancel) { invitations.message = nil }
+            } message: {
+                Text(invitations.message ?? "")
             }
         }
     }
 
     @MainActor
-    private static func bootstrap() async -> AppBootstrapState {
+    private func openApplication(allowLocalAdoption: Bool) async {
+        bootstrapState = await Self.bootstrap(allowLocalAdoption: allowLocalAdoption)
+        // Install acceptance only after both verified stores are available.
+        if case .ready(let runtime) = bootstrapState,
+           !runtime.dataAccessMode.isRecoveryMode,
+           runtime.persistenceLifetime.storageActivity.cloud != nil,
+           let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly {
+            invitations.install { invitation in
+                try await persistence.acceptHerdInvitation(invitation)
+                runtime.herdDirectory.refresh(reportErrors: false)
+            }
+        } else {
+            invitations.install { _ in throw HerdInvitationError.unavailable }
+        }
+    }
+
+    @MainActor
+    private static func bootstrap(allowLocalAdoption: Bool) async -> AppBootstrapState {
+        #if DEBUG
+        // Only the explicitly named iCloud Development Xcode scheme enables
+        // mirroring. No runtime variables or in-app preferences select a store.
+        #if YAHERD_ICLOUD_DEVELOPMENT
+        let developmentMirroringRequested = true
+        #else
+        let developmentMirroringRequested = false
+        #endif
+        #endif
         do {
             let storeURL = try CoreDataPersistentContainer.defaultStoreURL()
-            let persistence = try await CoreDataAppPersistenceAssembly.load(
+            let persistence: CoreDataAppPersistenceAssembly
+            let storageMode: AppLaunchStorageMode
+            #if YAHERD_ICLOUD_PRODUCTION
+            persistence = try await openMirroredStores(
+                at: storeURL, allowLocalAdoption: allowLocalAdoption
+            )
+            storageMode = .cloudKitProduction
+            #elseif DEBUG
+            // Ordinary Debug remains local-only. Only the signed development
+            // configuration permits schema commands or development mirroring.
+            switch try CloudKitDevelopmentLaunch.resolve(
+                enabled: developmentMirroringRequested,
+                environment: ProcessInfo.processInfo.environment
+            ) {
+            case .disabled:
+                persistence = try await CoreDataAppPersistenceAssembly.load(
+                    at: storeURL
+                )
+                storageMode = .local
+            case .schemaValidation(let initialize):
+                do {
+                    try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(
+                        initialize: initialize
+                    )
+                    let message = initialize
+                        ? "Development schema initialized. Inspect the record types, fields and indexes in the iCloud developer console before deployment. No application Herd store was opened."
+                        : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
+                    AppLaunchDiagnostics.record(
+                        actualStorageMode: .cloudKitSchemaValidation
+                    )
+                    NSLog("yaHerd: %@", message)
+                    return .developmentSchemaResult(message)
+                } catch {
+                    let message = "Development schema validation failed: " + error.localizedDescription
+                    AppLaunchDiagnostics.record(
+                        actualStorageMode: .cloudKitDevelopmentBlocked,
+                        startupError: message
+                    )
+                    return .developmentMirroringBlocked(message)
+                }
+            case .mirrored(let selectedHerdID):
+                persistence = try await openMirroredStores(
+                    at: storeURL, allowLocalAdoption: allowLocalAdoption,
+                    requestedHerdID: selectedHerdID
+                )
+                storageMode = .cloudKitDevelopment
+            }
+            #else
+            persistence = try await CoreDataAppPersistenceAssembly.load(
                 at: storeURL
             )
-            let dependencies = persistence.makeDependencies(
-                dataAccessMode: .readWrite
-            )
-
-            AppLaunchDiagnostics.record(actualStorageMode: .local)
-
-            return .ready(
-                AppRuntime(
-                    persistenceLifetime: persistence,
-                    dependencies: dependencies,
-                    dataAccessMode: .readWrite,
-                    recoveryContext: nil,
-                    storageError: nil
-                )
-            )
+            storageMode = .local
+            #endif
+            return .ready(Self.makeRuntime(
+                persistence: persistence,
+                storageMode: storageMode
+            ))
         } catch {
+            if let protectionError = error as? CloudKitStoreAccessError {
+                AppLaunchDiagnostics.record(actualStorageMode: .unavailable)
+                return .accountProtectionBlocked(protectionError)
+            }
+            #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
+            // Only the dedicated mirrored build treats an import or activation
+            // failure as an iCloud problem rather than a SQLite load failure.
+            if let message = CloudKitDevelopmentLaunch.nonStorageStartupMessage(for: error) {
+                AppLaunchDiagnostics.record(
+                    actualStorageMode: .cloudKitDevelopmentBlocked,
+                    startupError: message
+                )
+                return .developmentMirroringBlocked(message)
+            }
+            #endif
             let primaryError = error
             do {
                 let persistence = try await CoreDataAppPersistenceAssembly.inMemoryRecovery()
@@ -89,7 +203,13 @@ struct yaHerdApp: App {
                         recoveryContext: RecoveryModeContext(
                             startupError: startupMessage
                         ),
-                        storageError: startupMessage
+                        storageError: startupMessage,
+                        herdSelection: persistence.currentHerdSelection,
+                        herdDirectory: HerdDirectoryController(
+                            repository: dependencies.herdRepository,
+                            selection: persistence.currentHerdSelection
+                        ),
+                        remoteHistory: nil
                     )
                 )
             } catch {
@@ -107,12 +227,87 @@ struct yaHerdApp: App {
             }
         }
     }
+
+
+    @MainActor
+    private static func openMirroredStores(
+        at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil
+    ) async throws -> CoreDataAppPersistenceAssembly {
+        let assembly = try await CoreDataPersistenceAssembly.loadCloudKit(
+            storeURL: storeURL, mirroringEnabled: true,
+            allowLocalAdoption: allowLocalAdoption
+        )
+        let candidate = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
+            using: assembly, requestedHerdID: requestedHerdID
+        )
+        // Both environments must withhold an incomplete graph from feature views.
+        if candidate.currentHerdSelection.currentHerdID != nil {
+            do {
+                try await HerdImportReadiness.validateHomeReadiness(candidate)
+            } catch {
+                candidate.currentHerdSelection.deferCurrentHerdUntilImportReady()
+            }
+        }
+        return candidate
+    }
+
+    @MainActor
+    private static func makeRuntime(
+        persistence: CoreDataAppPersistenceAssembly,
+        storageMode: AppLaunchStorageMode
+    ) -> AppRuntime {
+        if persistence.herdImportState.blocksHerdAccess {
+            persistence.currentHerdSelection.deferCurrentHerdUntilImportReady()
+        }
+        let dependencies = persistence.makeDependencies(dataAccessMode: .readWrite)
+        AppLaunchDiagnostics.record(actualStorageMode: storageMode)
+        #if DEBUG
+        NSLog("yaHerd active storage mode: %@", storageMode.displayName)
+        #endif
+        let validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)?
+        if storageMode == .cloudKitDevelopment || storageMode == .cloudKitProduction {
+            validateReadiness = { herd in
+                // Probe the exact selected root without changing live selection.
+                try await HerdImportReadiness.validateHomeReadiness(
+                    persistence.makeReadinessCandidate(for: herd)
+                )
+            }
+        } else {
+            validateReadiness = nil
+        }
+        let herdDirectory = HerdDirectoryController(
+            repository: dependencies.herdRepository,
+            selection: persistence.currentHerdSelection,
+            validateReadiness: validateReadiness,
+            readImportState: { persistence.herdImportState }
+        )
+        let remoteHistory = persistence.makeRemoteHistoryCoordinator(
+            mutationCenter: dependencies.applicationMutationCenter,
+            herdDirectory: herdDirectory
+        )
+        return AppRuntime(
+            persistenceLifetime: persistence,
+            dependencies: dependencies,
+            dataAccessMode: .readWrite,
+            recoveryContext: nil,
+            storageError: nil,
+            herdSelection: persistence.currentHerdSelection,
+            herdDirectory: herdDirectory,
+            remoteHistory: remoteHistory
+        )
+    }
+
 }
 
 private enum AppBootstrapState {
     case loading
     case ready(AppRuntime)
     case storageUnavailable(String)
+    case accountProtectionBlocked(CloudKitStoreAccessError)
+    case developmentMirroringBlocked(String)
+    #if DEBUG
+    case developmentSchemaResult(String)
+    #endif
 }
 
 private struct AppRuntime {
@@ -123,12 +318,27 @@ private struct AppRuntime {
     let dataAccessMode: AppDataAccessMode
     let recoveryContext: RecoveryModeContext?
     let storageError: String?
+    let herdSelection: AppCurrentHerdSelection
+    let herdDirectory: HerdDirectoryController
+    let remoteHistory: AppRemoteHistoryCoordinator?
+}
+
+private struct GraphVerificationTrigger: Equatable {
+    let selection: HerdSelectionSnapshot
+    let mutation: UInt64
+    let activity: StorageActivitySnapshot
+    let active: Bool
 }
 
 private struct RunningAppView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var invitations = HerdInvitationInbox.shared
     @StateObject private var tagColorLibrary: TagColorLibraryStore
     @StateObject private var recoveryModeController: RecoveryModeController
+    @State private var storageActivity: StorageActivityController
+    @State private var herdSharing: HerdSharingController
+    @State private var herdAuthorization: SelectedHerdAuthorizationController
+    private var herdDirectory: HerdDirectoryController { runtime.herdDirectory }
 
     private let runtime: AppRuntime
     private let applicationSettings: ApplicationSettings
@@ -139,6 +349,11 @@ private struct RunningAppView: View {
     ) {
         self.runtime = runtime
         self.applicationSettings = applicationSettings
+        self._storageActivity = State(initialValue: StorageActivityController(assembly: runtime.persistenceLifetime))
+        self._herdSharing = State(initialValue: HerdSharingController(assembly: runtime.persistenceLifetime))
+        self._herdAuthorization = State(initialValue: SelectedHerdAuthorizationController(
+            assembly: runtime.persistenceLifetime, dataAccessMode: runtime.dataAccessMode
+        ))
         self._tagColorLibrary = StateObject(
             wrappedValue: TagColorLibraryStore(
                 repository: runtime.dependencies.tagColorRepository
@@ -157,6 +372,7 @@ private struct RunningAppView: View {
     private var navigationRestorationValidator: RepositoryAppNavigationRestorationValidator {
         RepositoryAppNavigationRestorationValidator(
             herdRepository: runtime.dependencies.herdRepository,
+            selection: runtime.herdSelection,
             animalRepository: runtime.dependencies.animalFeatureDependencies.detailRepository,
             pastureRepository: runtime.dependencies.pastureFeatureDependencies.existenceChecker,
             fieldCheckRepository: runtime.dependencies.fieldCheckFeatureDependencies.sessionDetailRepository,
@@ -172,6 +388,11 @@ private struct RunningAppView: View {
             navigationMutationRevision: runtime.dependencies.applicationMutationCenter.currentSequence
         )
             .environment(applicationSettings)
+            .environment(runtime.herdSelection)
+            .environment(herdDirectory)
+            .environment(storageActivity)
+            .environment(herdSharing)
+            .environment(herdAuthorization)
             .environmentObject(tagColorLibrary)
             .environment(\.appDataAccessMode, runtime.dataAccessMode)
             .environment(
@@ -186,11 +407,106 @@ private struct RunningAppView: View {
                 \.workingSessionFeatureDependencies,
                 runtime.dependencies.workingSessionFeatureDependencies
             )
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    tagColorLibrary.refresh()
+            .task(id: GraphVerificationTrigger(
+                selection: runtime.herdSelection.snapshot,
+                mutation: runtime.dependencies.applicationMutationCenter.currentSequence,
+                activity: storageActivity.snapshot,
+                active: scenePhase == .active
+            )) {
+                await herdSharing.verifyGraph(
+                    enabled: !runtime.dataAccessMode.isRecoveryMode &&
+                        runtime.herdSelection.currentHerdID != nil &&
+                        storageActivity.snapshot.cloud != nil &&
+                        storageActivity.snapshot.cloud?.accessState.blocksHerdAccess == false &&
+                        scenePhase == .active
+                )
+            }
+            .onChange(of: invitations.importingIdentities, initial: true) { _, _ in
+                reconcileInvitations()
+            }
+            .onChange(of: herdDirectory.herds) { _, _ in
+                herdAuthorization.refresh()
+                reconcileInvitations()
+            }
+            .onChange(of: storageActivity.snapshot.cloud?.accessState) { _, state in
+                herdAuthorization.refresh()
+                if state?.blocksHerdAccess == true {
+                    invitations.clearAvailability()
+                    herdSharing.presentation = nil
+                    herdSharing.errorMessage = nil
+                    herdDirectory.refresh(reportErrors: false)
                 }
             }
+            .onChange(of: runtime.dependencies.applicationMutationCenter.currentSequence) { _, _ in
+                herdAuthorization.refresh()
+                guard !runtime.dataAccessMode.isRecoveryMode,
+                      runtime.herdSelection.currentHerdID != nil else { return }
+                tagColorLibrary.refresh()
+            }
+            .onChange(of: runtime.herdSelection.selectionRevision) { _, _ in
+                herdAuthorization.refresh()
+                tagColorLibrary.resetForHerdChange()
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: CoreDataPersistentContainer.remoteStoreChangeNotification
+                ).receive(on: DispatchQueue.main)
+            ) { _ in
+                // Mirrored data changes are processed by the single history
+                // consumer, which refreshes inventory before publication.
+                guard !runtime.dataAccessMode.isRecoveryMode,
+                      runtime.remoteHistory == nil else { return }
+                herdDirectory.refresh(reportErrors: false)
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: CoreDataPersistentContainer.herdImportStateChanged
+                ).receive(on: DispatchQueue.main)
+            ) { _ in
+                guard !runtime.dataAccessMode.isRecoveryMode else { return }
+                herdDirectory.refresh(reportErrors: false)
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: CoreDataPersistentContainer.storageActivityChanged
+                ).receive(on: DispatchQueue.main)
+            ) { _ in
+                storageActivity.refresh()
+                herdAuthorization.refresh()
+                reconcileInvitations()
+            }
+            .task {
+                storageActivity.refresh()
+                herdAuthorization.refresh()
+                guard !runtime.dataAccessMode.isRecoveryMode else { return }
+                herdDirectory.refresh(reportErrors: false)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    storageActivity.refresh()
+                    herdAuthorization.refresh()
+                    if !runtime.dataAccessMode.isRecoveryMode {
+                        herdDirectory.refresh(reportErrors: false)
+                        runtime.remoteHistory?.requestProcessing()
+                        reconcileInvitations()
+                    }
+                    if runtime.herdSelection.currentHerdID != nil {
+                        tagColorLibrary.refresh()
+                    }
+                }
+            }
+    }
+
+    private func reconcileInvitations() {
+        guard !invitations.importingIdentities.isEmpty,
+              let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
+              herdDirectory.refresh(reportErrors: false) else { return }
+        let roots = herdDirectory.herds.filter { $0.category == .shared }.compactMap(\.rootIdentity)
+        if let imported = try? persistence.importedInvitationRoots(
+            identities: invitations.importingIdentities, roots: roots
+        ) {
+            invitations.reconcileImported(imported)
+        }
     }
 }
 
@@ -212,6 +528,38 @@ enum AppNavigationSceneStorageAccess {
         )
     }
 
+    /// The chooser may be shown before a remembered CloudKit Herd imports.
+    /// On its first activation, validate the original scene payload against
+    /// that Herd instead of replacing it with empty navigation.
+    static func restoreForSelectedHerd(
+        navigation: AppNavigationState,
+        selectedHerdID: UUID?,
+        selectedHerdRootIdentity: URL?,
+        from payload: String,
+        using validator: any AppNavigationRestorationValidating,
+        dataAccessMode: AppDataAccessMode
+    ) -> AppNavigationRestoreOutcome? {
+        navigation.selectedHerdID = selectedHerdID
+        navigation.selectedHerdRootIdentity = selectedHerdRootIdentity
+        return restore(
+            navigation: navigation,
+            from: payload,
+            using: validator,
+            dataAccessMode: dataAccessMode
+        )
+    }
+
+    /// The first selection itself is not a user navigation decision. While
+    /// record validation is pending, only an actual subsequent navigation
+    /// change may replace the previously saved scene payload.
+    static func shouldPersistNavigation(
+        snapshot: AppNavigationSnapshot,
+        deferredBaseline: AppNavigationSnapshot?,
+        isRestorationDeferred: Bool
+    ) -> Bool {
+        !isRestorationDeferred || snapshot != deferredBaseline
+    }
+
     static func payload(
         for navigation: AppNavigationState,
         dataAccessMode: AppDataAccessMode
@@ -222,6 +570,9 @@ enum AppNavigationSceneStorageAccess {
 }
 
 private struct RootAppView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
+
     let storageError: String?
     let dataAccessMode: AppDataAccessMode
     let navigationRestorationValidator: any AppNavigationRestorationValidating
@@ -231,6 +582,7 @@ private struct RootAppView: View {
     @State private var navigation = AppNavigationState()
     @State private var hasRestoredNavigation = false
     @State private var navigationRestorationDeferred = false
+    @State private var deferredNavigationBaseline: AppNavigationSnapshot?
     @SceneStorage("navigation.restoration.v1") private var navigationRestorationPayload = ""
 
     init(
@@ -249,31 +601,68 @@ private struct RootAppView: View {
     }
 
     var body: some View {
-        MainTabView()
+        Group {
+            if herdSelection.currentHerdID == nil && !dataAccessMode.isRecoveryMode {
+                NavigationStack {
+                    HerdDirectoryView()
+                }
+            } else if !dataAccessMode.isRecoveryMode && (
+                !hasRestoredNavigation || navigation.selectedHerdID != herdSelection.currentHerdID ||
+                navigation.selectedHerdRootIdentity != herdSelection.selectedRootIdentity
+            ) {
+                ProgressView("Opening Herd…")
+            } else {
+                MainTabView()
+                    // Discard old Herd drafts and async state even after A → B → A.
+                    .id(herdSelection.selectionRevision)
+            }
+        }
             .environment(navigation)
             .task {
                 guard !hasRestoredNavigation else { return }
-                let outcome = AppNavigationSceneStorageAccess.restore(
-                    navigation: navigation,
-                    from: navigationRestorationPayload,
-                    using: navigationRestorationValidator,
-                    dataAccessMode: dataAccessMode
+                guard dataAccessMode.isRecoveryMode || herdSelection.currentHerdID != nil else {
+                    // The original scene payload must survive the chooser until
+                    // a Herd is selected and its records can be validated.
+                    return
+                }
+                restoreInitialNavigation(for: herdSelection.currentHerdID)
+            }
+            .onChange(of: herdSelection.selectionRevision) { _, _ in
+                if !hasRestoredNavigation, !dataAccessMode.isRecoveryMode {
+                    guard let selectedHerdID = herdSelection.currentHerdID else { return }
+                    // The first selection after an import-pending chooser is
+                    // the delayed startup, not a switch away from an open Herd.
+                    restoreInitialNavigation(for: selectedHerdID)
+                    return
+                }
+                navigation.resetForHerdChange(
+                    to: herdSelection.currentHerdID,
+                    rootIdentity: herdSelection.selectedRootIdentity,
+                    force: true
                 )
                 hasRestoredNavigation = true
-                guard let outcome else { return }
-                navigationRestorationDeferred = outcome == .deferredValidation
-                guard outcome == .applied,
-                      let payload = AppNavigationSceneStorageAccess.payload(
-                        for: navigation,
-                        dataAccessMode: dataAccessMode
-                      ) else { return }
-                navigationRestorationPayload = payload
+                navigationRestorationDeferred = false
+                deferredNavigationBaseline = nil
+                if let payload = AppNavigationSceneStorageAccess.payload(
+                    for: navigation,
+                    dataAccessMode: dataAccessMode
+                ) {
+                    navigationRestorationPayload = payload
+                }
             }
-            .onChange(of: navigation.snapshot) { _, _ in
+            .onChange(of: navigation.snapshot) { _, newSnapshot in
                 guard hasRestoredNavigation, !dataAccessMode.isRecoveryMode else { return }
 
-                // Only the durable runtime may replace a deferred snapshot after user navigation.
+                guard AppNavigationSceneStorageAccess.shouldPersistNavigation(
+                    snapshot: newSnapshot,
+                    deferredBaseline: deferredNavigationBaseline,
+                    isRestorationDeferred: navigationRestorationDeferred
+                ) else { return }
+
+                // Explicit navigation may replace a deferred snapshot; the
+                // automatic first Herd activation itself must not.
                 navigationRestorationDeferred = false
+                deferredNavigationBaseline = nil
                 guard let payload = AppNavigationSceneStorageAccess.payload(
                     for: navigation,
                     dataAccessMode: dataAccessMode
@@ -284,17 +673,10 @@ private struct RootAppView: View {
                 guard hasRestoredNavigation, !dataAccessMode.isRecoveryMode else { return }
 
                 if navigationRestorationDeferred {
-                    let outcome = navigation.restorePreservingStoredSnapshot(
-                        from: navigationRestorationPayload,
-                        using: navigationRestorationValidator
-                    )
-                    navigationRestorationDeferred = outcome == .deferredValidation
-                    guard outcome == .applied else { return }
-                } else {
-                    navigation.revalidateIdentityBoundState(
-                        using: navigationRestorationValidator
-                    )
+                    retryDeferredNavigationRestoration()
+                    return
                 }
+                navigation.revalidateIdentityBoundState(using: navigationRestorationValidator)
                 if let payload = AppNavigationSceneStorageAccess.payload(
                     for: navigation,
                     dataAccessMode: dataAccessMode
@@ -302,14 +684,130 @@ private struct RootAppView: View {
                     navigationRestorationPayload = payload
                 }
             }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: CoreDataPersistentContainer.remoteStoreChangeNotification
+                ).receive(on: DispatchQueue.main)
+            ) { _ in
+                // Stage 3 retries only a pending scene restoration; broad remote
+                // feature invalidation belongs to the later history work.
+                retryDeferredNavigationRestoration()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    retryDeferredNavigationRestoration()
+                }
+            }
             .onOpenURL { url in
-                navigation.handle(url: url)
+                navigation.handle(url: url, using: navigationRestorationValidator)
             }
             .alert("Storage Error", isPresented: $showsStorageError) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(storageError ?? "Persistent storage could not be opened.")
             }
+    }
+
+    @MainActor
+    private func restoreInitialNavigation(for selectedHerdID: UUID?) {
+        let outcome = AppNavigationSceneStorageAccess.restoreForSelectedHerd(
+            navigation: navigation,
+            selectedHerdID: selectedHerdID,
+            selectedHerdRootIdentity: herdSelection.selectedRootIdentity,
+            from: navigationRestorationPayload,
+            using: navigationRestorationValidator,
+            dataAccessMode: dataAccessMode
+        )
+        hasRestoredNavigation = true
+        guard let outcome else { return }
+
+        navigationRestorationDeferred = outcome == .deferredValidation
+        deferredNavigationBaseline = navigationRestorationDeferred ? navigation.snapshot : nil
+        guard outcome == .applied,
+              let payload = AppNavigationSceneStorageAccess.payload(
+                for: navigation,
+                dataAccessMode: dataAccessMode
+              ) else { return }
+        navigationRestorationPayload = payload
+    }
+
+    @MainActor
+    private func retryDeferredNavigationRestoration() {
+        guard hasRestoredNavigation,
+              navigationRestorationDeferred,
+              !dataAccessMode.isRecoveryMode,
+              let activeHerdID = herdSelection.currentHerdID,
+              navigation.selectedHerdID == activeHerdID,
+              navigation.selectedHerdRootIdentity == herdSelection.selectedRootIdentity else { return }
+
+        let outcome = navigation.restorePreservingStoredSnapshot(
+            from: navigationRestorationPayload,
+            using: navigationRestorationValidator
+        )
+        navigationRestorationDeferred = outcome == .deferredValidation
+        guard outcome == .applied,
+              let payload = AppNavigationSceneStorageAccess.payload(
+                  for: navigation,
+                  dataAccessMode: dataAccessMode
+              ) else { return }
+        deferredNavigationBaseline = nil
+        navigationRestorationPayload = payload
+    }
+}
+
+private struct AccountProtectionView: View {
+    let error: CloudKitStoreAccessError
+    let retry: (Bool) -> Void
+    @State private var confirmAdoption = false
+    @State private var showDiagnostics = false
+    @StateObject private var recovery: RecoveryModeController
+
+    init(error: CloudKitStoreAccessError, retry: @escaping (Bool) -> Void) {
+        self.error = error
+        self.retry = retry
+        _recovery = StateObject(wrappedValue: RecoveryModeController(
+            context: RecoveryModeContext(startupError: error.localizedDescription, hasInMemoryStore: false),
+            automaticallyRefreshDiagnostics: false
+        ))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ContentUnavailableView {
+                Label("Herd Storage Protected", systemImage: "lock.icloud")
+            } description: {
+                Text(error.localizedDescription)
+            } actions: {
+                if error == .adoptionRequired {
+                    Button("Use My Local Herd Data") { confirmAdoption = true }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Try Again") { retry(false) }
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Storage Diagnostics") {
+                    recovery.refreshDiagnostics()
+                    showDiagnostics = true
+                }
+                .buttonStyle(.bordered)
+            }
+            .confirmationDialog("Synchronize existing local data?", isPresented: $confirmAdoption, titleVisibility: .visible) {
+                Button("Use Current Apple Account") { retry(true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only continue for your own known local-only data. The stores will be bound to the current account. This does not adopt another account's mirrored caches.")
+            }
+            .sheet(isPresented: $showDiagnostics) {
+                NavigationStack {
+                    RecoveryModeView(controller: recovery)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showDiagnostics = false }
+                            }
+                        }
+                }
+            }
+        }
     }
 }
 
@@ -337,5 +835,187 @@ private struct StartupStorageFailureView: View {
             }
             .navigationTitle("yaHerd")
         }
+    }
+}
+
+#if DEBUG
+/// Dedicated development build config enables the mirrored store topology.
+/// No UI preferences or Xcode Run arguments can silently switch modes.
+enum CloudKitDevelopmentLaunch: Equatable {
+    case disabled
+    case schemaValidation(initialize: Bool)
+    case mirrored(selectedHerdID: UUID?)
+
+    static func resolve(enabled: Bool, environment: [String: String]) throws -> Self {
+        guard enabled else { return .disabled }
+        let initialize = environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1"
+        if initialize || environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1" {
+            return .schemaValidation(initialize: initialize)
+        }
+        guard environment["YAHERD_ICLOUD_SCHEMA_VALIDATED"] == "1" else {
+            throw CloudKitDevelopmentLaunchError.schemaValidationRequired
+        }
+        if let rawHerdID = environment["YAHERD_SELECTED_ICLOUD_HERD_ID"] {
+            guard let selectedHerdID = UUID(uuidString: rawHerdID) else {
+                throw CloudKitDevelopmentLaunchError.invalidSelectedHerdID
+            }
+            return .mirrored(selectedHerdID: selectedHerdID)
+        }
+        return .mirrored(selectedHerdID: nil)
+    }
+
+    static func nonStorageStartupMessage(for error: Error) -> String? {
+        if let configurationError = error as? CloudKitDevelopmentLaunchError {
+            return configurationError.localizedDescription
+        }
+        if error as? HerdRepositoryError == .missingHerd {
+            return "The selected or default Herd is not available yet. It may still " +
+                "be importing. No replacement Herd was created. Relaunch yaHerd " +
+                "to check again."
+        }
+        if error is CoreDataHerdMappingError {
+            return "A Herd is missing required fields. Its import may be " +
+                "incomplete. No data was changed. Relaunch yaHerd to check again."
+        }
+        if error is CoreDataAppHerdBootstrapError {
+            return "More than one owned Herd exists. Automatic development " +
+                "selection cannot choose one; no Herd data was changed."
+        }
+        if let readError = error as? CoreDataReadModelError {
+            if case .invalidHerdOwnership(
+                let entity, let id, let expected, let actual
+            ) = readError {
+                return "Cannot open imported \(entity) \(id): Herd link is " +
+                    "\(actual?.uuidString ?? "missing"), expected \(expected.uuidString). " +
+                    "No records were changed."
+            }
+            return "The imported Herd cannot safely open: \(readError.localizedDescription) " +
+                "No data was changed. Check the development iCloud records and ownership."
+        }
+        if let persistenceError = error as? CoreDataPersistenceError {
+            switch persistenceError {
+            case .duplicateApplicationID:
+                return "Duplicate application IDs prevent safe Herd selection. " +
+                    "No Herd was selected or modified. Resolve the duplicate " +
+                    "identity before using development iCloud mirroring."
+            case .unresolvedHerdStore:
+                return "The selected Herd's owning persistent store could not " +
+                    "be resolved. No Herd was selected or modified."
+            default:
+                break
+            }
+        }
+        return nil
+    }
+}
+
+enum CloudKitDevelopmentLaunchError: LocalizedError, Equatable {
+    case invalidSelectedHerdID
+    case schemaValidationRequired
+
+    var errorDescription: String? {
+        switch self {
+        case .schemaValidationRequired:
+            return "Run signed development schema validation using YAHERD_VALIDATE_ICLOUD_SCHEMA=1 " +
+                "and initialize the development schema if needed. After successful validation, " +
+                "enable YAHERD_ICLOUD_SCHEMA_VALIDATED=1 in the iCloud Development Run scheme. " +
+                "No Herd stores were opened."
+        case .invalidSelectedHerdID:
+            return "YAHERD_SELECTED_ICLOUD_HERD_ID must be an existing Herd UUID. " +
+                "Use it only with the signed development mirroring scheme to select a " +
+                "specific owned or shared Herd. No Herd records were changed."
+        }
+    }
+}
+#endif
+
+/// The same graph readiness policy applies to development and production.
+enum HerdImportReadiness {
+    @MainActor
+    static func validateHomeReadiness(
+        _ persistence: CoreDataAppPersistenceAssembly
+    ) async throws {
+        let home = persistence.makeDependencies(
+            dataAccessMode: .readWrite
+        ).homeFeatureDependencies
+        _ = try await LoadHomeUseCase(
+            dashboardRepository: home.dashboardQueryReader,
+            fieldCheckRepository: home.homeFieldCheckQueryReader,
+            workingRepository: home.homeWorkingQueryReader
+        ).execute(configuration: DashboardConfiguration())
+    }
+
+    static func isImportPending(_ error: Error) -> Bool {
+        if (error as? HerdRepositoryError) == .missingHerd
+            || error is CoreDataHerdMappingError {
+            return true
+        }
+        // Only a missing Herd link is an expected partially imported graph.
+        // An explicit other-Herd link is a real isolation violation.
+        if let readError = error as? CoreDataReadModelError,
+           case .invalidHerdOwnership(_, _, _, let actualHerdID) = readError {
+            return actualHerdID == nil
+        }
+        if let persistenceError = error as? CoreDataPersistenceError,
+           case .missingApplicationID = persistenceError {
+            return true
+        }
+        if let animalError = error as? CoreDataAnimalRepositoryError {
+            switch animalError {
+            case .missingHealthDate, .missingHealthAnimalRelationship,
+                 .missingPregnancyAnimalRelationship, .missingTagAssignmentDate,
+                 .missingAnimalTagNumber, .missingAnimalEditorRevision,
+                 .missingAnimalHerdRelationship, .missingAnimalBirthDate,
+                 .missingPregnancyDate, .missingMovementDate,
+                 .missingMovementAnimalRelationship, .missingStatusHistoryDate,
+                 .missingStatusHistoryAnimalRelationship:
+                return true
+            case .invalidAnimalStatusRawValue(_, let value),
+                 .invalidStatusHistoryRawValue(_, let value):
+                return value == nil
+            default:
+                return false
+            }
+        }
+        if let fieldCheckError = error as? CoreDataFieldCheckMappingError {
+            switch fieldCheckError {
+            case .missingFindingSession, .missingAnimalCheckSession,
+                 .missingFindingDate, .missingSessionStartDate, .missingAnimalIDSnapshot:
+                return true
+            case .invalidFindingType(_, let value), .invalidFindingStatus(_, let value),
+                 .invalidAnimalType(_, let value):
+                return value == nil
+            default:
+                return false
+            }
+        }
+        if let workingError = error as? CoreDataWorkingMappingError {
+            switch workingError {
+            case .missingQueueAnimalID, .missingTreatmentDate, .missingSessionDate:
+                return true
+            case .invalidSessionStatus(_, let value), .invalidQueueStatus(_, let value):
+                return value == nil
+            default:
+                return false
+            }
+        }
+        if let workingError = error as? CoreDataWorkingRepositoryError {
+            switch workingError {
+            case .missingTreatmentSession, .missingQueueSession:
+                return true
+            case .invalidHerdOwnership(_, _, let actual),
+                 .invalidSessionRelationship(_, _, let actual):
+                return actual == nil
+            default:
+                return false
+            }
+        }
+        if let tagError = error as? CoreDataTagColorRepositoryError {
+            switch tagError {
+            case .missingTagAnimal, .missingName, .missingCreatedAt, .missingUpdatedAt:
+                return true
+            }
+        }
+        return false
     }
 }

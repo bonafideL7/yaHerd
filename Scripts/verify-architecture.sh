@@ -48,7 +48,7 @@ swiftui_core_data_accessor = re.compile(
 approved_production_imports = {
     "Foundation", "SwiftUI", "CoreData", "Combine", "Dispatch", "OSLog", "os",
     "UIKit", "Observation", "Synchronization", "UniformTypeIdentifiers",
-    "Charts", "LucideIcons",
+    "Charts", "LucideIcons", "CloudKit",
 }
 
 for path in root.rglob("*.swift"):
@@ -285,7 +285,14 @@ for path in Path("yaHerd").rglob("*.swift"):
             continue
         imported = swift_import.match(code)
         module = imported.group("module") if imported else None
-        if module and module not in approved_production_imports:
+        # Account binding uses Apple's local SHA-256 implementation to avoid
+        # persisting the raw CloudKit user record name. CryptoKit is not a
+        # transport or persistence framework; permit it only in this adapter.
+        account_binding_crypto = (
+            module == "CryptoKit"
+            and path == Path("yaHerd/Data/Persistence/CoreData/CoreDataPersistentContainer.swift")
+        )
+        if module and module not in approved_production_imports and not account_binding_crypto:
             failures.append(
                 f"{path}:{line_number}: unapproved production import {module}; "
                 "review local-only persistence boundary before approving this module"
@@ -308,26 +315,179 @@ for path in Path("yaHerd").rglob("*.swift"):
                 f"{path}:{line_number}: active production code must not reference the retired SwiftData schema"
             )
         if module == "CloudKit" or cloudkit_api.search(code):
-            failures.append(
-                f"{path}:{line_number}: cloud/sync/shared persistence is not part of the local-only architecture"
-            )
+            # Stage 2 prepares store descriptions in the existing persistence
+            # boundary but does not activate CloudKit before write routing is safe.
+            if path != Path("yaHerd/Data/Persistence/CoreData/CoreDataPersistentContainer.swift"):
+                failures.append(
+                    f"{path}:{line_number}: CloudKit APIs must remain in the reviewed persistence boundary"
+                )
 
-# The source tree is not the only way to enable CloudKit: an Xcode capability or
-# provisioning entitlement can reintroduce iCloud persistence. Guard those
-# declarations without blocking unrelated capabilities (e.g. keychain access).
+# Capability configuration is intentionally limited to this app target and the
+# same container identifier used by the Core Data persistence boundary.
+entitlements_path = Path("yaHerd/yaHerd.entitlements")
+try:
+    entitlements = plistlib.loads(entitlements_path.read_bytes())
+except (OSError, ValueError, plistlib.InvalidFileException) as error:
+    failures.append(f"{entitlements_path}: cannot parse CloudKit entitlements: {error}")
+    entitlements = {}
+
+container_source = Path("yaHerd/Data/Persistence/CoreData/CoreDataPersistentContainer.swift").read_text()
+container_match = re.search(r'static let cloudKitContainerIdentifier = "([^"]+)"', container_source)
+if not container_match:
+    failures.append("CoreDataPersistentContainer: missing stable CloudKit container identifier")
+    container_id = ""
+else:
+    container_id = container_match.group(1)
+
+expected_entitlements = {
+    "com.apple.developer.icloud-container-identifiers": [container_id],
+    "com.apple.developer.icloud-services": ["CloudKit"],
+}
+if entitlements != expected_entitlements:
+    failures.append(
+        f"{entitlements_path}: expected only CloudKit container and service entitlements; "
+        "Xcode must select the APNs environment from the signing provisioning profile"
+    )
+
+# The dedicated development configuration explicitly pins the CloudKit and
+# APNs environments so a manually initiated schema initialization cannot target
+# production. Distribution selects Production separately below.
+development_entitlements_path = Path("yaHerd/yaHerd-iCloudDevelopment.entitlements")
+try:
+    development_entitlements = plistlib.loads(development_entitlements_path.read_bytes())
+except (OSError, ValueError, plistlib.InvalidFileException) as error:
+    failures.append(f"{development_entitlements_path}: cannot parse development entitlements: {error}")
+else:
+    if development_entitlements != {
+        **expected_entitlements,
+        "aps-environment": "development",
+        "com.apple.developer.icloud-container-environment": "Development",
+    }:
+        failures.append(f"{development_entitlements_path}: incorrect development-only capability configuration")
+
+# The distribution build explicitly selects Production. APNs still comes
+# from the signing profile so a development identity is never forced for Release.
+production_entitlements_path = Path("yaHerd/yaHerd-iCloudProduction.entitlements")
+try:
+    production_entitlements = plistlib.loads(production_entitlements_path.read_bytes())
+except (OSError, ValueError, plistlib.InvalidFileException) as error:
+    failures.append(f"{production_entitlements_path}: cannot parse production entitlements: {error}")
+else:
+    if production_entitlements != {
+        **expected_entitlements,
+        "com.apple.developer.icloud-container-environment": "Production",
+    }:
+        failures.append(f"{production_entitlements_path}: incorrect production capability configuration")
+
+# No other entitlement files may enable CloudKit.
 icloud_configuration = re.compile(
     r"\b(?:com\.apple\.developer\.(?:icloud|ubiquity)[A-Za-z0-9_.-]*|"
     r"com\.apple\.iCloud|iCloud\.[A-Za-z0-9_.-]+|CloudKit)\b",
     re.IGNORECASE,
 )
-configuration_files = [Path("yaHerd.xcodeproj/project.pbxproj")]
-configuration_files.extend(Path(".").rglob("*.entitlements"))
-for path in configuration_files:
-    for line_number, line in enumerate(path.read_text().splitlines(), start=1):
+for other_entitlements in Path(".").rglob("*.entitlements"):
+    if other_entitlements in (entitlements_path, development_entitlements_path, production_entitlements_path):
+        continue
+    for line_number, line in enumerate(other_entitlements.read_text().splitlines(), start=1):
         if icloud_configuration.search(line):
             failures.append(
-                f"{path}:{line_number}: iCloud/CloudKit persistence capability is forbidden"
+                f"{other_entitlements}:{line_number}: unapproved iCloud/CloudKit capability"
             )
+
+# Automatic signing must choose a development or distribution identity for
+# Release. Pinning Apple Development in Release risks packaging an incorrect
+# APNs environment for a distribution build.
+release_settings = re.search(
+    r"8D40A2992EDAA2A200C89DD2 /\* Release \*/ = \{.*?buildSettings = \{(.*?)\};",
+    project_text,
+    re.S,
+)
+if not release_settings or 'CODE_SIGN_IDENTITY = "Apple Development";' in release_settings.group(1):
+    failures.append(
+        "yaHerd.xcodeproj: Release must not force an Apple Development signing identity"
+    )
+
+if project_text.count("CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd.entitlements;") != 1:
+    failures.append("yaHerd.xcodeproj: only normal Debug must use standard iCloud entitlements")
+if (
+    project_text.count("CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd-iCloudProduction.entitlements;") != 1
+    or project_text.count("YAHERD_ICLOUD_PRODUCTION") != 1
+    or not release_settings
+    or "CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd-iCloudProduction.entitlements;" not in release_settings.group(1)
+    or 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "YAHERD_ICLOUD_PRODUCTION $(inherited)";' not in release_settings.group(1)
+):
+    failures.append("yaHerd.xcodeproj: only Release must select production mirroring and entitlements")
+
+development_app_settings = re.search(
+    r"F00000000000000000000002 /[*] iCloudDevelopment [*]/ = [{].*?buildSettings = [{](.*?)[\r\n][ \t]*[}];",
+    project_text,
+    re.S,
+)
+if (
+    project_text.count("CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd-iCloudDevelopment.entitlements;") != 1
+    or not development_app_settings
+    or "CODE_SIGN_ENTITLEMENTS = yaHerd/yaHerd-iCloudDevelopment.entitlements;" not in development_app_settings.group(1)
+):
+    failures.append("yaHerd.xcodeproj: only iCloudDevelopment must use development-only entitlements")
+
+# Stage 2 iCloud verification must be selected through an explicit Xcode
+# build configuration, never an invisible scheme environment variable or
+# presentation toggle. Ordinary Debug and unsigned CI remain local-only.
+icloud_configuration = re.search(
+    r"F00000000000000000000001 /[*] iCloudDevelopment [*]/ = [{].*?buildSettings = [{](.*?)[\r\n][ \t]*[}];",
+    project_text,
+    re.S,
+)
+debug_configuration = re.search(
+    r"8D40A2952EDAA2A200C89DD2 /[*] Debug [*]/ = [{].*?buildSettings = [{](.*?)[\r\n][ \t]*[}];",
+    project_text,
+    re.S,
+)
+if not icloud_configuration or 'YAHERD_ICLOUD_DEVELOPMENT' not in icloud_configuration.group(1):
+    failures.append("yaHerd.xcodeproj: iCloudDevelopment configuration must enable compilation flag")
+if not debug_configuration or 'YAHERD_ICLOUD_DEVELOPMENT' in debug_configuration.group(1):
+    failures.append("yaHerd.xcodeproj: ordinary Debug must not activate iCloud mirroring")
+icloud_scheme = Path("yaHerd.xcodeproj/xcshareddata/xcschemes/yaHerd iCloud Development.xcscheme")
+default_scheme = Path("yaHerd.xcodeproj/xcshareddata/xcschemes/yaHerd.xcscheme")
+for scheme, run_configuration in ((icloud_scheme, "iCloudDevelopment"), (default_scheme, "Debug")):
+    if not scheme.exists():
+        failures.append(f"{scheme}: missing Xcode scheme")
+        continue
+    content = scheme.read_text()
+    run_action = re.search(r"<LaunchAction[ \t\r\n](.*?)</LaunchAction>", content, re.S)
+    if not run_action or f'buildConfiguration = "{run_configuration}"' not in run_action.group(1):
+        failures.append(f"{scheme}: unexpected Run build configuration")
+    archive_action = re.search(r"<ArchiveAction[ \t\r\n](.*?)</ArchiveAction>", content, re.S)
+    archive_configuration = "iCloudDevelopment" if scheme == icloud_scheme else "Release"
+    if not archive_action or f'buildConfiguration = "{archive_configuration}"' not in archive_action.group(1):
+        failures.append(f"{scheme}: unexpected Archive build configuration")
+    if scheme == icloud_scheme and 'buildForArchiving = "YES"' in content:
+        failures.append(f"{scheme}: development schema scheme must not archive a distribution build")
+    if run_action and "<EnvironmentVariables>" in run_action.group(1):
+        variables = re.findall(
+            r'<EnvironmentVariable\s+key\s*=\s*"([^"]+)"\s+value\s*=\s*"([^"]+)"\s+isEnabled\s*=\s*"([^"]+)"\s*>',
+            run_action.group(1),
+        )
+        allowed = {
+            ("YAHERD_VALIDATE_ICLOUD_SCHEMA", "1", "NO"),
+            ("YAHERD_CREATE_ICLOUD_DEV_SCHEMA", "1", "NO"),
+            ("YAHERD_ICLOUD_SCHEMA_VALIDATED", "1", "NO"),
+        }
+        if scheme != icloud_scheme or len(variables) != len(allowed) or set(variables) != allowed:
+            failures.append(f"{scheme}: only disabled, explicit development schema controls are permitted in Run")
+
+for capability in ("com.apple.iCloud", "com.apple.Push", "com.apple.BackgroundModes"):
+    enabled = re.findall(rf"\b{re.escape(capability)}\s*=\s*\{{\s*enabled\s*=\s*1;", project_text)
+    if len(enabled) != 1:
+        failures.append(f"yaHerd.xcodeproj: expected one enabled {capability} app capability")
+
+try:
+    info_plist = plistlib.loads(Path("yaHerd/Info.plist").read_bytes())
+except (OSError, ValueError, plistlib.InvalidFileException) as error:
+    failures.append(f"yaHerd/Info.plist: cannot parse remote notification mode: {error}")
+else:
+    if info_plist.get("UIBackgroundModes") != ["remote-notification"]:
+        failures.append("yaHerd/Info.plist: only the Remote notifications background mode is approved")
 
 # An unapproved remote persistence SDK can enter via Swift Package Manager
 # without using CloudKit APIs. Review both compiled package products and

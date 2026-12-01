@@ -5,11 +5,12 @@
 import SwiftUI
 
 struct AnimalDetailRecordManagementSection: View {
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     let detail: AnimalDetailSnapshot
     let onRestore: () -> Void
     let onArchive: () -> Void
     let onPreparePermanentDelete: () -> AnimalDetailSnapshot?
-    let onDelete: () -> Void
+    let onDelete: (AnimalDetailSnapshot) -> Void
 
     @State private var showingArchiveConfirmation = false
     @State private var permanentDeleteReviewDetail: AnimalDetailSnapshot?
@@ -43,7 +44,11 @@ struct AnimalDetailRecordManagementSection: View {
                     isPresented: $showingArchiveConfirmation,
                     titleVisibility: .visible
                 ) {
-                    Button("Archive Record", role: .destructive, action: onArchive)
+                    Button("Archive Record", role: .destructive) {
+                        guard herdAuthorization.canUpdate else { return }
+                        onArchive()
+                    }
+                    .disabled(!herdAuthorization.canUpdate)
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("Archived records are hidden from normal herd views but can be restored later.")
@@ -79,9 +84,10 @@ struct AnimalDetailRecordManagementSection: View {
 
 struct AnimalPermanentDeleteReviewView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let detail: AnimalDetailSnapshot
-    let onDelete: () -> Void
+    let onDelete: (AnimalDetailSnapshot) -> Void
 
     private var tagCount: Int {
         detail.activeTags.count + detail.inactiveTags.count
@@ -148,9 +154,11 @@ struct AnimalPermanentDeleteReviewView: View {
 
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Delete Permanently", role: .destructive) {
+                        guard herdAuthorization.canDelete else { return }
                         dismiss()
-                        onDelete()
+                        onDelete(detail)
                     }
+                    .disabled(!herdAuthorization.canDelete)
                 }
             }
         }

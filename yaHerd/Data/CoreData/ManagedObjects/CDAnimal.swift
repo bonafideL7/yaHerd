@@ -3,12 +3,12 @@ import Foundation
 
 @objc(CDAnimal)
 final class CDAnimal: NSManagedObject {
-    @NSManaged var id: UUID
-    @NSManaged var editorRevision: UUID
+    @NSManaged var id: UUID?
+    @NSManaged var editorRevision: UUID?
     @NSManaged var name: String
     @NSManaged var sexRawValue: String
-    @NSManaged var birthDate: Date
-    @NSManaged var statusRawValue: String
+    @NSManaged var birthDate: Date?
+    @NSManaged var statusRawValue: String?
     @NSManaged var saleDate: Date?
     @NSManaged var salePrice: NSNumber?
     @NSManaged var reasonSold: String?
@@ -17,8 +17,8 @@ final class CDAnimal: NSManagedObject {
     @NSManaged var isArchived: Bool
     @NSManaged var archivedAt: Date?
     @NSManaged var archiveReason: String?
-    @NSManaged var distinguishingFeaturesData: Data
-    @NSManaged var herd: CDHerd
+    @NSManaged var distinguishingFeaturesData: Data?
+    @NSManaged var herd: CDHerd?
     @NSManaged var statusReference: CDAnimalStatusReference?
     @NSManaged var currentPasture: CDPasture?
     @NSManaged var sire: CDAnimal?

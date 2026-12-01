@@ -2,10 +2,12 @@
 import Foundation
 
 enum CoreDataWorkingRepositoryError: Error, Equatable {
+    case missingTreatmentSession(recordID: UUID)
+    case missingQueueSession(queueItemID: UUID)
     case invalidHerdOwnership(
         relationship: String,
         expectedHerdID: UUID,
-        actualHerdID: UUID
+        actualHerdID: UUID?
     )
     case invalidSessionRelationship(
         relationship: String,
@@ -85,6 +87,7 @@ final class CoreDataWorkingRepository:
             let request = NSFetchRequest<CDWorkingSession>(
                 entityName: CDWorkingSession.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(format: "herd == %@", herd)
             let sessions = try context.fetch(request)
             try CoreDataAnimalMutation.validateUniqueApplicationIDs(
@@ -94,15 +97,15 @@ final class CoreDataWorkingRepository:
             try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
 
             return try sessions
+                .map { session in
+                    try Self.validateSessionGraph(session, herdID: herdID)
+                    return try WorkingMapper.makeSessionSummary(from: session)
+                }
                 .sorted {
                     if $0.date != $1.date {
                         return $0.date > $1.date
                     }
                     return $0.id.uuidString < $1.id.uuidString
-                }
-                .map { session in
-                    try Self.validateSessionGraph(session, herdID: herdID)
-                    return try WorkingMapper.makeSessionSummary(from: session)
                 }
         }
     }
@@ -113,6 +116,7 @@ final class CoreDataWorkingRepository:
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: id,
@@ -121,11 +125,66 @@ final class CoreDataWorkingRepository:
             ) else {
                 return nil
             }
-
-            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
             try Self.validateSessionGraph(session, herdID: herdID)
             return try WorkingMapper.makeSessionDetail(from: session)
         }
+    }
+
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        let (context, herdID) = try makeReadScope()
+        return try context.performAndWait {
+            guard let herd = try lookup.herd(id: herdID, in: context) else {
+                throw HerdRepositoryError.missingHerd
+            }
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
+            guard let session = try lookup.herdOwned(
+                CDWorkingSession.self, id: id, herdID: herdID, in: context
+            ) else { return nil }
+            try Self.validateSessionGraph(session, herdID: herdID)
+            return try Self.makeLifecycleReview(session, herdID: herdID)
+        }
+    }
+
+    private nonisolated static func makeLifecycleReview(
+        _ session: CDWorkingSession, herdID: UUID
+    ) throws -> WorkingSessionLifecycleReview {
+        var records = Set<WorkingSessionOwnedRecord>()
+        for item in (session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? [] {
+            records.insert(.queueLinks(
+                id: try item.requiredID(), animalID: item.animal?.id,
+                collectedFromID: item.collectedFromPasture?.id,
+                destinationID: item.destinationPasture?.id
+            ))
+        }
+        for record in (session.treatmentRecords?.allObjects as? [CDWorkingTreatmentRecord]) ?? [] {
+            records.insert(.treatment(
+                id: try record.requiredID(), date: record.date, itemID: record.treatmentItemID,
+                name: record.itemNameSnapshot, given: record.given, amount: record.doseAmount?.doubleValue,
+                unit: record.doseUnitRawValue, route: record.administrationRouteRawValue,
+                animalSnapshotID: record.animalIDSnapshot, animalID: record.animal?.id
+            ))
+        }
+        for record in (session.healthRecords?.allObjects as? [CDHealthRecord]) ?? [] {
+            records.insert(.health(
+                id: try record.requiredID(), date: record.date, treatment: record.treatment,
+                notes: record.notes, animalID: record.animal?.id
+            ))
+        }
+        for record in (session.pregnancyChecks?.allObjects as? [CDPregnancyCheck]) ?? [] {
+            records.insert(.pregnancy(
+                id: try record.requiredID(), date: record.date, result: record.resultRawValue,
+                technician: record.technician, estimatedDays: record.estimatedDaysPregnant?.intValue,
+                dueDate: record.dueDate, animalID: record.animal?.id, sireID: record.sire?.id
+            ))
+        }
+        let activeAnimals = (session.activeAnimals?.allObjects as? [CDAnimal]) ?? []
+        return WorkingSessionLifecycleReview(
+            herdID: herdID,
+            summary: try WorkingMapper.makeSessionSummary(from: session),
+            detail: try WorkingMapper.makeSessionDetail(from: session),
+            records: records,
+            activeAnimalIDs: Set(try activeAnimals.map { try $0.requiredID() })
+        )
     }
 
     func fetchQueueItemEditor(
@@ -137,6 +196,9 @@ final class CoreDataWorkingRepository:
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            // Validate before Herd-qualified session or queue lookups can
+            // hide records still awaiting their own Herd relationship.
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: sessionID,
@@ -153,7 +215,6 @@ final class CoreDataWorkingRepository:
             ) else {
                 return nil
             }
-            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
             try Self.validateQueueSessionRelationship(
                 queueItem,
                 session: session,
@@ -207,7 +268,7 @@ final class CoreDataWorkingRepository:
 
             _ = try CoreDataWorkingWorkDataMutation.validateReferences(
                 input: input,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -231,6 +292,7 @@ final class CoreDataWorkingRepository:
         forQueueItemID queueItemID: UUID,
         inSessionID sessionID: UUID,
         input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         try WorkingTreatmentPlanRules.validate(input.treatmentEntries)
@@ -250,7 +312,15 @@ final class CoreDataWorkingRepository:
                 in: context
             )
             guard let animal = resolved.animal else {
+                if expected != nil { throw StaleWorkingEditorError() }
                 return
+            }
+            if let expected {
+                try Self.validateSessionGraph(resolved.session, herdID: herd.requiredID())
+                let current = try WorkingMapper.makeQueueItemEditorSnapshot(
+                    session: resolved.session, queueItem: resolved.queueItem, animal: animal
+                )
+                guard current == expected else { throw StaleWorkingEditorError() }
             }
 
             let destination: CDPasture?
@@ -258,7 +328,7 @@ final class CoreDataWorkingRepository:
                 guard let persisted = try lookup.herdOwned(
                     CDPasture.self,
                     id: destinationPastureID,
-                    herdID: herd.id,
+                    herdID: (try herd.requiredID()),
                     in: context
                 ) else {
                     throw WorkingRepositoryError.pastureNotFound
@@ -270,16 +340,18 @@ final class CoreDataWorkingRepository:
 
             _ = try CoreDataWorkingWorkDataMutation.validateReferences(
                 input: workData,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
 
+            let destinationName = try destination.map { try $0.validatedName() }
+
             resolved.queueItem.statusRawValue = statusRawValue
             resolved.queueItem.completedAt = completedAt
             resolved.queueItem.destinationPasture = destination
-            resolved.queueItem.destinationPastureIDSnapshot = destination?.id
-            resolved.queueItem.destinationPastureNameSnapshot = destination?.name
+            resolved.queueItem.destinationPastureIDSnapshot = (try destination.map { try $0.requiredID() })
+            resolved.queueItem.destinationPastureNameSnapshot = destinationName
 
             try CoreDataWorkingWorkDataMutation.replace(
                 session: resolved.session,
@@ -296,6 +368,7 @@ final class CoreDataWorkingRepository:
     func deleteWorkData(
         forQueueItemID queueItemID: UUID,
         inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let lookup = self.lookup
@@ -308,10 +381,18 @@ final class CoreDataWorkingRepository:
                 in: context
             )
             guard let animal = resolved.animal else {
+                if expected != nil { throw StaleWorkingEditorError() }
                 return
             }
+            if let expected {
+                try Self.validateSessionGraph(resolved.session, herdID: herd.requiredID())
+                let current = try WorkingMapper.makeQueueItemEditorSnapshot(
+                    session: resolved.session, queueItem: resolved.queueItem, animal: animal
+                )
+                guard current == expected else { throw StaleWorkingEditorError() }
+            }
 
-            CoreDataWorkingWorkDataMutation.deleteAll(
+            try CoreDataWorkingWorkDataMutation.deleteAll(
                 session: resolved.session,
                 animal: animal,
                 in: context
@@ -326,6 +407,7 @@ final class CoreDataWorkingRepository:
     func completeSession(
         id: UUID,
         assignments: [WorkingQueueDestinationAssignment],
+        expected: WorkingSessionDetailSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let completionDate = dateProvider.now
@@ -335,14 +417,22 @@ final class CoreDataWorkingRepository:
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.sessionNotFound
             }
-            guard let status = WorkingSessionStatus(rawValue: session.statusRawValue) else {
+            if let expected {
+                try Self.validateSessionGraph(session, herdID: herd.requiredID())
+                guard try WorkingMapper.makeSessionDetail(from: session) == expected else {
+                    throw StaleWorkingSessionError()
+                }
+            }
+            _ = try WorkingMapper.sessionDate(session)
+            guard let rawValue = session.statusRawValue,
+                  let status = WorkingSessionStatus(rawValue: rawValue) else {
                 throw CoreDataWorkingMappingError.invalidSessionStatus(
-                    sessionID: session.id,
+                    sessionID: (try session.requiredID()),
                     value: session.statusRawValue
                 )
             }
@@ -350,6 +440,8 @@ final class CoreDataWorkingRepository:
                 throw WorkingRepositoryError.sessionAlreadyFinished
             }
 
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
+            try Self.validateSessionGraph(session, herdID: herd.requiredID())
             let plan = try CoreDataWorkingLifecycleMutation.completionPlan(
                 session: session,
                 assignments: assignments,
@@ -370,6 +462,7 @@ final class CoreDataWorkingRepository:
 
     func reopenSession(
         id: UUID,
+        expected: WorkingSessionLifecycleReview? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let lookup = self.lookup
@@ -377,16 +470,25 @@ final class CoreDataWorkingRepository:
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.sessionNotFound
             }
-            guard let status = WorkingSessionStatus(rawValue: session.statusRawValue) else {
+            _ = try WorkingMapper.sessionDate(session)
+            guard let rawValue = session.statusRawValue,
+                  let status = WorkingSessionStatus(rawValue: rawValue) else {
                 throw CoreDataWorkingMappingError.invalidSessionStatus(
-                    sessionID: session.id,
+                    sessionID: (try session.requiredID()),
                     value: session.statusRawValue
                 )
+            }
+
+            let herdID = try herd.requiredID()
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
+            try Self.validateSessionGraph(session, herdID: herdID)
+            if let expected, try Self.makeLifecycleReview(session, herdID: herdID) != expected {
+                throw StaleWorkingSessionError()
             }
 
             switch status {
@@ -402,6 +504,7 @@ final class CoreDataWorkingRepository:
 
     func deleteSession(
         id: UUID,
+        expected: WorkingSessionLifecycleReview? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         let lookup = self.lookup
@@ -409,16 +512,42 @@ final class CoreDataWorkingRepository:
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.sessionNotFound
             }
 
+            // An imported queue row can temporarily lack its session link and
+            // therefore disappear from session.queueItems. Reject deletion
+            // before restoring animals or deleting session-owned history.
+            try Self.validateSelectedHerdWorkingRecordIdentity(herd: herd, in: context)
             try Self.validateSessionGraph(
                 session,
-                herdID: herd.id
+                herdID: (try herd.requiredID())
             )
+
+            if let expected, try Self.makeLifecycleReview(session, herdID: herd.requiredID()) != expected {
+                throw StaleWorkingSessionError()
+            }
+
+            // Finished sessions may have no animals left in their working pen.
+            // Deleting the session still removes its linked treatment, health,
+            // and pregnancy history, so validate every affected live Animal.
+            let queueAnimals = ((session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? [])
+                .compactMap(\.animal)
+            let treatmentAnimals = ((session.treatmentRecords?.allObjects as? [CDWorkingTreatmentRecord]) ?? [])
+                .compactMap(\.animal)
+            let healthAnimals = ((session.healthRecords?.allObjects as? [CDHealthRecord]) ?? [])
+                .compactMap(\.animal)
+            let pregnancyAnimals = ((session.pregnancyChecks?.allObjects as? [CDPregnancyCheck]) ?? [])
+                .compactMap(\.animal)
+            let activeAnimals = (session.activeAnimals?.allObjects as? [CDAnimal]) ?? []
+            for animal in queueAnimals + treatmentAnimals + healthAnimals + pregnancyAnimals + activeAnimals {
+                _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
+                _ = try CoreDataAnimalProjection.birthDate(animal)
+            }
+
             try CoreDataWorkingLifecycleMutation.restoreOwnedAnimalsBeforeDeleting(
                 session: session,
                 herd: herd
@@ -432,6 +561,7 @@ final class CoreDataWorkingRepository:
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem],
+        expectedTreatments: [WorkingTreatmentPlanItem]? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)? = nil
     ) async throws {
         try WorkingTreatmentPlanRules.validate(plannedTreatments)
@@ -442,14 +572,16 @@ final class CoreDataWorkingRepository:
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.sessionNotFound
             }
-            guard let status = WorkingSessionStatus(rawValue: session.statusRawValue) else {
+            _ = try WorkingMapper.sessionDate(session)
+            guard let rawValue = session.statusRawValue,
+                  let status = WorkingSessionStatus(rawValue: rawValue) else {
                 throw CoreDataWorkingMappingError.invalidSessionStatus(
-                    sessionID: session.id,
+                    sessionID: (try session.requiredID()),
                     value: session.statusRawValue
                 )
             }
@@ -457,6 +589,9 @@ final class CoreDataWorkingRepository:
                 throw WorkingRepositoryError.sessionAlreadyFinished
             }
 
+            if let expectedTreatments, try WorkingMapper.plannedTreatments(session) != expectedTreatments {
+                throw StaleWorkingEditorError()
+            }
             session.plannedTreatmentsData = encodedTreatments
         }
     }
@@ -498,7 +633,7 @@ final class CoreDataWorkingRepository:
                 animal: animal,
                 herd: herd
             )
-            let states = tags.map(CoreDataAnimalProjection.tagState)
+            let states = try tags.map(CoreDataAnimalProjection.tagState)
             if let primaryState = AnimalTagService.primaryTag(in: states),
                let primaryTag = tags.first(where: { $0.id == primaryState.id }) {
                 primaryTag.isActive = false
@@ -517,7 +652,7 @@ final class CoreDataWorkingRepository:
             let replacement = CDAnimalTag(context: context)
             replacement.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDAnimalTag.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -530,18 +665,18 @@ final class CoreDataWorkingRepository:
             replacement.herd = herd
             replacement.animal = animal
 
-            CoreDataAnimalMutation.enforceActivePrimary(
+            try CoreDataAnimalMutation.enforceActivePrimary(
                 in: CoreDataAnimalProjection.managedTags(animal),
-                preferredPrimaryID: replacement.id
+                preferredPrimaryID: (try replacement.requiredID())
             )
 
             resolved.queueItem.animalTagNumberSnapshot = normalizedNumber
-            resolved.queueItem.animalTagColorIDSnapshot = replacementColor?.id
-            CoreDataAnimalMutation.rotateRevision(animal)
+            resolved.queueItem.animalTagColorIDSnapshot = (try replacementColor.map { try $0.requiredID() })
+            try CoreDataAnimalMutation.rotateRevision(animal)
 
             try Self.validateSessionGraph(
                 resolved.session,
-                herdID: herd.id
+                herdID: (try herd.requiredID())
             )
             return try WorkingMapper.makeQueueItemEditorSnapshot(
                 session: resolved.session,
@@ -582,7 +717,7 @@ final class CoreDataWorkingRepository:
             guard let sourcePasture = try lookup.herdOwned(
                 CDPasture.self,
                 id: sourcePastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.pastureNotFound
@@ -602,7 +737,7 @@ final class CoreDataWorkingRepository:
             let session = CDWorkingSession(context: context)
             session.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDWorkingSession.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -610,12 +745,12 @@ final class CoreDataWorkingRepository:
             session.statusRawValue = WorkingSessionStatus.active.rawValue
             session.treatmentTemplateNameSnapshot = templateName
             session.plannedTreatmentsData = plannedTreatmentsData
-            session.sourcePastureIDSnapshot = sourcePasture.id
-            session.sourcePastureNameSnapshot = sourcePasture.name
+            session.sourcePastureIDSnapshot = (try sourcePasture.requiredID())
+            session.sourcePastureNameSnapshot = try sourcePasture.validatedName()
             session.herd = herd
             session.sourcePasture = sourcePasture
 
-            for animal in animals.sorted(by: Self.animalTagOrder) {
+            for animal in try Self.sortedAnimalsByTag(animals) {
                 try Self.collect(
                     animal,
                     into: session,
@@ -626,7 +761,7 @@ final class CoreDataWorkingRepository:
                 )
             }
 
-            return session.id
+            return (try session.requiredID())
         }
     }
 
@@ -645,14 +780,16 @@ final class CoreDataWorkingRepository:
             guard let session = try lookup.herdOwned(
                 CDWorkingSession.self,
                 id: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.sessionNotFound
             }
-            guard let status = WorkingSessionStatus(rawValue: session.statusRawValue) else {
+            _ = try WorkingMapper.sessionDate(session)
+            guard let rawValue = session.statusRawValue,
+                  let status = WorkingSessionStatus(rawValue: rawValue) else {
                 throw CoreDataWorkingMappingError.invalidSessionStatus(
-                    sessionID: session.id,
+                    sessionID: (try session.requiredID()),
                     value: session.statusRawValue
                 )
             }
@@ -662,12 +799,12 @@ final class CoreDataWorkingRepository:
             guard let sourcePasture = session.sourcePasture else {
                 throw WorkingRepositoryError.pastureNotFound
             }
-            guard sourcePasture.herd.id == herd.id,
+            guard sourcePasture.herd?.id == (try herd.requiredID()),
                   sourcePasture.id == session.sourcePastureIDSnapshot else {
                 throw CoreDataWorkingRepositoryError.invalidSnapshotRelationship(
                     relationship: "WorkingSession.sourcePasture",
                     expectedID: session.sourcePastureIDSnapshot,
-                    actualID: sourcePasture.id
+                    actualID: (try sourcePasture.requiredID())
                 )
             }
 
@@ -681,19 +818,19 @@ final class CoreDataWorkingRepository:
             }
 
             let existingAnimalIDs = Set(
-                ((session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? [])
-                    .map(\.animalIDSnapshot)
+                try ((session.queueItems?.allObjects as? [CDWorkingQueueItem]) ?? [])
+                    .map { try WorkingMapper.queueAnimalID(from: $0) }
             )
-            let candidates = animals.map {
+            let candidates = try animals.map {
                 WorkingCollectionCandidate(
-                    animalID: $0.id,
+                    animalID: try $0.requiredID(),
                     activeSessionID: $0.activeWorkingSession?.id
                 )
             }
             try WorkingCollectionRules.validateCollection(
                 existingAnimalIDs: existingAnimalIDs,
                 candidates: candidates,
-                sessionID: session.id
+                sessionID: (try session.requiredID())
             )
 
             guard try animals.allSatisfy({
@@ -702,7 +839,7 @@ final class CoreDataWorkingRepository:
                 throw WorkingRepositoryError.animalNotEligibleForCollection
             }
 
-            for animal in animals.sorted(by: Self.animalTagOrder) {
+            for animal in try Self.sortedAnimalsByTag(animals) {
                 try Self.collect(
                     animal,
                     into: session,
@@ -727,11 +864,17 @@ final class CoreDataWorkingRepository:
             throw HerdRepositoryError.missingHerd
         }
 
+        let selectionRevision = selection.selectionRevision
         let gate = workingWriteGate
         await gate.acquire()
         await animalWriteBoundary.beginAnimalWrite()
 
         do {
+            try Task.checkCancellation()
+            guard selection.currentHerdID == herdID,
+                  selection.selectionRevision == selectionRevision else {
+                throw CancellationError()
+            }
             try pastureResidentWriteCoordinator.beginWorkingWrite()
         } catch {
             animalWriteBoundary.endAnimalWrite()
@@ -767,6 +910,7 @@ final class CoreDataWorkingRepository:
         let animalWriteBoundary = self.animalWriteBoundary
         do {
             let result = try await transactionExecutor.performWrite(
+                herdID: herdID, expectedHerdRoot: selection.selectedRootIdentity,
                 beforeSave: beforeSave,
                 afterTransaction: {
                     animalWriteBoundary.endAnimalWrite()
@@ -775,6 +919,9 @@ final class CoreDataWorkingRepository:
                 guard let herd = try lookup.herd(id: herdID, in: context) else {
                     throw HerdRepositoryError.missingHerd
                 }
+                try CoreDataAnimalMutation.validateLinkedAnimalTags(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedMovementRecords(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedImportedHistoryHerdOwnership(herd: herd, in: context)
                 return try operation(context, herd)
             }
             CoreDataTagColorMaterializationCoordinator.shared.release(
@@ -814,7 +961,8 @@ final class CoreDataWorkingRepository:
             return []
         }
 
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard try lookup.herd(id: herdID, in: context) != nil else {
                 throw HerdRepositoryError.missingHerd
@@ -843,7 +991,8 @@ final class CoreDataWorkingRepository:
             return false
         }
 
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
@@ -851,6 +1000,7 @@ final class CoreDataWorkingRepository:
             let request = NSFetchRequest<CDTagColorDefinition>(
                 entityName: CDTagColorDefinition.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(
                 format: "herd == %@ AND isHidden == NO AND isDefault == YES",
                 herd
@@ -864,7 +1014,8 @@ final class CoreDataWorkingRepository:
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        return (contextFactory.makeReadContext(), herdID)
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        return (contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
     }
 
     // Per-session graph checks cannot detect an application ID reused
@@ -875,23 +1026,34 @@ final class CoreDataWorkingRepository:
         herd: CDHerd,
         in context: NSManagedObjectContext
     ) throws {
+        try CoreDataAnimalMutation.validateLinkedImportedHistoryHerdOwnership(herd: herd, in: context)
         let queueRequest = NSFetchRequest<CDWorkingQueueItem>(
             entityName: CDWorkingQueueItem.coreDataEntityName
         )
+        try CoreDataLookup().scope(queueRequest, toHerd: herd, in: context)
         queueRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        let queueItems = try context.fetch(queueRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            context.fetch(queueRequest),
-            herdID: herd.id
+            queueItems,
+            herdID: (try herd.requiredID())
         )
+        for item in queueItems where item.session == nil {
+            throw CoreDataWorkingRepositoryError.missingQueueSession(queueItemID: (try item.requiredID()))
+        }
 
         let treatmentRequest = NSFetchRequest<CDWorkingTreatmentRecord>(
             entityName: CDWorkingTreatmentRecord.coreDataEntityName
         )
+        try CoreDataLookup().scope(treatmentRequest, toHerd: herd, in: context)
         treatmentRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        let treatmentRecords = try context.fetch(treatmentRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            context.fetch(treatmentRequest),
-            herdID: herd.id
+            treatmentRecords,
+            herdID: (try herd.requiredID())
         )
+        for record in treatmentRecords where record.session == nil {
+            throw CoreDataWorkingRepositoryError.missingTreatmentSession(recordID: (try record.requiredID()))
+        }
 
         // Health and pregnancy checks also belong to the Animal aggregate.
         // Validate their complete Herd scope, including standalone records,
@@ -899,42 +1061,57 @@ final class CoreDataWorkingRepository:
         let healthRequest = NSFetchRequest<CDHealthRecord>(
             entityName: CDHealthRecord.coreDataEntityName
         )
+        try CoreDataLookup().scope(healthRequest, toHerd: herd, in: context)
         healthRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        let healthRecords = try context.fetch(healthRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            context.fetch(healthRequest),
-            herdID: herd.id
+            healthRecords,
+            herdID: (try herd.requiredID())
         )
+        for record in healthRecords where record.workingSession != nil && record.animal == nil {
+            throw CoreDataAnimalRepositoryError.missingHealthAnimalRelationship(
+                recordID: (try record.requiredID())
+            )
+        }
 
         let pregnancyRequest = NSFetchRequest<CDPregnancyCheck>(
             entityName: CDPregnancyCheck.coreDataEntityName
         )
+        try CoreDataLookup().scope(pregnancyRequest, toHerd: herd, in: context)
         pregnancyRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        let pregnancyChecks = try context.fetch(pregnancyRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            context.fetch(pregnancyRequest),
-            herdID: herd.id
+            pregnancyChecks,
+            herdID: (try herd.requiredID())
         )
+        for check in pregnancyChecks where check.workingSession != nil && check.animal == nil {
+            throw CoreDataAnimalRepositoryError.missingPregnancyAnimalRelationship(
+                recordID: (try check.requiredID())
+            )
+        }
     }
 
     nonisolated static func validateSessionGraph(
         _ session: CDWorkingSession,
         herdID: UUID
     ) throws {
+        _ = try WorkingMapper.sessionDate(session)
         try validateHerdOwnership(
             relationship: "WorkingSession.herd",
             expectedHerdID: herdID,
-            actualHerdID: session.herd.id
+            actualHerdID: session.herd?.id
         )
 
         if let sourcePasture = session.sourcePasture {
             try validateHerdOwnership(
                 relationship: "WorkingSession.sourcePasture",
                 expectedHerdID: herdID,
-                actualHerdID: sourcePasture.herd.id
+                actualHerdID: sourcePasture.herd?.id
             )
             try validateSnapshotRelationship(
                 relationship: "WorkingSession.sourcePasture",
                 expectedID: session.sourcePastureIDSnapshot,
-                actualID: sourcePasture.id
+                actualID: (try sourcePasture.requiredID())
             )
         }
 
@@ -954,7 +1131,7 @@ final class CoreDataWorkingRepository:
             try validateHerdOwnership(
                 relationship: "WorkingSession.queueItems",
                 expectedHerdID: herdID,
-                actualHerdID: item.herd.id
+                actualHerdID: item.herd?.id
             )
             try Self.validateQueueSessionRelationship(
                 item,
@@ -966,70 +1143,78 @@ final class CoreDataWorkingRepository:
                 try validateHerdOwnership(
                     relationship: "WorkingQueueItem.animal",
                     expectedHerdID: herdID,
-                    actualHerdID: animal.herd.id
+                    actualHerdID: animal.herd?.id
                 )
                 try validateSnapshotRelationship(
                     relationship: "WorkingQueueItem.animal",
                     expectedID: item.animalIDSnapshot,
-                    actualID: animal.id
+                    actualID: (try animal.requiredID())
                 )
             }
             if let collectedFromPasture = item.collectedFromPasture {
                 try validateHerdOwnership(
                     relationship: "WorkingQueueItem.collectedFromPasture",
                     expectedHerdID: herdID,
-                    actualHerdID: collectedFromPasture.herd.id
+                    actualHerdID: collectedFromPasture.herd?.id
                 )
                 try validateSnapshotRelationship(
                     relationship: "WorkingQueueItem.collectedFromPasture",
                     expectedID: item.collectedFromPastureIDSnapshot,
-                    actualID: collectedFromPasture.id
+                    actualID: (try collectedFromPasture.requiredID())
                 )
             }
             if let destinationPasture = item.destinationPasture {
                 try validateHerdOwnership(
                     relationship: "WorkingQueueItem.destinationPasture",
                     expectedHerdID: herdID,
-                    actualHerdID: destinationPasture.herd.id
+                    actualHerdID: destinationPasture.herd?.id
                 )
                 try validateSnapshotRelationship(
                     relationship: "WorkingQueueItem.destinationPasture",
                     expectedID: item.destinationPastureIDSnapshot,
-                    actualID: destinationPasture.id
+                    actualID: (try destinationPasture.requiredID())
                 )
             }
         }
 
         for record in treatmentRecords {
+            guard record.treatmentItemID != nil,
+                  record.animalIDSnapshot != nil else {
+                throw CoreDataWorkingMappingError.corruptTreatmentRecord(recordID: (try record.requiredID()))
+            }
+            _ = try WorkingMapper.treatmentDate(record)
             try validateHerdOwnership(
                 relationship: "WorkingSession.treatmentRecords",
                 expectedHerdID: herdID,
-                actualHerdID: record.herd.id
+                actualHerdID: record.herd?.id
             )
-            guard record.session.herd.id == herdID else {
+            guard let owningSession = record.session else {
+                throw CoreDataWorkingRepositoryError.missingTreatmentSession(recordID: (try record.requiredID()))
+            }
+            guard owningSession.herd?.id == herdID else {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "WorkingTreatmentRecord.session",
                     expectedHerdID: herdID,
-                    actualHerdID: record.session.herd.id
+                    actualHerdID: owningSession.herd?.id
                 )
             }
-            guard record.session.objectID == session.objectID else {
+            guard owningSession.objectID == session.objectID else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "WorkingTreatmentRecord.session",
-                    expectedSessionID: session.id,
-                    actualSessionID: record.session.id
+                    expectedSessionID: (try session.requiredID()),
+                    actualSessionID: (try owningSession.requiredID())
                 )
             }
             if let animal = record.animal {
                 try validateHerdOwnership(
                     relationship: "WorkingTreatmentRecord.animal",
                     expectedHerdID: herdID,
-                    actualHerdID: animal.herd.id
+                    actualHerdID: animal.herd?.id
                 )
                 try validateSnapshotRelationship(
                     relationship: "WorkingTreatmentRecord.animal",
                     expectedID: record.animalIDSnapshot,
-                    actualID: animal.id
+                    actualID: (try animal.requiredID())
                 )
             }
         }
@@ -1038,33 +1223,38 @@ final class CoreDataWorkingRepository:
             try validateHerdOwnership(
                 relationship: "WorkingSession.healthRecords",
                 expectedHerdID: herdID,
-                actualHerdID: record.herd.id
+                actualHerdID: record.herd?.id
             )
             guard let workingSession = record.workingSession else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "HealthRecord.workingSession",
-                    expectedSessionID: session.id,
+                    expectedSessionID: (try session.requiredID()),
                     actualSessionID: nil
                 )
             }
-            guard workingSession.herd.id == herdID else {
+            guard workingSession.herd?.id == herdID else {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "HealthRecord.workingSession",
                     expectedHerdID: herdID,
-                    actualHerdID: workingSession.herd.id
+                    actualHerdID: workingSession.herd?.id
                 )
             }
             guard workingSession.objectID == session.objectID else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "HealthRecord.workingSession",
-                    expectedSessionID: session.id,
-                    actualSessionID: workingSession.id
+                    expectedSessionID: (try session.requiredID()),
+                    actualSessionID: (try workingSession.requiredID())
+                )
+            }
+            guard let animal = record.animal else {
+                throw CoreDataAnimalRepositoryError.missingHealthAnimalRelationship(
+                    recordID: (try record.requiredID())
                 )
             }
             try validateHerdOwnership(
                 relationship: "HealthRecord.animal",
                 expectedHerdID: herdID,
-                actualHerdID: record.animal.herd.id
+                actualHerdID: animal.herd?.id
             )
         }
 
@@ -1072,39 +1262,44 @@ final class CoreDataWorkingRepository:
             try validateHerdOwnership(
                 relationship: "WorkingSession.pregnancyChecks",
                 expectedHerdID: herdID,
-                actualHerdID: check.herd.id
+                actualHerdID: check.herd?.id
             )
             guard let workingSession = check.workingSession else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "PregnancyCheck.workingSession",
-                    expectedSessionID: session.id,
+                    expectedSessionID: (try session.requiredID()),
                     actualSessionID: nil
                 )
             }
-            guard workingSession.herd.id == herdID else {
+            guard workingSession.herd?.id == herdID else {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "PregnancyCheck.workingSession",
                     expectedHerdID: herdID,
-                    actualHerdID: workingSession.herd.id
+                    actualHerdID: workingSession.herd?.id
                 )
             }
             guard workingSession.objectID == session.objectID else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "PregnancyCheck.workingSession",
-                    expectedSessionID: session.id,
-                    actualSessionID: workingSession.id
+                    expectedSessionID: (try session.requiredID()),
+                    actualSessionID: (try workingSession.requiredID())
+                )
+            }
+            guard let animal = check.animal else {
+                throw CoreDataAnimalRepositoryError.missingPregnancyAnimalRelationship(
+                    recordID: (try check.requiredID())
                 )
             }
             try validateHerdOwnership(
                 relationship: "PregnancyCheck.animal",
                 expectedHerdID: herdID,
-                actualHerdID: check.animal.herd.id
+                actualHerdID: animal.herd?.id
             )
             if let sire = check.sire {
                 try validateHerdOwnership(
                     relationship: "PregnancyCheck.sire",
                     expectedHerdID: herdID,
-                    actualHerdID: sire.herd.id
+                    actualHerdID: sire.herd?.id
                 )
             }
         }
@@ -1113,27 +1308,27 @@ final class CoreDataWorkingRepository:
             try validateHerdOwnership(
                 relationship: "WorkingSession.activeAnimals",
                 expectedHerdID: herdID,
-                actualHerdID: animal.herd.id
+                actualHerdID: animal.herd?.id
             )
             guard let activeSession = animal.activeWorkingSession else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "Animal.activeWorkingSession",
-                    expectedSessionID: session.id,
+                    expectedSessionID: (try session.requiredID()),
                     actualSessionID: nil
                 )
             }
-            guard activeSession.herd.id == herdID else {
+            guard activeSession.herd?.id == herdID else {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "Animal.activeWorkingSession",
                     expectedHerdID: herdID,
-                    actualHerdID: activeSession.herd.id
+                    actualHerdID: activeSession.herd?.id
                 )
             }
             guard activeSession.objectID == session.objectID else {
                 throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                     relationship: "Animal.activeWorkingSession",
-                    expectedSessionID: session.id,
-                    actualSessionID: activeSession.id
+                    expectedSessionID: (try session.requiredID()),
+                    actualSessionID: (try activeSession.requiredID())
                 )
             }
         }
@@ -1142,7 +1337,7 @@ final class CoreDataWorkingRepository:
     private nonisolated static func validateHerdOwnership(
         relationship: String,
         expectedHerdID: UUID,
-        actualHerdID: UUID
+        actualHerdID: UUID?
     ) throws {
         guard actualHerdID == expectedHerdID else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
@@ -1189,26 +1384,26 @@ private extension CoreDataWorkingRepository {
         herd: CDHerd
     ) throws {
         for tag in tags {
-            guard tag.herd.id == herd.id else {
+            guard tag.herd?.id == (try herd.requiredID()) else {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "Animal.tags",
-                    expectedHerdID: herd.id,
-                    actualHerdID: tag.herd.id
+                    expectedHerdID: (try herd.requiredID()),
+                    actualHerdID: tag.herd?.id
                 )
             }
-            guard tag.animal.id == animal.id else {
+            guard tag.animal?.objectID == animal.objectID else {
                 throw CoreDataWorkingRepositoryError.invalidSnapshotRelationship(
                     relationship: "AnimalTag.animal",
-                    expectedID: animal.id,
-                    actualID: tag.animal.id
+                    expectedID: (try animal.requiredID()),
+                    actualID: tag.animal?.id
                 )
             }
             if let color = tag.color,
-               color.herd.id != herd.id {
+               color.herd?.id != (try herd.requiredID()) {
                 throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                     relationship: "AnimalTag.color",
-                    expectedHerdID: herd.id,
-                    actualHerdID: color.herd.id
+                    expectedHerdID: (try herd.requiredID()),
+                    actualHerdID: color.herd?.id
                 )
             }
         }
@@ -1219,18 +1414,22 @@ private extension CoreDataWorkingRepository {
         session: CDWorkingSession,
         herdID: UUID
     ) throws {
-        guard queueItem.session.herd.id == herdID else {
+        _ = try WorkingMapper.queueAnimalID(from: queueItem)
+        guard let owningSession = queueItem.session else {
+            throw CoreDataWorkingRepositoryError.missingQueueSession(queueItemID: (try queueItem.requiredID()))
+        }
+        guard owningSession.herd?.id == herdID else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.session",
                 expectedHerdID: herdID,
-                actualHerdID: queueItem.session.herd.id
+                actualHerdID: owningSession.herd?.id
             )
         }
-        guard queueItem.session.objectID == session.objectID else {
+        guard owningSession.objectID == session.objectID else {
             throw CoreDataWorkingRepositoryError.invalidSessionRelationship(
                 relationship: "WorkingQueueItem.session",
-                expectedSessionID: session.id,
-                actualSessionID: queueItem.session.id
+                expectedSessionID: (try session.requiredID()),
+                actualSessionID: (try owningSession.requiredID())
             )
         }
     }
@@ -1249,14 +1448,16 @@ private extension CoreDataWorkingRepository {
         guard let session = try lookup.herdOwned(
             CDWorkingSession.self,
             id: sessionID,
-            herdID: herd.id,
+            herdID: (try herd.requiredID()),
             in: context
         ) else {
             throw WorkingRepositoryError.sessionNotFound
         }
-        guard let status = WorkingSessionStatus(rawValue: session.statusRawValue) else {
+        _ = try WorkingMapper.sessionDate(session)
+        guard let rawValue = session.statusRawValue,
+                  let status = WorkingSessionStatus(rawValue: rawValue) else {
             throw CoreDataWorkingMappingError.invalidSessionStatus(
-                sessionID: session.id,
+                sessionID: (try session.requiredID()),
                 value: session.statusRawValue
             )
         }
@@ -1267,7 +1468,7 @@ private extension CoreDataWorkingRepository {
         guard let queueItem = try lookup.herdOwned(
             CDWorkingQueueItem.self,
             id: queueItemID,
-            herdID: herd.id,
+            herdID: (try herd.requiredID()),
             in: context
         ) else {
             throw WorkingRepositoryError.queueItemNotFound
@@ -1275,10 +1476,12 @@ private extension CoreDataWorkingRepository {
         try validateQueueSessionRelationship(
             queueItem,
             session: session,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
 
-        guard queueItem.animal?.id == queueItem.animalIDSnapshot || queueItem.animal == nil else {
+        _ = try CoreDataWorkingLifecycleMutation.validatedQueueItems(session, herd: herd)
+
+        guard (try queueItem.animal.map { try $0.requiredID() }) == queueItem.animalIDSnapshot || queueItem.animal == nil else {
             throw CoreDataWorkingRepositoryError.invalidSnapshotRelationship(
                 relationship: "WorkingQueueItem.animal",
                 expectedID: queueItem.animalIDSnapshot,
@@ -1286,11 +1489,11 @@ private extension CoreDataWorkingRepository {
             )
         }
 
-        if let animal = queueItem.animal, animal.herd.id != herd.id {
+        if let animal = queueItem.animal, animal.herd?.id != (try herd.requiredID()) {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.animal",
-                expectedHerdID: herd.id,
-                actualHerdID: animal.herd.id
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: animal.herd?.id
             )
         }
 
@@ -1357,17 +1560,27 @@ private extension CoreDataWorkingRepository {
         guard let currentPasture = animal.currentPasture else {
             return false
         }
-        guard currentPasture.herd.id == sourcePasture.herd.id else {
+        guard let animalHerdID = animal.herd?.id else {
+            throw CoreDataAnimalRepositoryError.missingAnimalHerdRelationship(animalID: (try animal.requiredID()))
+        }
+        guard let sourceHerdID = sourcePasture.herd?.id else {
+            throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
+                relationship: "WorkingSession.sourcePasture",
+                expectedHerdID: animalHerdID,
+                actualHerdID: nil
+            )
+        }
+        guard currentPasture.herd?.id == sourceHerdID else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "Animal.currentPasture",
-                expectedHerdID: sourcePasture.herd.id,
-                actualHerdID: currentPasture.herd.id
+                expectedHerdID: sourceHerdID,
+                actualHerdID: currentPasture.herd?.id
             )
         }
 
         return try CoreDataAnimalProjection.status(animal) == .active
             && !animal.isArchived
-            && currentPasture.id == sourcePasture.id
+            && currentPasture.id == (try sourcePasture.requiredID())
             && animal.activeWorkingSession == nil
     }
 
@@ -1379,33 +1592,33 @@ private extension CoreDataWorkingRepository {
         lookup: CoreDataLookup,
         in context: NSManagedObjectContext
     ) throws {
-        guard animal.herd.id == herd.id else {
+        guard animal.herd?.id == (try herd.requiredID()) else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.animal",
-                expectedHerdID: herd.id,
-                actualHerdID: animal.herd.id
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: animal.herd?.id
             )
         }
-        guard sourcePasture.herd.id == herd.id else {
+        guard sourcePasture.herd?.id == (try herd.requiredID()) else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.collectedFromPasture",
-                expectedHerdID: herd.id,
-                actualHerdID: sourcePasture.herd.id
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: sourcePasture.herd?.id
             )
         }
-        guard session.herd.id == herd.id else {
+        guard session.herd?.id == (try herd.requiredID()) else {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.session",
-                expectedHerdID: herd.id,
-                actualHerdID: session.herd.id
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: session.herd?.id
             )
         }
 
-        let primary = CoreDataAnimalProjection.primaryTagFields(
+        let primary = try CoreDataAnimalProjection.primaryTagFields(
             CoreDataAnimalProjection.managedTags(animal)
         )
-        let damPrimary = animal.dam.map {
-            CoreDataAnimalProjection.primaryTagFields(
+        let damPrimary = try animal.dam.map {
+            try CoreDataAnimalProjection.primaryTagFields(
                 CoreDataAnimalProjection.managedTags($0)
             )
         }
@@ -1414,32 +1627,32 @@ private extension CoreDataWorkingRepository {
                 from: damPrimary?.number ?? ""
             )
         }
-        if let dam = animal.dam, dam.herd.id != herd.id {
+        if let dam = animal.dam, dam.herd?.id != (try herd.requiredID()) {
             throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
                 relationship: "WorkingQueueItem.animal.dam",
-                expectedHerdID: herd.id,
-                actualHerdID: dam.herd.id
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: dam.herd?.id
             )
         }
 
         let item = CDWorkingQueueItem(context: context)
         item.id = try CoreDataAnimalMutation.uniqueID(
             for: CDWorkingQueueItem.self,
-            herdID: herd.id,
+            herdID: (try herd.requiredID()),
             lookup: lookup,
             in: context
         )
         item.statusRawValue = WorkingQueueStatus.queued.rawValue
         item.completedAt = nil
-        item.animalIDSnapshot = animal.id
+        item.animalIDSnapshot = (try animal.requiredID())
         item.animalTagNumberSnapshot = primary.number
         item.animalTagColorIDSnapshot = primary.colorID
         item.animalNameSnapshot = animal.name
         item.animalSexRawValueSnapshot = try CoreDataAnimalProjection.sex(animal).rawValue
         item.animalDamDisplayTagNumberSnapshot = damDisplayTagNumber
         item.animalDamDisplayTagColorIDSnapshot = damPrimary?.colorID
-        item.collectedFromPastureIDSnapshot = sourcePasture.id
-        item.collectedFromPastureNameSnapshot = sourcePasture.name
+        item.collectedFromPastureIDSnapshot = (try sourcePasture.requiredID())
+        item.collectedFromPastureNameSnapshot = try sourcePasture.validatedName()
         item.destinationPastureIDSnapshot = nil
         item.destinationPastureNameSnapshot = nil
         item.herd = herd
@@ -1450,24 +1663,27 @@ private extension CoreDataWorkingRepository {
 
         animal.currentPasture = nil
         animal.activeWorkingSession = session
-        CoreDataAnimalMutation.rotateRevision(animal)
+        try CoreDataAnimalMutation.rotateRevision(animal)
     }
 
-    nonisolated static func animalTagOrder(
-        _ lhs: CDAnimal,
-        _ rhs: CDAnimal
-    ) -> Bool {
-        let lhsTag = CoreDataAnimalProjection.primaryTagFields(
-            CoreDataAnimalProjection.managedTags(lhs)
-        ).number
-        let rhsTag = CoreDataAnimalProjection.primaryTagFields(
-            CoreDataAnimalProjection.managedTags(rhs)
-        ).number
-        let comparison = lhsTag.localizedStandardCompare(rhsTag)
-        if comparison != .orderedSame {
-            return comparison == .orderedAscending
+    nonisolated static func sortedAnimalsByTag(
+        _ animals: [CDAnimal]
+    ) throws -> [CDAnimal] {
+        let keyed = try animals.map { animal in
+            (
+                animal: animal,
+                tag: try CoreDataAnimalProjection.primaryTagFields(
+                    CoreDataAnimalProjection.managedTags(animal)
+                ).number
+            )
         }
-        return lhs.id.uuidString < rhs.id.uuidString
+        return try keyed.sorted { lhs, rhs in
+            let comparison = lhs.tag.localizedStandardCompare(rhs.tag)
+            if comparison != .orderedSame {
+                return comparison == .orderedAscending
+            }
+            return (try lhs.animal.requiredID()).uuidString < (try rhs.animal.requiredID()).uuidString
+        }.map(\.animal)
     }
 }
 

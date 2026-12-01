@@ -1,0 +1,384 @@
+import Foundation
+import Observation
+
+enum HerdDirectoryError: LocalizedError, Equatable {
+    case creationInProgress
+    case pendingHerdUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .creationInProgress:
+            return "A Herd is already being created. Finish that request before creating another."
+        case .pendingHerdUnavailable:
+            return "This Herd is no longer available. Refresh the list to check for it or choose another Herd."
+        }
+    }
+}
+
+enum HerdInventoryState: Equatable {
+    case loading
+    case available
+    case incomplete
+    case unavailable
+    case waitingForImport
+    case importUnavailable
+    case accountUnavailable
+    case accountChanged
+    case ambiguous
+}
+
+/// Coordinates the Herd list with the authoritative, persisted app selection.
+/// No item is selected from a cached list without refreshing store access first.
+@MainActor
+@Observable
+final class HerdDirectoryController {
+    @ObservationIgnored private let repository: any HerdRepository
+    @ObservationIgnored private let selection: AppCurrentHerdSelection
+    @ObservationIgnored private let validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)?
+    @ObservationIgnored private let readImportState: @MainActor () -> HerdImportState
+    @ObservationIgnored private var selectionGeneration: UInt64 = 0
+    @ObservationIgnored private var isCreatingHerd = false
+    @ObservationIgnored private var initialRestorationPending: Bool
+    @ObservationIgnored private var isRestoring = false
+    private var hasIncompleteOwnedRoots = false
+
+    private(set) var herds: [AccessibleHerd] = []
+    private(set) var inventoryState: HerdInventoryState = .loading
+    private(set) var hasUnresolvedSharingMetadata = false
+    private(set) var errorMessage: String?
+
+    private var importedIntegrity: [String: ImportedIntegritySummary] = [:]
+    @ObservationIgnored private var requestInspection: (() -> UInt64)?
+    private var pendingInspectionRevision: UInt64?
+    private(set) var integrityInspectionFailed = false
+
+    var canInspectIntegrity: Bool {
+        requestInspection != nil && !readImportState().blocksHerdAccess
+    }
+
+    var isCheckingIntegrity: Bool { pendingInspectionRevision != nil }
+
+    var observedIntegritySummary: ImportedIntegritySummary? {
+        guard !readImportState().blocksHerdAccess, !importedIntegrity.isEmpty else { return nil }
+        let values = importedIntegrity.values
+        return ImportedIntegritySummary(
+            incomplete: values.reduce(0) { $0 + $1.incomplete },
+            duplicateIDs: values.reduce(0) { $0 + $1.duplicateIDs },
+            foreignLinks: values.reduce(0) { $0 + $1.foreignLinks },
+            primaryConflicts: values.reduce(0) { $0 + $1.primaryConflicts },
+            sessionConflicts: values.reduce(0) { $0 + $1.sessionConflicts },
+            logicalDuplicates: values.reduce(0) { $0 + $1.logicalDuplicates },
+            potentialPastureConflicts: values.reduce(0) { $0 + $1.potentialPastureConflicts }
+        )
+    }
+
+    func configureIntegrityInspection(_ request: @escaping () -> UInt64) {
+        requestInspection = request
+    }
+
+    func recheckIntegrity() {
+        guard canInspectIntegrity, !isCheckingIntegrity, let requestInspection else { return }
+        integrityInspectionFailed = false
+        pendingInspectionRevision = requestInspection()
+    }
+
+    func recordCompletedIntegrityInspection(
+        revision: UInt64,
+        summaries: [String: ImportedIntegritySummary]?
+    ) {
+        guard pendingInspectionRevision == revision else { return }
+        pendingInspectionRevision = nil
+        guard !readImportState().blocksHerdAccess else {
+            importedIntegrity.removeAll()
+            integrityInspectionFailed = false
+            return
+        }
+        if let summaries {
+            importedIntegrity = summaries
+        } else {
+            integrityInspectionFailed = true
+        }
+    }
+
+    var observedIntegrityConflicts: Int {
+        guard !readImportState().blocksHerdAccess else { return 0 }
+        return importedIntegrity.values.reduce(0) { $0 + $1.conflictCount }
+    }
+
+    var observedIncompleteRecords: Int {
+        guard !readImportState().blocksHerdAccess else { return 0 }
+        return importedIntegrity.values.reduce(0) { $0 + $1.incomplete }
+    }
+
+    var hasObservedIntegrity: Bool { !importedIntegrity.isEmpty }
+
+    func recordImportedIntegrity(storeID: String, summary: ImportedIntegritySummary?) {
+        importedIntegrity[storeID] = summary
+    }
+
+    var selectedHerdID: UUID? { selection.currentHerdID }
+
+    /// Use the store-qualified root, not a name or an application UUID alone.
+    var selectedHerd: AccessibleHerd? {
+        guard !readImportState().blocksHerdAccess,
+              let id = selection.currentHerdID,
+              let root = selection.selectedRootIdentity else { return nil }
+        return herds.first { $0.id == id && $0.rootIdentity == root }
+    }
+
+    var canCreateHerd: Bool {
+        guard !hasIncompleteOwnedRoots else { return false }
+        switch inventoryState {
+        case .available, .incomplete, .waitingForImport, .importUnavailable: return true
+        case .loading, .unavailable, .accountUnavailable, .accountChanged, .ambiguous: return false
+        }
+    }
+
+    init(
+        repository: any HerdRepository,
+        selection: AppCurrentHerdSelection,
+        validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)? = nil,
+        readImportState: @escaping @MainActor () -> HerdImportState = { .localOnly }
+    ) {
+        self.repository = repository
+        self.selection = selection
+        self.validateReadiness = validateReadiness
+        self.readImportState = readImportState
+        self.initialRestorationPending = selection.currentHerdID == nil && selection.hasRememberedHerd
+    }
+
+    @discardableResult
+    func refresh(reportErrors: Bool = true) -> Bool {
+        do {
+            let accessible = try readAccessibleHerds()
+            let previouslySelectedHerdID = selection.currentHerdID
+            selection.revalidateActiveHerd(from: accessible)
+            if selection.currentHerdID != previouslySelectedHerdID {
+                selectionGeneration &+= 1
+                initialRestorationPending = false
+            }
+            herds = accessible
+            if reportErrors {
+                errorMessage = nil
+            }
+            return true
+        } catch {
+            // Background import refresh must not repeatedly present error
+            // dialogs; manual refresh still reports actionable failures.
+            // Preserve the last good list and selection on transient errors.
+            if reportErrors {
+                errorMessage = error.localizedDescription
+            }
+            return false
+        }
+    }
+
+    /// A missing root after a successful inventory refresh is no longer an
+    /// import-readiness retry candidate. Inventory failures are inconclusive:
+    /// keep waiting rather than treating a temporary store error as revocation.
+    func shouldContinueWaitingForHerd(id: UUID) -> Bool {
+        refresh(reportErrors: false)
+        switch inventoryState {
+        case .loading, .unavailable, .incomplete, .waitingForImport, .importUnavailable:
+            // A pending or failed import is not proof of removal.
+            return true
+        case .accountUnavailable, .accountChanged:
+            return false
+        case .available, .ambiguous:
+            return herds.contains { $0.id == id }
+        }
+    }
+
+    func selectHerd(id: UUID) throws {
+        initialRestorationPending = false
+        let accessible = try readAccessibleHerds()
+        try selection.selectAccessibleHerd(id, from: accessible)
+        selectionGeneration &+= 1
+        herds = accessible
+        errorMessage = nil
+    }
+
+    /// Do not publish a partially imported Herd into the active repository graph.
+    func selectHerdWhenReady(
+        id: UUID,
+        expectedRoot: AccessibleHerd? = nil,
+        restoring: Bool = false
+    ) async throws {
+        if !restoring {
+            initialRestorationPending = false
+            selectionGeneration &+= 1
+        }
+        let accessible = try readAccessibleHerds()
+        let matching = accessible.filter { $0.id == id }
+        guard matching.count == 1, let originalHerd = matching.first else {
+            throw HerdRepositoryError.missingHerd
+        }
+        // A pending import retry must continue opening the root the user tapped,
+        // not a replacement from another store (or another root in that store)
+        // that happens to reuse its UUID.
+        if let expectedRoot,
+           (expectedRoot.id != originalHerd.id ||
+            expectedRoot.category != originalHerd.category ||
+            expectedRoot.rootIdentity != originalHerd.rootIdentity) {
+            throw HerdDirectoryError.pendingHerdUnavailable
+        }
+        let previousSelection = selection.currentHerdID
+        let originatingSelectionRevision = selection.selectionRevision
+        let originatingGeneration = selectionGeneration
+        do {
+            try await validateReadiness?(originalHerd)
+        } catch {
+            // Cancellation may race with an import-readiness failure. Report
+            // cancellation rather than letting the chooser schedule a retry.
+            try Task.checkCancellation()
+            throw error
+        }
+        try Task.checkCancellation()
+        guard selection.currentHerdID == previousSelection,
+              selection.selectionRevision == originatingSelectionRevision,
+              selectionGeneration == originatingGeneration else {
+            throw CancellationError()
+        }
+        // A replaced root is not authorized by the previous root's readiness
+        // result, even when it reuses the same UUID and store category. A
+        // normal rename does not change the original creation timestamp.
+        let current = try readAccessibleHerds()
+        let currentMatching = current.filter { $0.id == id }
+        guard currentMatching.count == 1,
+              currentMatching[0].category == originalHerd.category,
+              currentMatching[0].rootIdentity == originalHerd.rootIdentity else {
+            throw HerdDirectoryError.pendingHerdUnavailable
+        }
+        try selection.selectAccessibleHerd(id, from: current)
+        initialRestorationPending = false
+        selectionGeneration &+= 1
+        herds = current
+        errorMessage = nil
+    }
+
+    /// Restore only the exact remembered root, after its records are ready.
+    /// User selection or creation takes precedence over any pending startup retry.
+    func restoreRememberedHerdIfReady() async {
+        guard initialRestorationPending, !isRestoring,
+              selection.currentHerdID == nil,
+              let herd = selection.rememberedAccessibleHerd(from: herds) else { return }
+        isRestoring = true
+        defer { isRestoring = false }
+        do {
+            try await selectHerdWhenReady(id: herd.id, expectedRoot: herd, restoring: true)
+        } catch {
+            // Retain the preference and let import/inventory refresh retry.
+            // Manual choice remains available at every point.
+        }
+    }
+
+    @discardableResult
+    func createOwnedHerd(named name: String) async throws -> HerdSummary {
+        guard !isCreatingHerd else { throw HerdDirectoryError.creationInProgress }
+        initialRestorationPending = false
+        selectionGeneration &+= 1
+        isCreatingHerd = true
+        defer { isCreatingHerd = false }
+
+        try Task.checkCancellation()
+        // A failed first inventory read is not proof that the cloud or local
+        // database contains no Herds. Never create a new root in that state.
+        _ = try readAccessibleHerds()
+        guard canCreateHerd else { throw HerdRepositoryError.incompleteOwnedHerdImport }
+        let originatingSelection = selection.currentHerdID
+        let originatingSelectionRevision = selection.selectionRevision
+        let originatingGeneration = selectionGeneration
+        let created = try await repository.createOwnedHerd(named: name)
+
+        // Creation may have committed before the chooser was dismissed or
+        // another Herd was selected. Keep the new root without changing the
+        // active Herd for an obsolete request.
+        guard !Task.isCancelled,
+              selection.currentHerdID == originatingSelection,
+              selection.selectionRevision == originatingSelectionRevision,
+              selectionGeneration == originatingGeneration else {
+            refresh(reportErrors: false)
+            return created
+        }
+
+        // The repository has committed the new root. Failure to reload the
+        // inventory must not be reported as failed creation: retrying Create
+        // would persist an unintended second Herd.
+        do {
+            try selectHerd(id: created.id)
+        } catch {
+            errorMessage = "\"\(created.name)\" was created, but could not be opened. " +
+                "Refresh Herds and select it. \(error.localizedDescription)"
+        }
+        return created
+    }
+
+    private func readAccessibleHerds() throws -> [AccessibleHerd] {
+        do {
+            let importState = readImportState()
+            if importState.blocksHerdAccess {
+                throw HerdRepositoryError.accountUnavailable
+            }
+            let inventory = try repository.fetchHerdInventory()
+            hasIncompleteOwnedRoots = inventory.hasIncompleteOwnedRoots
+            hasUnresolvedSharingMetadata = inventory.hasUnresolvedSharingMetadata ||
+                inventory.herds.contains { $0.sharingMetadata == .unavailable }
+            if !inventory.ambiguousHerdIDs.isEmpty {
+                inventoryState = .ambiguous
+            } else if inventory.hasIncompleteRoots {
+                inventoryState = importState == .localOnly ? .unavailable : .incomplete
+            } else {
+                switch importState {
+                case .localOnly, .complete: inventoryState = .available
+                case .waiting: inventoryState = .waitingForImport
+                case .failed: inventoryState = .importUnavailable
+                case .accountUnavailable, .accountChanged: break
+                }
+            }
+            return inventory.herds
+        } catch {
+            if (error as? HerdRepositoryError) == .accountUnavailable {
+                let state = readImportState()
+                inventoryState = state == .accountChanged ? .accountChanged : .accountUnavailable
+                if state == .accountChanged { initialRestorationPending = false }
+                selection.deferCurrentHerdUntilImportReady()
+                selectionGeneration &+= 1
+                herds = []
+                hasUnresolvedSharingMetadata = false
+                importedIntegrity.removeAll()
+                pendingInspectionRevision = nil
+                integrityInspectionFailed = false
+                throw error
+            }
+            inventoryState = .unavailable
+            // Every inventory caller must fail closed when the currently
+            // selected root no longer identifies exactly one owning store.
+            // Preserve its remembered UUID for an explicit later reopening.
+            if let activeID = selection.currentHerdID,
+               let persistenceError = error as? CoreDataPersistenceError {
+                switch persistenceError {
+                case .duplicateApplicationID(let entity, let id, _)
+                    where entity == CDHerd.coreDataEntityName && id == activeID:
+                    selection.deferCurrentHerdUntilImportReady()
+                    selectionGeneration &+= 1
+                    herds = []
+                case .unresolvedHerdStore(let id) where id == activeID:
+                    selection.deferCurrentHerdUntilImportReady()
+                    selectionGeneration &+= 1
+                    herds = []
+                default:
+                    break
+                }
+            }
+            throw error
+        }
+    }
+
+    func report(_ error: Error) {
+        errorMessage = error.localizedDescription
+    }
+
+    func dismissError() {
+        errorMessage = nil
+    }
+}

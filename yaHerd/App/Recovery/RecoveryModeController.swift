@@ -50,7 +50,18 @@ final class RecoveryModeController: ObservableObject {
     return "yaHerd-Recovery-\(formatter.string(from: .now)).tar"
   }
 
-  func prepareExport() {
+  /// Only an explicitly requested backup of a known local-only store may
+  /// include database bytes. Mirrored or uncertain stores are diagnostics-only.
+  var canExportLocalBackup: Bool {
+    guard context.hasInMemoryStore,
+          let directory = try? applicationSupportDirectoryURL().appendingPathComponent("yaHerd", isDirectory: true)
+    else { return false }
+    let privateURL = directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
+    return !CloudKitStoreAccountBinding.mayContainCloudRecords(at: privateURL, fileManager: fileManager) &&
+        fileManager.fileExists(atPath: privateURL.path)
+  }
+
+  func prepareExport(includeLocalBackup: Bool = false) {
     guard !isPreparingExport else { return }
     isPreparingExport = true
     exportErrorMessage = nil
@@ -61,7 +72,7 @@ final class RecoveryModeController: ObservableObject {
       if let diagnosticsErrorMessage {
         throw RecoveryStoreInventoryError.unavailable(diagnosticsErrorMessage)
       }
-      let entries = try makeRecoveryArchiveEntries()
+      let entries = try makeRecoveryArchiveEntries(includeLocalBackup: includeLocalBackup)
       let archive = try RecoveryTarArchiveBuilder.makeArchive(entries: entries)
       exportDocument = RecoveryArchiveDocument(data: archive)
     } catch {
@@ -110,28 +121,54 @@ final class RecoveryModeController: ObservableObject {
     defer { isCheckingPersistentStore = false }
 
     do {
-      let storeURL = try existingCoreDataStoreURL()
-      let assembly = try await CoreDataPersistenceAssembly.load(
-        storeURL: storeURL,
-        accessMode: .readOnly
+      let directory = try applicationSupportDirectoryURL()
+        .appendingPathComponent("yaHerd", isDirectory: true)
+      let sharedURL = directory.appendingPathComponent(
+        CoreDataPersistentContainer.sharedStoreFileName
       )
-      // Reading the current store verifies that this is a usable Core Data
-      // graph rather than merely an openable empty SQLite file.
-      let context = assembly.contextFactory.makeReadContext()
-      let herdCount = try context.performAndWait {
-        try context.count(for: NSFetchRequest<CDHerd>(
-          entityName: CDHerd.coreDataEntityName
-        ))
+      let sharedExists = fileManager.fileExists(atPath: sharedURL.path)
+      let sharedJournalExists = ["-wal", "-shm", "-journal"].contains {
+        fileManager.fileExists(atPath: sharedURL.path + $0)
       }
-      guard herdCount == 1 else {
-        if herdCount == 0 {
-          throw HerdRepositoryError.missingHerd
+      var openedStores: [String] = []
+      var failures: [String] = []
+
+      // Inspect each existing store independently. A failed shared store must
+      // not prevent diagnosis of the private store, or vice versa.
+      do {
+        let storeURL = try existingCoreDataStoreURL()
+        _ = try await probeHerdCount(at: storeURL)
+        openedStores.append("Private store opened read-only.")
+      } catch {
+        failures.append("Private store: " + UserVisibleErrorMessage.make(error))
+      }
+
+      if sharedExists {
+        do {
+          let values = try sharedURL.resourceValues(forKeys: [.isRegularFileKey])
+          guard values.isRegularFile == true else {
+            throw RecoveryStoreProbeError.invalidSharedStore
+          }
+          _ = try await probeHerdCount(at: sharedURL)
+          openedStores.append("Shared store opened read-only.")
+        } catch {
+          failures.append("Shared store: " + UserVisibleErrorMessage.make(error))
         }
-        throw CoreDataAppHerdBootstrapError.multipleLocalHerds(count: herdCount)
+      } else if sharedJournalExists {
+        failures.append("Shared store: " + RecoveryStoreProbeError.missingSharedStore.localizedDescription)
       }
-      storeCheckResult = .succeeded(
-        "The persistent Core Data store opened read-only. No repair, migration, or write was performed. Recovery mode stays read-only for this launch. Restart yaHerd to retry normal storage."
-      )
+
+      if failures.isEmpty {
+        storeCheckResult = .succeeded(
+          (openedStores + ["No repair, migration, or write was performed. Recovery mode stays read-only for this launch. Restart yaHerd to retry normal storage."])
+            .joined(separator: "\n")
+        )
+      } else {
+        storeCheckResult = .failed(
+          (openedStores + failures + ["No repair, migration, or write was performed. Recovery mode remains read-only."])
+            .joined(separator: "\n")
+        )
+      }
     } catch {
       storeCheckResult = .failed(
         "The persistent Core Data store still could not be opened read-only: \(UserVisibleErrorMessage.make(error))"
@@ -139,23 +176,39 @@ final class RecoveryModeController: ObservableObject {
     }
   }
 
-  private func makeRecoveryArchiveEntries() throws -> [RecoveryArchiveEntry] {
+  private func probeHerdCount(at storeURL: URL) async throws -> Int {
+    let assembly = try await CoreDataPersistenceAssembly.load(
+      storeURL: storeURL,
+      accessMode: .readOnly
+    )
+    let context = assembly.contextFactory.makeReadContext()
+    return try context.performAndWait {
+      try context.count(for: NSFetchRequest<CDHerd>(
+        entityName: CDHerd.coreDataEntityName
+      ))
+    }
+  }
+
+  private func makeRecoveryArchiveEntries(includeLocalBackup: Bool) throws -> [RecoveryArchiveEntry] {
     let storeFiles = try recoverableStoreFiles()
+    guard !includeLocalBackup || canExportLocalBackup else {
+      throw RecoveryStoreInventoryError.unavailable("Account-protected or shared stores cannot be exported.")
+    }
+    let backupFiles = includeLocalBackup ? storeFiles.filter {
+      $0.archiveName == CoreDataPersistentContainer.storeFileName ||
+        $0.archiveName.hasPrefix(CoreDataPersistentContainer.storeFileName + "-")
+    } : []
     let diagnosticsData = try makeDiagnosticsJSON(
       snapshot: diagnostics,
-      storeFiles: storeFiles
+      storeFiles: storeFiles,
+      includesLocalBackup: includeLocalBackup
     )
     let readme = """
       yaHerd recovery export
 
-      This archive was created while yaHerd was running in read-only recovery mode.
-      Data changes were disabled and were not written to the in-memory recovery store.
-
-      Contents:
-      - RecoveryDiagnostics.json: launch, build, and local store file inventory details.
-      - Storage/: copies of discoverable Core Data SQLite and its journal files.
-
-      Keep this archive private. Store files may contain herd and animal records.
+      No repair, replacement, migration or write to the original stores was performed.
+      RecoveryDiagnostics.json contains build and file inventory metadata, not record contents.
+      \(includeLocalBackup ? "Storage/ contains the explicitly requested local-only database and journal files. Keep these files private." : "No database, journal, account binding, invitation or share metadata is included.")
       """
 
     var entries = [
@@ -171,7 +224,7 @@ final class RecoveryModeController: ObservableObject {
       ),
     ]
 
-    for file in storeFiles {
+    for file in backupFiles {
       let data = try Data(contentsOf: file.url, options: [.mappedIfSafe])
       entries.append(
         RecoveryArchiveEntry(
@@ -187,18 +240,19 @@ final class RecoveryModeController: ObservableObject {
 
   private func makeDiagnosticsJSON(
     snapshot: RecoveryStorageDiagnostics,
-    storeFiles: [RecoverableStoreFile]
+    storeFiles: [RecoverableStoreFile],
+    includesLocalBackup: Bool
   ) throws -> Data {
     let launchSnapshot = AppLaunchDiagnostics.snapshot()
     let payload: [String: Any] = [
       "generatedAt": ISO8601DateFormatter().string(from: snapshot.generatedAt),
       "recoveryEnteredAt": ISO8601DateFormatter().string(from: context.enteredAt),
       "actualStorageMode": launchSnapshot.actualStorageMode.rawValue,
-      "startupError": context.startupError,
+      "includesLocalBackup": includesLocalBackup,
       "bundleIdentifier": Bundle.main.bundleIdentifier ?? "Unknown",
       "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown",
       "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown",
-      "recoveryStoreIsInMemory": true,
+      "recoveryStoreIsInMemory": context.hasInMemoryStore,
       "dataMutationsAllowed": false,
       "recoverableStoreFiles": storeFiles.map { file in
         [
@@ -253,10 +307,13 @@ final class RecoveryModeController: ObservableObject {
     // This path mirrors CoreDataPersistentContainer.defaultStoreURL without
     // creating a directory merely to prepare diagnostics.
     let directory = appSupportURL.appendingPathComponent("yaHerd", isDirectory: true)
-    let storeName = CoreDataPersistentContainer.storeFileName
-    let allowedNames = Set(
-      ["", "-wal", "-shm", "-journal"].map { storeName + $0 }
-    )
+    let storeNames = [
+      CoreDataPersistentContainer.storeFileName,
+      CoreDataPersistentContainer.sharedStoreFileName
+    ]
+    let allowedNames = Set(storeNames.flatMap { name in
+      ["", "-wal", "-shm", "-journal"].map { name + $0 }
+    })
     let keys: Set<URLResourceKey> = [
       .isRegularFileKey,
       .fileSizeKey,
@@ -316,6 +373,8 @@ private enum RecoveryStoreInventoryError: LocalizedError {
 private enum RecoveryStoreProbeError: LocalizedError {
   case missingMainStore
   case invalidMainStore
+  case missingSharedStore
+  case invalidSharedStore
 
   var errorDescription: String? {
     switch self {
@@ -323,6 +382,10 @@ private enum RecoveryStoreProbeError: LocalizedError {
       "The Core Data SQLite store does not exist. No replacement store was created."
     case .invalidMainStore:
       "The Core Data store path is not a regular file. No repair or replacement was attempted."
+    case .missingSharedStore:
+      "The shared Core Data SQLite store is missing, but its journal files remain. No repair or replacement was attempted."
+    case .invalidSharedStore:
+      "The shared Core Data SQLite store path is not a regular file. No repair or replacement was attempted."
     }
   }
 }

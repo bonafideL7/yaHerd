@@ -1,11 +1,16 @@
 import Foundation
 
 enum CoreDataFieldCheckMappingError: LocalizedError, Equatable, Sendable {
-    case invalidFindingType(findingID: UUID, value: String)
+    case invalidFindingType(findingID: UUID, value: String?)
     case invalidFindingSeverity(findingID: UUID, value: String)
-    case invalidFindingStatus(findingID: UUID, value: String)
+    case invalidFindingStatus(findingID: UUID, value: String?)
+    case missingFindingSession(findingID: UUID)
+    case missingFindingDate(findingID: UUID)
+    case missingSessionStartDate(sessionID: UUID)
+    case missingAnimalCheckSession(checkID: UUID)
+    case missingAnimalIDSnapshot(checkID: UUID)
     case invalidAnimalSex(checkID: UUID, value: String)
-    case invalidAnimalType(checkID: UUID, value: String)
+    case invalidAnimalType(checkID: UUID, value: String?)
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +20,16 @@ enum CoreDataFieldCheckMappingError: LocalizedError, Equatable, Sendable {
             return "The Field Check finding contains an invalid persisted severity."
         case .invalidFindingStatus:
             return "The Field Check finding contains an invalid persisted status."
+        case .missingFindingSession:
+            return "The Field Check finding is missing its session relationship."
+        case .missingFindingDate:
+            return "The Field Check finding is missing its recorded date."
+        case .missingSessionStartDate:
+            return "The Field Check session is missing its start date."
+        case .missingAnimalCheckSession:
+            return "The Field Check roster check is missing its session relationship."
+        case .missingAnimalIDSnapshot:
+            return "The Field Check roster entry is missing its historical animal identifier."
         case .invalidAnimalSex:
             return "The Field Check roster entry contains an invalid persisted sex."
         case .invalidAnimalType:
@@ -24,26 +39,46 @@ enum CoreDataFieldCheckMappingError: LocalizedError, Equatable, Sendable {
 }
 
 enum FieldCheckMapper {
+    static func startedAt(from session: CDFieldCheckSession) throws -> Date {
+        guard let startedAt = session.startedAt else {
+            throw CoreDataFieldCheckMappingError.missingSessionStartDate(sessionID: (try session.requiredID()))
+        }
+        return startedAt
+    }
+
+    static func recordedAt(from finding: CDFieldCheckFinding) throws -> Date {
+        guard let recordedAt = finding.recordedAt else {
+            throw CoreDataFieldCheckMappingError.missingFindingDate(findingID: (try finding.requiredID()))
+        }
+        return recordedAt
+    }
+
+    static func animalID(from check: CDFieldCheckAnimalCheck) throws -> UUID {
+        guard let animalID = check.animalIDSnapshot else {
+            throw CoreDataFieldCheckMappingError.missingAnimalIDSnapshot(checkID: (try check.requiredID()))
+        }
+        return animalID
+    }
+
     static func makeAnimalCheckSnapshot(
         from check: CDFieldCheckAnimalCheck,
         needsAttention: Bool
     ) throws -> FieldCheckAnimalCheckSnapshot {
+        guard check.session != nil else {
+            throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: (try check.requiredID()))
+        }
+        let animalID = try animalID(from: check)
         guard let sex = Sex(rawValue: check.animalSexRawValueSnapshot) else {
             throw CoreDataFieldCheckMappingError.invalidAnimalSex(
-                checkID: check.id,
+                checkID: (try check.requiredID()),
                 value: check.animalSexRawValueSnapshot
             )
         }
-        guard let animalType = AnimalType(rawValue: check.animalTypeRawValueSnapshot) else {
-            throw CoreDataFieldCheckMappingError.invalidAnimalType(
-                checkID: check.id,
-                value: check.animalTypeRawValueSnapshot
-            )
-        }
+        let animalType = try animalType(from: check)
 
         return FieldCheckAnimalCheckSnapshot(
-            id: check.id,
-            animalID: check.animalIDSnapshot,
+            id: (try check.requiredID()),
+            animalID: animalID,
             displayTagNumber: AnimalDisplayTagFormatter.displayTagNumber(
                 from: check.rosterTagNumberSnapshot
             ),
@@ -62,31 +97,47 @@ enum FieldCheckMapper {
         )
     }
 
+    static func animalType(from check: CDFieldCheckAnimalCheck) throws -> AnimalType {
+        guard let rawValue = check.animalTypeRawValueSnapshot,
+              let animalType = AnimalType(rawValue: rawValue) else {
+            throw CoreDataFieldCheckMappingError.invalidAnimalType(
+                checkID: (try check.requiredID()),
+                value: check.animalTypeRawValueSnapshot
+            )
+        }
+        return animalType
+    }
+
     static func makeFindingSnapshot(
         from finding: CDFieldCheckFinding
     ) throws -> FieldCheckFindingSnapshot {
-        guard let type = FieldCheckFindingType(rawValue: finding.typeRawValue) else {
+        guard let session = finding.session else {
+            throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
+        }
+        guard let rawType = finding.typeRawValue,
+              let type = FieldCheckFindingType(rawValue: rawType) else {
             throw CoreDataFieldCheckMappingError.invalidFindingType(
-                findingID: finding.id,
+                findingID: (try finding.requiredID()),
                 value: finding.typeRawValue
             )
         }
-        guard let severity = FieldCheckFindingSeverity(rawValue: finding.severityRawValue) else {
+        guard let severity = finding.severityRawValue.flatMap(FieldCheckFindingSeverity.init(rawValue:)) else {
             throw CoreDataFieldCheckMappingError.invalidFindingSeverity(
-                findingID: finding.id,
-                value: finding.severityRawValue
+                findingID: (try finding.requiredID()),
+                value: finding.severityRawValue ?? ""
             )
         }
-        guard let status = FieldCheckFindingStatus(rawValue: finding.statusRawValue) else {
+        guard let status = finding.statusRawValue.flatMap(FieldCheckFindingStatus.init(rawValue:)) else {
             throw CoreDataFieldCheckMappingError.invalidFindingStatus(
-                findingID: finding.id,
+                findingID: (try finding.requiredID()),
                 value: finding.statusRawValue
             )
         }
 
+        let recordedAt = try recordedAt(from: finding)
         return FieldCheckFindingSnapshot(
-            id: finding.id,
-            recordedAt: finding.recordedAt,
+            id: (try finding.requiredID()),
+            recordedAt: recordedAt,
             type: type,
             severity: severity,
             status: status,
@@ -96,13 +147,14 @@ enum FieldCheckMapper {
                 ?? coreDataTrimmed(finding.animalNameSnapshot),
             animalDisplayTagColorID: finding.animalDisplayTagColorIDSnapshot,
             pastureName: coreDataTrimmed(finding.pastureNameSnapshot),
-            sessionID: finding.session.id
+            sessionID: (try session.requiredID())
         )
     }
 
     static func makeSessionSummary(
         from session: CDFieldCheckSession
     ) throws -> FieldCheckSessionSummary {
+        let startedAt = try startedAt(from: session)
         let findings = try coreDataFindings(session).map {
             try makeFindingSnapshot(from: $0)
         }
@@ -112,8 +164,8 @@ enum FieldCheckMapper {
         )
 
         return FieldCheckSessionSummary(
-            id: session.id,
-            startedAt: session.startedAt,
+            id: (try session.requiredID()),
+            startedAt: startedAt,
             completedAt: session.completedAt,
             pastureID: session.pastureIDSnapshot,
             pastureName: coreDataTrimmed(session.pastureNameSnapshot),
@@ -133,6 +185,7 @@ enum FieldCheckMapper {
     static func makeSessionDetail(
         from session: CDFieldCheckSession
     ) throws -> FieldCheckSessionDetailSnapshot {
+        let startedAt = try startedAt(from: session)
         let findings = try coreDataFindings(session).map {
             try makeFindingSnapshot(from: $0)
         }
@@ -142,8 +195,8 @@ enum FieldCheckMapper {
         )
 
         return FieldCheckSessionDetailSnapshot(
-            id: session.id,
-            startedAt: session.startedAt,
+            id: (try session.requiredID()),
+            startedAt: startedAt,
             completedAt: session.completedAt,
             notes: session.notes,
             pastureID: session.pastureIDSnapshot,
@@ -169,10 +222,11 @@ private extension FieldCheckMapper {
     ) throws -> [FieldCheckAnimalCheckSnapshot] {
         try checks
             .map { check in
-                try makeAnimalCheckSnapshot(
+                let animalID = try animalID(from: check)
+                return try makeAnimalCheckSnapshot(
                     from: check,
                     needsAttention: FieldCheckAnimalAttentionRules.shouldNeedAttention(
-                        animalID: check.animalIDSnapshot,
+                        animalID: animalID,
                         findings: findings
                     )
                 )
@@ -192,14 +246,17 @@ private extension FieldCheckMapper {
         (session.animalChecks?.allObjects as? [CDFieldCheckAnimalCheck]) ?? []
     }
 
-    static func coreDataFindings(_ session: CDFieldCheckSession) -> [CDFieldCheckFinding] {
-        ((session.findings?.allObjects as? [CDFieldCheckFinding]) ?? [])
-            .sorted {
-                if $0.recordedAt != $1.recordedAt {
-                    return $0.recordedAt > $1.recordedAt
-                }
-                return $0.id.uuidString < $1.id.uuidString
+    static func coreDataFindings(_ session: CDFieldCheckSession) throws -> [CDFieldCheckFinding] {
+        let findings = (session.findings?.allObjects as? [CDFieldCheckFinding]) ?? []
+        let dated = try findings.map { finding in
+            (finding: finding, date: try recordedAt(from: finding))
+        }
+        return try dated.sorted {
+            if $0.date != $1.date {
+                return $0.date > $1.date
             }
+            return try $0.finding.requiredID().uuidString < $1.finding.requiredID().uuidString
+        }.map(\.finding)
     }
 
     static func coreDataIsPastureArchived(_ session: CDFieldCheckSession) -> Bool {

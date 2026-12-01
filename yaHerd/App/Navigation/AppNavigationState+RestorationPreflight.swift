@@ -15,13 +15,7 @@ extension AppNavigationState {
         from payload: String,
         using validator: any AppNavigationRestorationValidating
     ) -> AppNavigationRestoreOutcome {
-        guard let snapshot = restorationSnapshotForPreflight(from: payload) else {
-            // There is no valid durable snapshot to protect. Preserve the existing behavior for an
-            // empty, corrupt, or unsupported payload so the app can establish the current herd ID.
-            restore(from: payload, using: validator)
-            return .applied
-        }
-
+        let snapshot = restorationSnapshotForPreflight(from: payload)
         do {
             let preflightedValidator = try PreflightedAppNavigationRestorationValidator(
                 snapshot: snapshot,
@@ -49,21 +43,25 @@ extension AppNavigationState {
 @MainActor
 private struct PreflightedAppNavigationRestorationValidator: AppNavigationRestorationValidating {
     private let herdID: UUID?
+    private let rootIdentity: URL?
     private let animalResults: [UUID: Bool]
     private let pastureResults: [UUID: Bool]
     private let fieldCheckSessionResults: [UUID: Bool]
     private let workingSessionResults: [UUID: Bool]
 
     init(
-        snapshot: AppNavigationSnapshot,
+        snapshot: AppNavigationSnapshot?,
         base: any AppNavigationRestorationValidating
     ) throws {
         let herdID = try base.currentHerdID()
         self.herdID = herdID
+        let rootIdentity = try base.currentHerdRootIdentity()
+        self.rootIdentity = rootIdentity
 
-        let targetsCurrentHerd = snapshot.selectedHerdID == nil
-            || snapshot.selectedHerdID == herdID
-        guard targetsCurrentHerd else {
+        // A legacy snapshot without a Herd ID cannot validate records or
+        // criteria against a newly selected Herd.
+        guard let snapshot, let rootIdentity, snapshot.selectedHerdID == herdID,
+              snapshot.selectedHerdRootIdentity == rootIdentity else {
             animalResults = [:]
             pastureResults = [:]
             fieldCheckSessionResults = [:]
@@ -117,6 +115,10 @@ private struct PreflightedAppNavigationRestorationValidator: AppNavigationRestor
 
     func currentHerdID() throws -> UUID? {
         herdID
+    }
+
+    func currentHerdRootIdentity() throws -> URL? {
+        rootIdentity
     }
 
     func animalExists(id: UUID) throws -> Bool {

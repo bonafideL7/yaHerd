@@ -66,6 +66,7 @@ final class CoreDataAnimalRepository:
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
             return try CoreDataAnimalMutation.fetchAnimals(herd: herd, in: context)
                 .map { animal in
                     try CoreDataAnimalReadGraphValidator.validateAnimalReadRelationships(
@@ -79,9 +80,10 @@ final class CoreDataAnimalRepository:
     func fetchAnimalDetail(id: UUID) throws -> AnimalDetailSnapshot? {
         let (context, herdID) = try makeReadScope()
         return try context.performAndWait {
-            guard try lookup.herd(id: herdID, in: context) != nil else {
+            guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
             guard let animal = try lookup.herdOwned(
                 CDAnimal.self,
                 id: id,
@@ -90,6 +92,7 @@ final class CoreDataAnimalRepository:
             ) else {
                 return nil
             }
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
             try CoreDataAnimalReadGraphValidator.validateAnimalReadRelationships(
                 animal, herdID: herdID, validateOffspringSummaries: true
             )
@@ -100,9 +103,10 @@ final class CoreDataAnimalRepository:
     func fetchTimeline(id: UUID) throws -> [AnimalTimelineEvent] {
         let (context, herdID) = try makeReadScope()
         return try context.performAndWait {
-            guard try lookup.herd(id: herdID, in: context) != nil else {
+            guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
             guard let animal = try lookup.herdOwned(
                 CDAnimal.self,
                 id: id,
@@ -110,6 +114,39 @@ final class CoreDataAnimalRepository:
                 in: context
             ) else {
                 return []
+            }
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
+            // Until its animal relationship imports, a movement cannot be attributed to
+            // a timeline. Report an incomplete Herd history instead of omitting it.
+            let unlinkedMovements = NSFetchRequest<CDMovementRecord>(
+                entityName: CDMovementRecord.coreDataEntityName
+            )
+            try lookup.scope(unlinkedMovements, toHerd: herd, in: context)
+            unlinkedMovements.predicate = NSPredicate(
+                format: "herd == %@ AND animal == nil",
+                herd
+            )
+            unlinkedMovements.fetchLimit = 1
+            if let record = try context.fetch(unlinkedMovements).first {
+                throw CoreDataAnimalRepositoryError.missingMovementAnimalRelationship(
+                    recordID: (try record.requiredID())
+                )
+            }
+            // An imported status transition may precede its animal relationship.
+            // Reject incomplete Herd history instead of displaying a partial timeline.
+            let unlinkedStatuses = NSFetchRequest<CDStatusRecord>(
+                entityName: CDStatusRecord.coreDataEntityName
+            )
+            try lookup.scope(unlinkedStatuses, toHerd: herd, in: context)
+            unlinkedStatuses.predicate = NSPredicate(
+                format: "herd == %@ AND animal == nil",
+                herd
+            )
+            unlinkedStatuses.fetchLimit = 1
+            if let record = try context.fetch(unlinkedStatuses).first {
+                throw CoreDataAnimalRepositoryError.missingStatusHistoryAnimalRelationship(
+                    recordID: (try record.requiredID())
+                )
             }
             try CoreDataAnimalReadGraphValidator.validateAnimalReadRelationships(
                 animal, herdID: herdID, validateOffspringSummaries: true
@@ -156,6 +193,7 @@ final class CoreDataAnimalRepository:
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
             guard let dam = try lookup.herdOwned(
                 CDAnimal.self,
                 id: damID,
@@ -170,7 +208,7 @@ final class CoreDataAnimalRepository:
             )
             let inferredSire = try CoreDataAnimalMutation.inferSingleSire(
                 pastureID: dam.currentPasture?.id,
-                excluding: dam.id,
+                excluding: (try dam.requiredID()),
                 herd: herd,
                 in: context
             )
@@ -180,10 +218,10 @@ final class CoreDataAnimalRepository:
                 )
             }
             return OffspringDraftSeed(
-                damID: dam.id,
+                damID: (try dam.requiredID()),
                 damDisplayName: try CoreDataAnimalProjection.parentOption(dam).displayName,
                 pastureID: dam.currentPasture?.id,
-                pastureName: dam.currentPasture?.name,
+                pastureName: try dam.currentPasture.map { try $0.validatedName() },
                 inferredSireID: inferredSire?.id,
                 inferredSireDisplayName: try inferredSire.map {
                     try CoreDataAnimalProjection.parentOption($0).displayName
@@ -198,9 +236,10 @@ final class CoreDataAnimalRepository:
     ) throws -> AnimalAggregateEditSnapshot? {
         let (context, herdID) = try makeReadScope()
         return try context.performAndWait {
-            guard try lookup.herd(id: herdID, in: context) != nil else {
+            guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
             guard let animal = try lookup.herdOwned(
                 CDAnimal.self,
                 id: id,
@@ -209,12 +248,13 @@ final class CoreDataAnimalRepository:
             ) else {
                 return nil
             }
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
             try CoreDataAnimalReadGraphValidator.validateAnimalReadRelationships(
                 animal, herdID: herdID, validateOffspringSummaries: true
             )
             return AnimalAggregateEditSnapshot(
                 animal: try CoreDataAnimalProjection.detail(animal),
-                revision: AnimalAggregateRevision(value: animal.editorRevision)
+                revision: AnimalAggregateRevision(value: try CoreDataAnimalMutation.requiredEditorRevision(animal))
             )
         }
     }
@@ -230,19 +270,19 @@ final class CoreDataAnimalRepository:
         ) { context, herd in
             let pasture = try CoreDataAnimalMutation.resolvePasture(
                 id: input.pastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
             let dam = try CoreDataAnimalMutation.resolveAnimal(
                 id: input.damID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
             let explicitSire = try CoreDataAnimalMutation.resolveAnimal(
                 id: input.sireID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -261,7 +301,7 @@ final class CoreDataAnimalRepository:
             }
             let statusReference = try CoreDataAnimalMutation.resolveStatusReference(
                 id: input.statusReferenceID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -279,7 +319,7 @@ final class CoreDataAnimalRepository:
             let animal = CDAnimal(context: context)
             animal.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDAnimal.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -324,7 +364,7 @@ final class CoreDataAnimalRepository:
                 let tag = CDAnimalTag(context: context)
                 tag.id = try CoreDataAnimalMutation.uniqueID(
                     for: CDAnimalTag.self,
-                    herdID: herd.id,
+                    herdID: (try herd.requiredID()),
                     lookup: self.lookup,
                     in: context
                 )
@@ -351,41 +391,55 @@ final class CoreDataAnimalRepository:
         id: UUID,
         input: AnimalInput
     ) throws -> AnimalDetailSnapshot {
+        try updateAnimalFields(id: id, input: input, tags: nil, expected: nil)
+    }
+
+    func updateWithTags(
+        id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot
+    ) throws -> AnimalDetailSnapshot {
+        try CoreDataAnimalMutation.validateTagState(tags)
+        return try updateAnimalFields(id: id, input: input, tags: tags, expected: expected)
+    }
+
+    private func updateAnimalFields(
+        id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState]?, expected: AnimalDetailSnapshot?
+    ) throws -> AnimalDetailSnapshot {
         try performWrite(
-            materializingTagColorIDs: legacyTagColorCandidate(
-                number: input.tagNumber,
-                colorID: input.tagColorID
-            )
+            materializingTagColorIDs: tags.map { candidateBuiltInTagColorIDs($0.map(\.colorID)) }
+                ?? legacyTagColorCandidate(number: input.tagNumber, colorID: input.tagColorID)
         ) { context, herd in
             guard let animal = try self.lookup.herdOwned(
                 CDAnimal.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw AnimalValidationError.animalNotFound
             }
 
+            if let expected, try CoreDataAnimalProjection.detail(animal) != expected {
+                throw AnimalAggregateTransactionError.staleRevision(animalID: id)
+            }
             let beforeAttributes = try CoreDataAnimalMutation.aggregateAttributes(animal)
-            let beforeTags = CoreDataAnimalMutation.aggregateTagStates(animal)
+            let beforeTags = try CoreDataAnimalMutation.aggregateTagStates(animal)
             let oldStatus = try CoreDataAnimalProjection.status(animal)
             let oldPasture = animal.currentPasture
 
             let pasture = try CoreDataAnimalMutation.resolvePasture(
                 id: input.pastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
             let dam = try CoreDataAnimalMutation.resolveAnimal(
                 id: input.damID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
             let explicitSire = try CoreDataAnimalMutation.resolveAnimal(
                 id: input.sireID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -404,7 +458,7 @@ final class CoreDataAnimalRepository:
             }
             let statusReference = try CoreDataAnimalMutation.resolveStatusReference(
                 id: input.statusReferenceID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -469,18 +523,26 @@ final class CoreDataAnimalRepository:
                 )
             }
 
-            try self.reconcileLegacyPrimaryTag(
-                animal: animal,
-                number: input.tagNumber,
-                colorID: input.tagColorID,
-                herd: herd,
-                context: context,
-                at: mutationDate
-            )
+            if let tags {
+                _ = try CoreDataAnimalMutation.reconcileAggregateTags(
+                    tags, for: animal, herd: herd, lookup: self.lookup,
+                    in: context, mutationDate: mutationDate
+                )
+            } else {
+                try self.reconcileLegacyPrimaryTag(
+                    animal: animal,
+                    number: input.tagNumber,
+                    colorID: input.tagColorID,
+                    herd: herd,
+                    context: context,
+                    at: mutationDate
+                )
+            }
 
-            if beforeAttributes != (try CoreDataAnimalMutation.aggregateAttributes(animal))
-                || beforeTags != CoreDataAnimalMutation.aggregateTagStates(animal) {
-                CoreDataAnimalMutation.rotateRevision(animal)
+            let afterAttributes = try CoreDataAnimalMutation.aggregateAttributes(animal)
+            let afterTags = try CoreDataAnimalMutation.aggregateTagStates(animal)
+            if beforeAttributes != afterAttributes || beforeTags != afterTags {
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
 
             return try CoreDataAnimalProjection.detail(animal)
@@ -488,6 +550,14 @@ final class CoreDataAnimalRepository:
     }
 
     func delete(ids: [UUID]) throws {
+        try deleteAnimals(ids: ids, expected: nil)
+    }
+
+    func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws {
+        try deleteAnimals(ids: [expected.id], expected: expected)
+    }
+
+    private func deleteAnimals(ids: [UUID], expected: AnimalDetailSnapshot?) throws {
         let ids = CoreDataAnimalMutation.unique(ids)
         guard !ids.isEmpty else {
             return
@@ -499,14 +569,31 @@ final class CoreDataAnimalRepository:
                 herd: herd,
                 in: context
             )
-            let targetIDs = Set(targets.map(\.id))
+            let targetIDs = Set(try targets.map { try $0.requiredID() })
+            if let expected {
+                guard targets.count == 1, let target = targets.first,
+                      try CoreDataAnimalProjection.detail(target) == expected else {
+                    throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+                }
+            }
             guard !targetIDs.isEmpty else {
                 return
+            }
+            guard targets.allSatisfy(\.isArchived) else {
+                throw AnimalValidationError.permanentDeleteRequiresArchive
+            }
+            // An imported HealthRecord without its Animal link may belong to
+            // one of these targets. Deleting now would make recovery impossible.
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
+            for animal in targets {
+                _ = try CoreDataAnimalProjection.birthDate(animal)
+                _ = try CoreDataAnimalProjection.status(animal)
+                _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
             }
 
             var affectedSurvivors: [UUID: CDAnimal] = [:]
             for animal in try CoreDataAnimalMutation.fetchAnimals(herd: herd, in: context)
-                where !targetIDs.contains(animal.id) {
+                where !targetIDs.contains(try animal.requiredID()) {
                 var changed = false
                 if let sireID = animal.sire?.id, targetIDs.contains(sireID) {
                     animal.sire = nil
@@ -517,12 +604,13 @@ final class CoreDataAnimalRepository:
                     changed = true
                 }
                 if changed {
-                    affectedSurvivors[animal.id] = animal
+                    affectedSurvivors[(try animal.requiredID())] = animal
                 }
             }
 
             for survivor in affectedSurvivors.values {
-                CoreDataAnimalMutation.rotateRevision(survivor)
+                _ = try CoreDataAnimalMutation.aggregateTagStates(survivor)
+                try CoreDataAnimalMutation.rotateRevision(survivor)
             }
             for target in targets {
                 context.delete(target)
@@ -538,6 +626,9 @@ final class CoreDataAnimalRepository:
         let date = Date()
         try performWrite { context, herd in
             for animal in try CoreDataAnimalMutation.fetchAnimals(ids: ids, herd: herd, in: context) {
+                _ = try CoreDataAnimalProjection.birthDate(animal)
+                _ = try CoreDataAnimalProjection.status(animal)
+                _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
                 _ = CoreDataAnimalMutation.applyArchiveState(
                     AnimalArchiveService.archived(reason: nil, at: date),
                     to: animal
@@ -553,6 +644,9 @@ final class CoreDataAnimalRepository:
         }
         try performWrite { context, herd in
             for animal in try CoreDataAnimalMutation.fetchAnimals(ids: ids, herd: herd, in: context) {
+                _ = try CoreDataAnimalProjection.birthDate(animal)
+                _ = try CoreDataAnimalProjection.status(animal)
+                _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
                 _ = CoreDataAnimalMutation.applyArchiveState(
                     AnimalArchiveService.restored(),
                     to: animal
@@ -573,12 +667,16 @@ final class CoreDataAnimalRepository:
         try performWrite { context, herd in
             let pasture = try CoreDataAnimalMutation.resolvePasture(
                 id: toPastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
             for animal in try CoreDataAnimalMutation.fetchAnimals(ids: ids, herd: herd, in: context) {
-                guard animal.currentPasture?.id != pasture?.id else {
+                _ = try CoreDataAnimalProjection.birthDate(animal)
+                _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
+                let sourceID = try animal.currentPasture.map { try $0.requiredID() }
+                let destinationID = try pasture.map { try $0.requiredID() }
+                guard sourceID != destinationID else {
                     continue
                 }
                 try CoreDataAnimalMutation.move(
@@ -588,7 +686,7 @@ final class CoreDataAnimalRepository:
                     in: context,
                     at: date
                 )
-                CoreDataAnimalMutation.rotateRevision(animal)
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
         }
     }
@@ -602,18 +700,18 @@ final class CoreDataAnimalRepository:
         ) { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 context: context
             )
             let tags = CoreDataAnimalProjection.managedTags(animal)
             let shouldBePrimary = AnimalTagService.shouldMakeAddedTagPrimary(
                 isPrimary: input.isPrimary,
-                existingTags: tags.map(CoreDataAnimalProjection.tagState)
+                existingTags: try tags.map(CoreDataAnimalProjection.tagState)
             )
             let tag = CDAnimalTag(context: context)
             tag.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDAnimalTag.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -630,11 +728,11 @@ final class CoreDataAnimalRepository:
             )
             tag.herd = herd
             tag.animal = animal
-            CoreDataAnimalMutation.enforceActivePrimary(
+            try CoreDataAnimalMutation.enforceActivePrimary(
                 in: CoreDataAnimalProjection.managedTags(animal),
-                preferredPrimaryID: shouldBePrimary ? tag.id : nil
+                preferredPrimaryID: shouldBePrimary ? (try tag.requiredID()) : nil
             )
-            CoreDataAnimalMutation.rotateRevision(animal)
+            try CoreDataAnimalMutation.rotateRevision(animal)
             return try CoreDataAnimalProjection.detail(animal)
         }
     }
@@ -649,7 +747,7 @@ final class CoreDataAnimalRepository:
         ) { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 context: context
             )
             guard let tag = CoreDataAnimalProjection.managedTags(animal)
@@ -657,7 +755,7 @@ final class CoreDataAnimalRepository:
                 throw AnimalValidationError.animalTagNotFound
             }
 
-            let before = CoreDataAnimalMutation.aggregateTagStates(animal)
+            let before = try CoreDataAnimalMutation.aggregateTagStates(animal)
             tag.number = input.number.trimmingCharacters(in: .whitespacesAndNewlines)
             tag.color = try CoreDataAnimalMutation.resolveTagColor(
                 id: input.colorID,
@@ -669,25 +767,58 @@ final class CoreDataAnimalRepository:
             let tags = CoreDataAnimalProjection.managedTags(animal)
             if tag.isActive {
                 if input.isPrimary {
-                    CoreDataAnimalMutation.enforceActivePrimary(
+                    try CoreDataAnimalMutation.enforceActivePrimary(
                         in: tags,
-                        preferredPrimaryID: tag.id
+                        preferredPrimaryID: (try tag.requiredID())
                     )
                 } else {
                     tag.isPrimary = false
-                    CoreDataAnimalMutation.enforceActivePrimary(
+                    try CoreDataAnimalMutation.enforceActivePrimary(
                         in: tags,
-                        excludedFallbackID: tag.id
+                        excludedFallbackID: (try tag.requiredID())
                     )
                 }
             } else {
                 tag.isPrimary = false
-                CoreDataAnimalMutation.enforceActivePrimary(in: tags)
+                try CoreDataAnimalMutation.enforceActivePrimary(in: tags)
             }
 
-            if before != CoreDataAnimalMutation.aggregateTagStates(animal) {
-                CoreDataAnimalMutation.rotateRevision(animal)
+            if before != (try CoreDataAnimalMutation.aggregateTagStates(animal)) {
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
+            return try CoreDataAnimalProjection.detail(animal)
+        }
+    }
+
+    func resolvePrimaryTagConflict(
+        expected: AnimalDetailSnapshot,
+        primaryTagID: UUID?
+    ) throws -> AnimalDetailSnapshot {
+        try performWrite { context, herd in
+            let animal = try self.requiredAnimal(
+                id: expected.id,
+                herdID: herd.requiredID(),
+                context: context
+            )
+            let current = try CoreDataAnimalProjection.detail(animal)
+            guard current == expected, current.hasPrimaryTagConflict else {
+                throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+            }
+            let tags = CoreDataAnimalProjection.managedTags(animal)
+            let active = tags.filter(\.isActive)
+            if let primaryTagID {
+                guard active.contains(where: { $0.id == primaryTagID }) else {
+                    throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+                }
+            } else {
+                guard active.isEmpty else {
+                    throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+                }
+            }
+            // Explicit user choice only. Do not reactivate or replace any tag.
+            try CoreDataAnimalMutation.enforceActivePrimary(in: tags, preferredPrimaryID: primaryTagID)
+            try CoreDataAnimalMutation.validateTagState(CoreDataAnimalMutation.aggregateTagStates(animal))
+            try CoreDataAnimalMutation.rotateRevision(animal)
             return try CoreDataAnimalProjection.detail(animal)
         }
     }
@@ -699,7 +830,7 @@ final class CoreDataAnimalRepository:
         try performWrite { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 context: context
             )
             guard let tag = CoreDataAnimalProjection.managedTags(animal)
@@ -707,16 +838,16 @@ final class CoreDataAnimalRepository:
                 throw AnimalValidationError.animalTagNotFound
             }
 
-            let before = CoreDataAnimalMutation.aggregateTagStates(animal)
+            let before = try CoreDataAnimalMutation.aggregateTagStates(animal)
             tag.isActive = true
             tag.removedAt = nil
-            CoreDataAnimalMutation.enforceActivePrimary(
+            try CoreDataAnimalMutation.enforceActivePrimary(
                 in: CoreDataAnimalProjection.managedTags(animal),
-                preferredPrimaryID: tag.id
+                preferredPrimaryID: (try tag.requiredID())
             )
 
-            if before != CoreDataAnimalMutation.aggregateTagStates(animal) {
-                CoreDataAnimalMutation.rotateRevision(animal)
+            if before != (try CoreDataAnimalMutation.aggregateTagStates(animal)) {
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
             return try CoreDataAnimalProjection.detail(animal)
         }
@@ -729,7 +860,7 @@ final class CoreDataAnimalRepository:
         try performWrite { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 context: context
             )
             let tags = CoreDataAnimalProjection.managedTags(animal)
@@ -737,10 +868,10 @@ final class CoreDataAnimalRepository:
                 throw AnimalValidationError.animalTagNotFound
             }
 
-            let before = CoreDataAnimalMutation.aggregateTagStates(animal)
+            let before = try CoreDataAnimalMutation.aggregateTagStates(animal)
             let replacementID = AnimalTagService.replacementPrimaryTagID(
-                afterRetiring: tag.id,
-                from: tags.map(CoreDataAnimalProjection.tagState)
+                afterRetiring: (try tag.requiredID()),
+                from: try tags.map(CoreDataAnimalProjection.tagState)
             )
             tag.isActive = false
             tag.isPrimary = false
@@ -753,13 +884,13 @@ final class CoreDataAnimalRepository:
                 replacement.isActive = true
                 replacement.removedAt = nil
             }
-            CoreDataAnimalMutation.enforceActivePrimary(
+            try CoreDataAnimalMutation.enforceActivePrimary(
                 in: tags,
                 preferredPrimaryID: replacementID
             )
 
-            if before != CoreDataAnimalMutation.aggregateTagStates(animal) {
-                CoreDataAnimalMutation.rotateRevision(animal)
+            if before != (try CoreDataAnimalMutation.aggregateTagStates(animal)) {
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
             return try CoreDataAnimalProjection.detail(animal)
         }
@@ -773,13 +904,13 @@ final class CoreDataAnimalRepository:
         return try performWrite { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 context: context
             )
             let record = CDHealthRecord(context: context)
             record.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDHealthRecord.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -801,19 +932,19 @@ final class CoreDataAnimalRepository:
         return try performWrite { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 context: context
             )
             let sire = try CoreDataAnimalMutation.resolveAnimal(
                 id: input.sireAnimalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
             let check = CDPregnancyCheck(context: context)
             check.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDPregnancyCheck.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: self.lookup,
                 in: context
             )
@@ -855,38 +986,38 @@ final class CoreDataAnimalRepository:
             if try lookup.herdOwned(
                 CDAnimal.self,
                 id: transaction.animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) != nil {
                 throw CoreDataPersistenceError.duplicateApplicationID(
                     entity: CDAnimal.coreDataEntityName,
                     id: transaction.animalID,
-                    herdID: herd.id
+                    herdID: (try herd.requiredID())
                 )
             }
 
             let attributes = transaction.attributes
             let pasture = try CoreDataAnimalMutation.resolvePasture(
                 id: attributes.pastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
             let sire = try CoreDataAnimalMutation.resolveAnimal(
                 id: attributes.sireID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
             let dam = try CoreDataAnimalMutation.resolveAnimal(
                 id: attributes.damID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
             let statusReference = try CoreDataAnimalMutation.resolveStatusReference(
                 id: attributes.statusReferenceID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -950,7 +1081,7 @@ final class CoreDataAnimalRepository:
 
             return AnimalAggregateEditSnapshot(
                 animal: try CoreDataAnimalProjection.detail(animal),
-                revision: AnimalAggregateRevision(value: animal.editorRevision)
+                revision: AnimalAggregateRevision(value: try CoreDataAnimalMutation.requiredEditorRevision(animal))
             )
         }
     }
@@ -996,14 +1127,14 @@ final class CoreDataAnimalRepository:
             guard let animal = try lookup.herdOwned(
                 CDAnimal.self,
                 id: transaction.animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw AnimalAggregateTransactionError.aggregateNotFound(
                     animalID: transaction.animalID
                 )
             }
-            guard animal.editorRevision == transaction.expectedRevision.value else {
+            guard try CoreDataAnimalMutation.requiredEditorRevision(animal) == transaction.expectedRevision.value else {
                 throw AnimalAggregateTransactionError.staleRevision(
                     animalID: transaction.animalID
                 )
@@ -1027,13 +1158,13 @@ final class CoreDataAnimalRepository:
             )
             let didStageChanges = attributesChanged || tagsChanged
             if didStageChanges {
-                CoreDataAnimalMutation.rotateRevision(animal)
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
 
             return AggregateUpdateWriteResult(
                 snapshot: AnimalAggregateEditSnapshot(
                     animal: try CoreDataAnimalProjection.detail(animal),
-                    revision: AnimalAggregateRevision(value: animal.editorRevision)
+                    revision: AnimalAggregateRevision(value: try CoreDataAnimalMutation.requiredEditorRevision(animal))
                 ),
                 didStageChanges: didStageChanges
             )
@@ -1053,9 +1184,16 @@ final class CoreDataAnimalRepository:
     ) throws {
         let normalizedNumber = number.trimmingCharacters(in: .whitespacesAndNewlines)
         let tags = CoreDataAnimalProjection.managedTags(animal)
-        let states = tags.map(CoreDataAnimalProjection.tagState)
+        let states = try tags.map(CoreDataAnimalProjection.tagState)
+        // A display conflict label is not a tag number. Leave conflicted
+        // primary state untouched here; explicit tag operations resolve it.
+        let active = states.filter(\.isActive)
+        if (!active.isEmpty && active.filter(\.isPrimary).count != 1) ||
+            states.contains(where: { !$0.isActive && $0.isPrimary }) {
+            throw AnimalAggregateTransactionError.multipleActivePrimaryTags
+        }
         let primaryID = AnimalTagService.primaryTag(in: states)?.id
-        let primary = primaryID.flatMap { id in tags.first { $0.id == id } }
+        let primary = try primaryID.flatMap { id in try tags.first { try $0.requiredID() == id } }
 
         if normalizedNumber.isEmpty {
             guard let primary else {
@@ -1066,9 +1204,9 @@ final class CoreDataAnimalRepository:
             if primary.removedAt == nil {
                 primary.removedAt = date
             }
-            CoreDataAnimalMutation.enforceActivePrimary(
+            try CoreDataAnimalMutation.enforceActivePrimary(
                 in: tags,
-                excludedFallbackID: primary.id
+                excludedFallbackID: (try primary.requiredID())
             )
             return
         }
@@ -1080,7 +1218,7 @@ final class CoreDataAnimalRepository:
             target = CDAnimalTag(context: context)
             target.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDAnimalTag.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -1101,7 +1239,7 @@ final class CoreDataAnimalRepository:
         target.removedAt = nil
 
         for tag in CoreDataAnimalProjection.managedTags(animal)
-            where tag.id != target.id && tag.isActive {
+            where (try tag.requiredID()) != (try target.requiredID()) && tag.isActive {
             tag.isPrimary = false
         }
     }
@@ -1118,6 +1256,10 @@ final class CoreDataAnimalRepository:
             in: context
         ) else {
             throw AnimalValidationError.animalNotFound
+        }
+        for tag in CoreDataAnimalProjection.managedTags(animal) {
+            _ = try CoreDataAnimalProjection.tagNumber(tag)
+            _ = try CoreDataAnimalProjection.tagAssignmentDate(tag)
         }
         return animal
     }
@@ -1158,7 +1300,8 @@ final class CoreDataAnimalRepository:
             return []
         }
 
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard try lookup.herd(id: herdID, in: context) != nil else {
                 throw HerdRepositoryError.missingHerd
@@ -1202,7 +1345,8 @@ final class CoreDataAnimalRepository:
             return false
         }
 
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
@@ -1210,6 +1354,7 @@ final class CoreDataAnimalRepository:
             let request = NSFetchRequest<CDTagColorDefinition>(
                 entityName: CDTagColorDefinition.coreDataEntityName
             )
+            try lookup.scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(
                 format: "herd == %@ AND isHidden == NO AND isDefault == YES",
                 herd
@@ -1224,7 +1369,8 @@ final class CoreDataAnimalRepository:
         expectedRevision: AnimalAggregateRevision,
         herdID: UUID
     ) throws -> AnimalAggregateTransactionError? {
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard try lookup.herd(id: herdID, in: context) != nil else {
                 return nil
@@ -1237,7 +1383,7 @@ final class CoreDataAnimalRepository:
             ) else {
                 return .aggregateNotFound(animalID: animalID)
             }
-            guard animal.editorRevision != expectedRevision.value else {
+            guard try CoreDataAnimalMutation.requiredEditorRevision(animal) != expectedRevision.value else {
                 return nil
             }
             return .staleRevision(animalID: animalID)
@@ -1255,6 +1401,7 @@ final class CoreDataAnimalRepository:
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
+        let selectionRevision = selection.selectionRevision
         let lookup = self.lookup
         let gate = aggregateWriteGate
 
@@ -1262,6 +1409,13 @@ final class CoreDataAnimalRepository:
         await animalWriteBoundary.beginAnimalWrite()
 
         do {
+            // The write may have waited behind another Herd's operation.
+            // A return to the same UUID does not revive the old request.
+            try Task.checkCancellation()
+            guard selection.currentHerdID == herdID,
+                  selection.selectionRevision == selectionRevision else {
+                throw CancellationError()
+            }
             try pastureResidentWriteCoordinator.beginAnimalWrite()
         } catch {
             animalWriteBoundary.endAnimalWrite()
@@ -1295,11 +1449,16 @@ final class CoreDataAnimalRepository:
 
         do {
             let result = try await transactionExecutor.performWrite(
+                herdID: herdID, expectedHerdRoot: selection.selectedRootIdentity,
                 beforeSave: beforeSave
             ) { context in
                 guard let herd = try lookup.herd(id: herdID, in: context) else {
                     throw HerdRepositoryError.missingHerd
                 }
+                try CoreDataAnimalMutation.validateLinkedStatusReferences(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedAnimalTags(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedMovementRecords(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedImportedHistoryHerdOwnership(herd: herd, in: context)
                 return try operation(context, herd)
             }
 
@@ -1370,7 +1529,8 @@ final class CoreDataAnimalRepository:
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        return (contextFactory.makeReadContext(), herdID)
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        return (contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
     }
 
     private func performWrite<Result: Sendable>(
@@ -1390,18 +1550,22 @@ final class CoreDataAnimalRepository:
 
         try pastureResidentWriteCoordinator.beginAnimalWrite()
         defer { pastureResidentWriteCoordinator.endAnimalWrite() }
-        let context = try contextFactory.makeWriteContext()
+        let context = try contextFactory.makeWriteContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             do {
                 guard let herd = try lookup.herd(id: herdID, in: context) else {
                     throw HerdRepositoryError.missingHerd
                 }
 
+                try CoreDataAnimalMutation.validateLinkedStatusReferences(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedAnimalTags(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedMovementRecords(herd: herd, in: context)
+                try CoreDataAnimalMutation.validateLinkedImportedHistoryHerdOwnership(herd: herd, in: context)
                 let result = try operation(context, herd)
                 guard context.hasChanges else {
                     return result
                 }
-
+                try contextFactory.authorizeSave(in: context, herdID: herdID)
                 do {
                     try context.save()
                     return result

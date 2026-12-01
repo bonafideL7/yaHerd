@@ -265,6 +265,29 @@ struct FieldCheckSessionDetailSnapshot: Sendable, Identifiable, Hashable {
     }
 }
 
+/// The values actually displayed in the finish review, including pending local notes/counts.
+struct FieldCheckCompletionReview: Sendable {
+    let detail: FieldCheckSessionDetailSnapshot
+    let quickCounts: [AnimalType: Int]
+    let notes: String
+
+    func matches(_ current: FieldCheckSessionDetailSnapshot) -> Bool {
+        current.id == detail.id &&
+        current.startedAt == detail.startedAt &&
+        current.completedAt == detail.completedAt &&
+        !current.isCompleted &&
+        !current.isPastureArchived &&
+        current.pastureID == detail.pastureID &&
+        current.pastureName == detail.pastureName &&
+        current.expectedHeadCountSnapshot == detail.expectedHeadCountSnapshot &&
+        current.animalChecks == detail.animalChecks &&
+        current.findings == detail.findings &&
+        current.quickAnimalTypeCounts.allSatisfy { quickCounts[$0.key, default: 0] == $0.value } &&
+        current.notes.trimmingCharacters(in: .whitespacesAndNewlines) ==
+            notes.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 struct FieldCheckFindingInput: Hashable, Sendable {
     let recordedAt: Date
     let type: FieldCheckFindingType

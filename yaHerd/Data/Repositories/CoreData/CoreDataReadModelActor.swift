@@ -6,7 +6,7 @@ enum CoreDataReadModelError: LocalizedError, Equatable, Sendable {
         entity: String,
         id: UUID,
         expectedHerdID: UUID,
-        actualHerdID: UUID
+        actualHerdID: UUID?
     )
     case invalidSessionRelationship(
         entity: String,
@@ -30,8 +30,10 @@ enum CoreDataReadModelError: LocalizedError, Equatable, Sendable {
 
     var errorDescription: String? {
         switch self {
-        case .invalidHerdOwnership:
-            return "The read-model relationship belongs to another herd."
+        case .invalidHerdOwnership(_, _, _, let actualHerdID):
+            return actualHerdID == nil
+                ? "A record's Herd relationship is missing. Its import may be incomplete."
+                : "The read-model relationship belongs to another herd."
         case .invalidSessionRelationship:
             return "The read-model relationship points to another session."
         case .invalidAnimalRelationship:
@@ -62,30 +64,28 @@ actor CoreDataReadModelActor:
 {
     private let contextFactory: CoreDataContextFactory
     private let lookup: CoreDataLookup
-    private let currentHerdID: @MainActor @Sendable () -> UUID?
+    private let currentSelection: @MainActor @Sendable () -> HerdSelectionSnapshot
 
     init(
         contextFactory: CoreDataContextFactory,
         lookup: CoreDataLookup,
-        currentHerdID: @escaping @MainActor @Sendable () -> UUID?
+        currentSelection: @escaping @MainActor @Sendable () -> HerdSelectionSnapshot
     ) {
         self.contextFactory = contextFactory
         self.lookup = lookup
-        self.currentHerdID = currentHerdID
+        self.currentSelection = currentSelection
     }
 
     func fetchDashboardRecords() async throws -> DashboardRecords {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
 
             // The 25 displayed active Working sessions are a bounded view,
             // not a bound on their complete-Herd application UUID integrity.
@@ -105,6 +105,7 @@ actor CoreDataReadModelActor:
             let animalRequest = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(animalRequest, toHerd: herd, in: context)
             animalRequest.predicate = NSPredicate(format: "herd == %@", herd)
             animalRequest.relationshipKeyPathsForPrefetching =
                 Self.dashboardAnimalPrefetchPaths
@@ -121,9 +122,27 @@ actor CoreDataReadModelActor:
                 herdAnimals: animals
             )
 
+            // A bounded chronological fetch can exclude a remotely imported undated
+            // session. Check all selected-Herd active candidates before applying
+            // the display limit; retain incomplete records for eventual restoration.
+            let missingDateRequest = NSFetchRequest<CDWorkingSession>(
+                entityName: CDWorkingSession.coreDataEntityName
+            )
+            try CoreDataLookup().scope(missingDateRequest, toHerd: herd, in: context)
+            missingDateRequest.predicate = NSPredicate(
+                format: "herd == %@ AND statusRawValue == %@ AND date == nil",
+                herd,
+                WorkingSessionStatus.active.rawValue
+            )
+            missingDateRequest.fetchLimit = 1
+            if let incomplete = try context.fetch(missingDateRequest).first {
+                _ = try WorkingMapper.sessionDate(incomplete)
+            }
+
             let workingRequest = NSFetchRequest<CDWorkingSession>(
                 entityName: CDWorkingSession.coreDataEntityName
             )
+            try CoreDataLookup().scope(workingRequest, toHerd: herd, in: context)
             workingRequest.predicate = NSPredicate(
                 format: "herd == %@ AND statusRawValue == %@",
                 herd,
@@ -165,12 +184,8 @@ actor CoreDataReadModelActor:
     func fetchDashboardAnimalRecords(
         kind: DashboardAnimalListKind
     ) async throws -> [DashboardAnimalRecord] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -182,10 +197,17 @@ actor CoreDataReadModelActor:
             try Self.validateAnimalApplicationIDs(
                 herd: herd, herdID: herdID, in: context
             )
+            try Self.validateAnimalListQueryIntegrity(
+                query: nil, herd: herd, herdID: herdID, in: context
+            )
+            try Self.validateAnimalListTagIntegrity(
+                herd: herd, herdID: herdID, in: context
+            )
 
             let request = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = Self.dashboardAnimalPredicate(
                 kind: kind,
                 herd: herd
@@ -206,12 +228,8 @@ actor CoreDataReadModelActor:
     }
 
     func fetchDashboardPastureRecords() async throws -> [DashboardPastureRecord] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             // Group identity validation and all resident count queries must
             // observe the same committed store generation.
@@ -235,14 +253,10 @@ actor CoreDataReadModelActor:
     /// Resolve the unfiltered Animal list in one generation rather than
     /// concatenating independently pinned pages across concurrent writes.
     func fetchAnimalSummarySnapshot() async throws -> [AnimalSummary] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
         let referenceDate = Date()
         let calendar = Calendar.current
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -313,15 +327,11 @@ actor CoreDataReadModelActor:
         matching query: AnimalListFilterQuery?,
         page: ReadPageRequest
     ) async throws -> AnimalSummaryPage {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
         let requestedCount = page.limit + 1
         let referenceDate = Date()
         let calendar = Calendar.current
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -366,10 +376,10 @@ actor CoreDataReadModelActor:
 
             var candidateIDs = Set<UUID>()
             for animal in hydratedCandidates {
-                guard candidateIDs.insert(animal.id).inserted else {
+                guard candidateIDs.insert((try animal.requiredID())).inserted else {
                     throw CoreDataPersistenceError.duplicateApplicationID(
                         entity: CDAnimal.coreDataEntityName,
-                        id: animal.id,
+                        id: (try animal.requiredID()),
                         herdID: herdID
                     )
                 }
@@ -400,12 +410,8 @@ actor CoreDataReadModelActor:
     /// non-archived inactive/deceased Animals remain available, as before.
     /// Resolve one coherent selected-Herd cohort off the UI actor.
     func fetchParentOptions(excluding excludedAnimalID: UUID?) async throws -> [AnimalParentOption] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -417,6 +423,7 @@ actor CoreDataReadModelActor:
             let request = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             var predicates: [NSPredicate] = [
                 NSPredicate(format: "herd == %@", herd),
                 NSPredicate(format: "isArchived == NO")
@@ -444,14 +451,10 @@ actor CoreDataReadModelActor:
     func fetchAnimalReferenceSnapshot(
         matching query: AnimalReferenceQuery
     ) async throws -> [AnimalSummary] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
         let referenceDate = Date()
         let calendar = Calendar.current
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -521,15 +524,11 @@ actor CoreDataReadModelActor:
         matching query: AnimalReferenceQuery,
         page: ReadPageRequest
     ) async throws -> AnimalSummaryPage {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
         let requestedCount = page.limit + 1
         let referenceDate = Date()
         let calendar = Calendar.current
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -588,12 +587,8 @@ actor CoreDataReadModelActor:
     }
 
     func containsAnimal(id: UUID) async throws -> Bool {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
@@ -602,6 +597,7 @@ actor CoreDataReadModelActor:
             let request = NSFetchRequest<NSDictionary>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.resultType = .dictionaryResultType
             request.propertiesToFetch = ["id"]
             request.predicate = NSPredicate(
@@ -630,6 +626,7 @@ actor CoreDataReadModelActor:
         let animalType: AnimalType?
         let sex: Sex
         let status: AnimalStatus
+        let birthDate: Date
         let displayTagNumber: String
         let pastureSortKey: String
     }
@@ -658,6 +655,7 @@ actor CoreDataReadModelActor:
             let request = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = predicate
             request.sortDescriptors = [
                 NSSortDescriptor(key: "id", ascending: true)
@@ -672,10 +670,10 @@ actor CoreDataReadModelActor:
             }
 
             candidates.append(
-                contentsOf: batch.map {
+                contentsOf: try batch.map {
                     AnimalReferenceCandidate(
                         animal: $0,
-                        displayTagNumber: CoreDataAnimalProjection
+                        displayTagNumber: try CoreDataAnimalProjection
                             .primaryTagFields(
                                 CoreDataAnimalProjection.managedTags($0)
                             )
@@ -690,8 +688,8 @@ actor CoreDataReadModelActor:
             }
         }
 
-        candidates.sort {
-            animalReferenceCandidatePrecedes(
+        try candidates.sort {
+            try animalReferenceCandidatePrecedes(
                 $0,
                 $1,
                 sortOrder: query.sortOrder
@@ -710,7 +708,7 @@ actor CoreDataReadModelActor:
         _ lhs: AnimalReferenceCandidate,
         _ rhs: AnimalReferenceCandidate,
         sortOrder: AnimalReferenceSortOrder
-    ) -> Bool {
+    ) throws -> Bool {
         let lhsKey: String
         let rhsKey: String
 
@@ -738,7 +736,7 @@ actor CoreDataReadModelActor:
         if nameOrder != .orderedSame {
             return nameOrder == .orderedAscending
         }
-        return lhs.animal.id.uuidString < rhs.animal.id.uuidString
+        return (try lhs.animal.requiredID()).uuidString < (try rhs.animal.requiredID()).uuidString
     }
 
     private static func fetchLightweightSortedQueryCandidates(
@@ -780,6 +778,7 @@ actor CoreDataReadModelActor:
             let request = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = predicate
             request.sortDescriptors = [
                 NSSortDescriptor(key: "id", ascending: true)
@@ -820,9 +819,10 @@ actor CoreDataReadModelActor:
                         animalType: type,
                         sex: try CoreDataAnimalProjection.sex(animal),
                         status: try CoreDataAnimalProjection.status(animal),
-                        displayTagNumber: animalListDisplayTagNumber(animal),
+                        birthDate: try CoreDataAnimalProjection.birthDate(animal),
+                        displayTagNumber: try animalListDisplayTagNumber(animal),
                         pastureSortKey: sortOrder == .pasture
-                            ? animalListPastureSortKey(animal)
+                            ? try animalListPastureSortKey(animal)
                             : ""
                     )
                 )
@@ -834,8 +834,8 @@ actor CoreDataReadModelActor:
             }
         }
 
-        candidates.sort { lhs, rhs in
-            animalListQueryCandidatePrecedes(
+        try candidates.sort { lhs, rhs in
+            try animalListQueryCandidatePrecedes(
                 lhs,
                 rhs,
                 sortOrder: sortOrder
@@ -854,10 +854,10 @@ actor CoreDataReadModelActor:
         _ lhs: AnimalListQueryCandidate,
         _ rhs: AnimalListQueryCandidate,
         sortOrder: AnimalListQuerySortOrder
-    ) -> Bool {
+    ) throws -> Bool {
         switch sortOrder {
         case .tagAscending:
-            return animalListCandidateTagAscending(lhs, rhs)
+            return try animalListCandidateTagAscending(lhs, rhs)
         case .tagDescending:
             let tagOrder = lhs.displayTagNumber.localizedStandardCompare(
                 rhs.displayTagNumber
@@ -865,66 +865,66 @@ actor CoreDataReadModelActor:
             if tagOrder != .orderedSame {
                 return tagOrder == .orderedDescending
             }
-            return animalListCandidateStableTieBreak(lhs, rhs)
+            return try animalListCandidateStableTieBreak(lhs, rhs)
         case .birthDateNewest:
-            if lhs.animal.birthDate != rhs.animal.birthDate {
-                return lhs.animal.birthDate > rhs.animal.birthDate
+            if lhs.birthDate != rhs.birthDate {
+                return lhs.birthDate > rhs.birthDate
             }
-            return animalListCandidateStableTieBreak(lhs, rhs)
+            return try animalListCandidateStableTieBreak(lhs, rhs)
         case .birthDateOldest:
-            if lhs.animal.birthDate != rhs.animal.birthDate {
-                return lhs.animal.birthDate < rhs.animal.birthDate
+            if lhs.birthDate != rhs.birthDate {
+                return lhs.birthDate < rhs.birthDate
             }
-            return animalListCandidateStableTieBreak(lhs, rhs)
+            return try animalListCandidateStableTieBreak(lhs, rhs)
         case .sex:
             if lhs.sex.rawValue != rhs.sex.rawValue {
                 return lhs.sex.rawValue < rhs.sex.rawValue
             }
-            return animalListCandidateTagAscending(lhs, rhs)
+            return try animalListCandidateTagAscending(lhs, rhs)
         case .animalType:
             let lhsKey = animalTypeSortKey(lhs.animalType)
             let rhsKey = animalTypeSortKey(rhs.animalType)
             if lhsKey != rhsKey {
                 return lhsKey < rhsKey
             }
-            return animalListCandidateTagAscending(lhs, rhs)
+            return try animalListCandidateTagAscending(lhs, rhs)
         case .status:
             if lhs.status.rawValue != rhs.status.rawValue {
                 return lhs.status.rawValue < rhs.status.rawValue
             }
-            return animalListCandidateTagAscending(lhs, rhs)
+            return try animalListCandidateTagAscending(lhs, rhs)
         case .pasture:
             if lhs.pastureSortKey != rhs.pastureSortKey {
                 return lhs.pastureSortKey < rhs.pastureSortKey
             }
-            return animalListCandidateTagAscending(lhs, rhs)
+            return try animalListCandidateTagAscending(lhs, rhs)
         }
     }
 
     private static func animalListCandidateTagAscending(
         _ lhs: AnimalListQueryCandidate,
         _ rhs: AnimalListQueryCandidate
-    ) -> Bool {
+    ) throws -> Bool {
         let tagOrder = lhs.displayTagNumber.localizedStandardCompare(
             rhs.displayTagNumber
         )
         if tagOrder != .orderedSame {
             return tagOrder == .orderedAscending
         }
-        return animalListCandidateStableTieBreak(lhs, rhs)
+        return try animalListCandidateStableTieBreak(lhs, rhs)
     }
 
     private static func animalListCandidateStableTieBreak(
         _ lhs: AnimalListQueryCandidate,
         _ rhs: AnimalListQueryCandidate
-    ) -> Bool {
+    ) throws -> Bool {
         let nameOrder = lhs.animal.name.localizedStandardCompare(
             rhs.animal.name
         )
         if nameOrder != .orderedSame {
             return nameOrder == .orderedAscending
         }
-        return lhs.animal.id.uuidString < rhs.animal.id.uuidString
+        return (try lhs.animal.requiredID()).uuidString < (try rhs.animal.requiredID()).uuidString
     }
 
     private static func animalTypeSortKey(_ type: AnimalType?) -> Int {
@@ -940,21 +940,23 @@ actor CoreDataReadModelActor:
 
     private static func animalListDisplayTagNumber(
         _ animal: CDAnimal
-    ) -> String {
+    ) throws -> String {
         let primary = CoreDataAnimalProjection.managedTags(animal)
             .first { $0.isActive && $0.isPrimary }
-        return primary?.number
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return try primary.map {
+            try CoreDataAnimalProjection.tagNumber($0)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } ?? ""
     }
 
     private static func animalListPastureSortKey(
         _ animal: CDAnimal
-    ) -> String {
+    ) throws -> String {
         if animal.activeWorkingSession != nil {
             return "0-working-pen"
         }
-        if let name = animal.currentPasture?.name, !name.isEmpty {
-            return "1-\(name.lowercased())"
+        if let pasture = animal.currentPasture {
+            return "1-\(try pasture.validatedName().lowercased())"
         }
         return "2-no-pasture"
     }
@@ -964,13 +966,14 @@ actor CoreDataReadModelActor:
         herd: CDHerd,
         in context: NSManagedObjectContext
     ) throws -> [CDAnimal] {
-        let ids = candidates.map(\.id)
+        let ids = try candidates.map { try $0.requiredID() }
         guard !ids.isEmpty else { return [] }
         let predicateIDs = ids.map { $0 as NSUUID }
 
         let request = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(
             format: "herd == %@ AND id IN %@",
             herd,
@@ -986,7 +989,7 @@ actor CoreDataReadModelActor:
             )
         }
 
-        let byID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0) })
+        let byID = Dictionary(uniqueKeysWithValues: try fetched.map { (try $0.requiredID(), $0) })
         return try ids.map { id in
             guard let animal = byID[id] else {
                 throw CoreDataReadModelError.inconsistentAnimalPage(
@@ -1001,19 +1004,17 @@ actor CoreDataReadModelActor:
     func fetchAnimalPastureOptions(
         limit: Int
     ) async throws -> [PastureOption] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
         let pageSize = Self.normalizedLimit(limit)
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
 
+            try CoreDataAnimalMutation.validateUnownedImportedPastures(herd: herd, in: context)
+            try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
             var offset = 0
             var options: [PastureOption] = []
             var seenIDs = Set<UUID>()
@@ -1024,6 +1025,7 @@ actor CoreDataReadModelActor:
                 let request = NSFetchRequest<CDPasture>(
                     entityName: CDPasture.coreDataEntityName
                 )
+                try CoreDataLookup().scope(request, toHerd: herd, in: context)
                 request.predicate = NSPredicate(format: "herd == %@", herd)
                 request.sortDescriptors = [
                     NSSortDescriptor(key: "name", ascending: true),
@@ -1035,25 +1037,25 @@ actor CoreDataReadModelActor:
 
                 let pastures = try context.fetch(request)
                 for pasture in pastures {
-                    guard pasture.herd.id == herdID else {
+                    guard pasture.herd?.id == herdID else {
                         throw CoreDataReadModelError.invalidHerdOwnership(
                             entity: CDPasture.coreDataEntityName,
-                            id: pasture.id,
+                            id: (try pasture.requiredID()),
                             expectedHerdID: herdID,
-                            actualHerdID: pasture.herd.id
+                            actualHerdID: pasture.herd?.id
                         )
                     }
-                    guard seenIDs.insert(pasture.id).inserted else {
+                    guard seenIDs.insert((try pasture.requiredID())).inserted else {
                         throw CoreDataPersistenceError.duplicateApplicationID(
                             entity: CDPasture.coreDataEntityName,
-                            id: pasture.id,
+                            id: (try pasture.requiredID()),
                             herdID: herdID
                         )
                     }
                     options.append(
                         PastureOption(
-                            id: pasture.id,
-                            name: pasture.name
+                            id: (try pasture.requiredID()),
+                            name: try pasture.validatedName()
                         )
                     )
                 }
@@ -1067,17 +1069,19 @@ actor CoreDataReadModelActor:
     }
 
     func fetchHomeFieldCheckRecords() async throws -> HomeFieldCheckRecords {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+
+            // A partially imported session may already be attached to this
+            // Herd's Pasture or children but be missing from Herd-filtered reads.
+            try CoreDataFieldCheckRepository.validateLinkedImportedFieldCheckHerdOwnership(
+                herd: herd, in: context
+            )
 
             // All selected-Herd session IDs matter, including completed
             // sessions excluded from the warning projection.
@@ -1097,6 +1101,7 @@ actor CoreDataReadModelActor:
             let sessionRequest = NSFetchRequest<CDFieldCheckSession>(
                 entityName: CDFieldCheckSession.coreDataEntityName
             )
+            try CoreDataLookup().scope(sessionRequest, toHerd: herd, in: context)
             sessionRequest.predicate = NSPredicate(
                 format: """
                 herd == %@ AND pastureArchivedAt == nil AND pasture != nil AND (
@@ -1130,6 +1135,7 @@ actor CoreDataReadModelActor:
             let findingRequest = NSFetchRequest<CDFieldCheckFinding>(
                 entityName: CDFieldCheckFinding.coreDataEntityName
             )
+            try CoreDataLookup().scope(findingRequest, toHerd: herd, in: context)
             findingRequest.predicate = NSPredicate(
                 format: "herd == %@ AND session.herd == %@ AND session.pastureArchivedAt == nil AND session.pasture != nil AND statusRawValue IN %@",
                 herd,
@@ -1166,6 +1172,7 @@ actor CoreDataReadModelActor:
             let historyRequest = NSFetchRequest<CDFieldCheckSession>(
                 entityName: CDFieldCheckSession.coreDataEntityName
             )
+            try CoreDataLookup().scope(historyRequest, toHerd: herd, in: context)
             historyRequest.predicate = NSPredicate(format: "herd == %@", herd)
             historyRequest.fetchLimit = 1
             let hasHistory = try context.count(for: historyRequest) > 0
@@ -1184,19 +1191,20 @@ actor CoreDataReadModelActor:
     func fetchHomeTreatmentTemplates(
         limit: Int
     ) async throws -> [WorkingTreatmentTemplateSummary] {
-        try Task.checkCancellation()
-        let herdID = try await selectedHerdID()
-        let context = contextFactory.makeReadContext()
-        let lookup = self.lookup
         let fetchLimit = Self.normalizedLimit(limit)
 
-        return try await context.perform {
+        return try await performRead { context, herdID, lookup in
             try Task.checkCancellation()
             try Self.pinCurrentQueryGenerationIfSupported(in: context)
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
 
+            // An imported template without its Herd link has no other ownership
+            // path. Do not report an incomplete list while that link is pending.
+            try CoreDataWorkingTreatmentTemplateRepository.validateNoOrphanedTemplates(
+                herd: herd, in: context
+            )
             // The Home limit does not constrain complete-Herd template IDs.
             try Self.validateHerdApplicationIDs(
                 entityName: CDWorkingTreatmentTemplate.coreDataEntityName,
@@ -1208,6 +1216,7 @@ actor CoreDataReadModelActor:
             let request = NSFetchRequest<CDWorkingTreatmentTemplate>(
                 entityName: CDWorkingTreatmentTemplate.coreDataEntityName
             )
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(format: "herd == %@", herd)
             request.sortDescriptors = [
                 NSSortDescriptor(key: "name", ascending: true),
@@ -1224,19 +1233,33 @@ actor CoreDataReadModelActor:
             return try templates.map { template in
                 let items = try WorkingMapper.treatmentTemplateItems(template)
                 return WorkingTreatmentTemplateSummary(
-                    id: template.id,
-                    name: template.name,
+                    id: (try template.requiredID()),
+                    name: try WorkingMapper.treatmentTemplateName(template),
                     treatmentCount: items.count
                 )
             }
         }
     }
 
-    private func selectedHerdID() async throws -> UUID {
-        guard let herdID = await currentHerdID() else {
-            throw HerdRepositoryError.missingHerd
+    /// Capture one immutable selection for the entire query. A switch or
+    /// root replacement during the background read invalidates its result.
+    private func performRead<Result: Sendable>(
+        _ operation: @escaping @Sendable (NSManagedObjectContext, UUID, CoreDataLookup) throws -> Result
+    ) async throws -> Result {
+        try Task.checkCancellation()
+        try contextFactory.validateHerdAccess()
+        let origin = await currentSelection()
+        guard let herdID = origin.id else { throw HerdRepositoryError.missingHerd }
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: origin.rootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: origin.rootIdentity)
+        let lookup = self.lookup
+        let result = try await context.perform {
+            try operation(context, herdID, lookup)
         }
-        return herdID
+        try Task.checkCancellation()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: origin.rootIdentity)
+        guard await currentSelection() == origin else { throw CancellationError() }
+        return result
     }
 
     private static func normalizedLimit(_ requestedLimit: Int) -> Int {
@@ -1248,6 +1271,7 @@ actor CoreDataReadModelActor:
         herdID: UUID,
         in context: NSManagedObjectContext
     ) throws {
+        try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
         try validateHerdApplicationIDs(
             entityName: CDAnimal.coreDataEntityName,
             herd: herd,
@@ -1266,6 +1290,7 @@ actor CoreDataReadModelActor:
         in context: NSManagedObjectContext
     ) throws {
         let request = NSFetchRequest<NSDictionary>(entityName: entityName)
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.resultType = .dictionaryResultType
         request.propertiesToFetch = ["id"]
         request.predicate = NSPredicate(format: "herd == %@", herd)
@@ -1293,7 +1318,7 @@ actor CoreDataReadModelActor:
                     id = nil
                 }
                 guard let id else {
-                    continue
+                    throw CoreDataPersistenceError.missingApplicationID(entity: entityName)
                 }
                 if previousID == id {
                     throw CoreDataPersistenceError.duplicateApplicationID(
@@ -1319,8 +1344,9 @@ actor CoreDataReadModelActor:
         let crossHerdTagRequest = NSFetchRequest<CDAnimalTag>(
             entityName: CDAnimalTag.coreDataEntityName
         )
+        try CoreDataLookup().scope(crossHerdTagRequest, toHerd: herd, in: context)
         crossHerdTagRequest.predicate = NSPredicate(
-            format: "animal.herd == %@ AND herd != %@",
+            format: "animal.herd == %@ AND (herd == nil OR herd != %@)",
             herd,
             herd
         )
@@ -1330,15 +1356,29 @@ actor CoreDataReadModelActor:
         if let tag = try context.fetch(crossHerdTagRequest).first {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDAnimalTag.coreDataEntityName,
-                id: tag.id,
+                id: (try tag.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: tag.herd.id
+                actualHerdID: tag.herd?.id
             )
+        }
+
+        let missingNumberRequest = NSFetchRequest<CDAnimalTag>(
+            entityName: CDAnimalTag.coreDataEntityName
+        )
+        try CoreDataLookup().scope(missingNumberRequest, toHerd: herd, in: context)
+        missingNumberRequest.predicate = NSPredicate(
+            format: "herd == %@ AND number == nil",
+            herd
+        )
+        missingNumberRequest.fetchLimit = 1
+        if let tag = try context.fetch(missingNumberRequest).first {
+            _ = try CoreDataAnimalProjection.tagNumber(tag)
         }
 
         let cardinalityRequest = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(cardinalityRequest, toHerd: herd, in: context)
         cardinalityRequest.predicate = NSPredicate(
             format: """
             herd == %@ AND
@@ -1368,13 +1408,17 @@ actor CoreDataReadModelActor:
         herdID: UUID,
         in context: NSManagedObjectContext
     ) throws {
+        try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
         let invalidEnumRequest = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(invalidEnumRequest, toHerd: herd, in: context)
         invalidEnumRequest.predicate = NSPredicate(
             format: """
             herd == %@ AND (
                 NOT (sexRawValue IN %@) OR
+                statusRawValue == nil OR
+                birthDate == nil OR
                 NOT (statusRawValue IN %@)
             )
             """,
@@ -1387,16 +1431,18 @@ actor CoreDataReadModelActor:
         if let animal = try context.fetch(invalidEnumRequest).first {
             _ = try CoreDataAnimalProjection.sex(animal)
             _ = try CoreDataAnimalProjection.status(animal)
+            _ = try CoreDataAnimalProjection.birthDate(animal)
         }
 
         let invalidPastureRequest = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(invalidPastureRequest, toHerd: herd, in: context)
         invalidPastureRequest.predicate = NSPredicate(
             format: """
             herd == %@ AND
             currentPasture != nil AND
-            currentPasture.herd != %@
+            (currentPasture.herd == nil OR currentPasture.herd != %@)
             """,
             herd,
             herd
@@ -1408,15 +1454,16 @@ actor CoreDataReadModelActor:
            let pasture = animal.currentPasture {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDPasture.coreDataEntityName,
-                id: pasture.id,
+                id: (try pasture.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: pasture.herd.id
+                actualHerdID: pasture.herd?.id
             )
         }
 
         let invalidWorkingRequest = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(invalidWorkingRequest, toHerd: herd, in: context)
         invalidWorkingRequest.predicate = NSPredicate(
             format: """
             herd == %@ AND
@@ -1433,9 +1480,9 @@ actor CoreDataReadModelActor:
            let session = animal.activeWorkingSession {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDWorkingSession.coreDataEntityName,
-                id: session.id,
+                id: (try session.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: session.herd.id
+                actualHerdID: session.herd?.id
             )
         }
 
@@ -1446,6 +1493,7 @@ actor CoreDataReadModelActor:
         let invalidHealthRequest = NSFetchRequest<CDHealthRecord>(
             entityName: CDHealthRecord.coreDataEntityName
         )
+        try CoreDataLookup().scope(invalidHealthRequest, toHerd: herd, in: context)
         invalidHealthRequest.predicate = NSPredicate(
             format: "animal.herd == %@ AND herd != %@",
             herd,
@@ -1457,15 +1505,16 @@ actor CoreDataReadModelActor:
         if let record = try context.fetch(invalidHealthRequest).first {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDHealthRecord.coreDataEntityName,
-                id: record.id,
+                id: (try record.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: record.herd.id
+                actualHerdID: record.herd?.id
             )
         }
 
         let invalidOffspringRequest = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(invalidOffspringRequest, toHerd: herd, in: context)
         invalidOffspringRequest.predicate = NSPredicate(
             format: "dam.herd == %@ AND herd != %@",
             herd,
@@ -1477,9 +1526,9 @@ actor CoreDataReadModelActor:
         if let offspring = try context.fetch(invalidOffspringRequest).first {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDAnimal.coreDataEntityName,
-                id: offspring.id,
+                id: (try offspring.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: offspring.herd.id
+                actualHerdID: offspring.herd?.id
             )
         }
     }
@@ -1554,7 +1603,7 @@ actor CoreDataReadModelActor:
             if nameOrder != .orderedSame {
                 return nameOrder == .orderedAscending
             }
-            return lhs.0.id.uuidString < rhs.0.id.uuidString
+            return (try lhs.0.requiredID()).uuidString < (try rhs.0.requiredID()).uuidString
         }
         .map { $0.1 }
     }
@@ -1569,7 +1618,7 @@ actor CoreDataReadModelActor:
             id: summary.id,
             displayTagNumber: summary.displayTagNumber,
             displayTagColorID: summary.displayTagColorID,
-            damID: animal.dam?.id,
+            damID: try animal.dam.map { try $0.requiredID() },
             damDisplayTagNumber: summary.damDisplayTagNumber,
             damDisplayTagColorID: summary.damDisplayTagColorID,
             sex: summary.sex,
@@ -1588,10 +1637,10 @@ actor CoreDataReadModelActor:
             birthDate: summary.birthDate,
             saleDate: animal.saleDate,
             deathDate: animal.deathDate,
-            healthRecords: healthRecords.map {
+            healthRecords: try healthRecords.map {
                 DashboardHealthRecord(
-                    date: $0.date,
-                    treatment: $0.treatment,
+                    date: try CoreDataAnimalProjection.healthDate($0),
+                    treatment: try CoreDataAnimalProjection.healthTreatment($0),
                     notes: $0.notes
                 )
             },
@@ -1621,9 +1670,12 @@ actor CoreDataReadModelActor:
         context: NSManagedObjectContext,
         herdAnimals: [CDAnimal]? = nil
     ) throws -> [DashboardPastureRecord] {
+        try CoreDataAnimalMutation.validateUnownedImportedPastures(herd: herd, in: context)
+        try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
         let request = NSFetchRequest<CDPasture>(
             entityName: CDPasture.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(format: "herd == %@", herd)
         request.sortDescriptors = [
             NSSortDescriptor(key: "name", ascending: true),
@@ -1644,6 +1696,7 @@ actor CoreDataReadModelActor:
             let groupRequest = NSFetchRequest<CDPastureGroup>(
                 entityName: CDPastureGroup.coreDataEntityName
             )
+            try CoreDataLookup().scope(groupRequest, toHerd: herd, in: context)
             groupRequest.predicate = NSPredicate(format: "herd == %@", herd)
             let groups = try context.fetch(groupRequest)
             try CoreDataAnimalMutation.validateUniqueApplicationIDs(
@@ -1660,6 +1713,7 @@ actor CoreDataReadModelActor:
             let invalidResidentRequest = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(invalidResidentRequest, toHerd: herd, in: context)
             invalidResidentRequest.predicate = NSPredicate(
                 format: "currentPasture.herd == %@ AND herd != %@",
                 herd,
@@ -1669,9 +1723,9 @@ actor CoreDataReadModelActor:
             if let resident = try context.fetch(invalidResidentRequest).first {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDAnimal.coreDataEntityName,
-                    id: resident.id,
+                    id: (try resident.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: resident.herd.id
+                    actualHerdID: resident.herd?.id
                 )
             }
         }
@@ -1688,15 +1742,12 @@ actor CoreDataReadModelActor:
             let residentRequest = NSFetchRequest<CDAnimal>(
                 entityName: CDAnimal.coreDataEntityName
             )
+            try CoreDataLookup().scope(residentRequest, toHerd: herd, in: context)
             residentRequest.predicate = NSPredicate(
                 format: """
-                herd == %@ AND
-                currentPasture != nil AND
-                isArchived == NO AND
-                statusRawValue == %@
+                herd == %@ AND currentPasture != nil
                 """,
-                herd,
-                AnimalStatus.active.rawValue
+                herd
             )
             residentRequest.fetchBatchSize = 250
             residentRequest.relationshipKeyPathsForPrefetching = ["currentPasture"]
@@ -1707,8 +1758,10 @@ actor CoreDataReadModelActor:
         // contains corrupt duplicate application UUIDs. They stay in Data.
         var activeCountsByPasture: [NSManagedObjectID: Int] = [:]
         for animal in residentCandidates {
+            _ = try CoreDataAnimalProjection.birthDate(animal)
+            let status = try CoreDataAnimalProjection.status(animal)
             guard !animal.isArchived,
-                  animal.statusRawValue == AnimalStatus.active.rawValue,
+                  status == .active,
                   let currentPasture = animal.currentPasture else {
                 continue
             }
@@ -1716,27 +1769,27 @@ actor CoreDataReadModelActor:
         }
 
         return try pastures.map { pasture in
-            guard pasture.herd.id == herdID else {
+            guard pasture.herd?.id == herdID else {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDPasture.coreDataEntityName,
-                    id: pasture.id,
+                    id: (try pasture.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: pasture.herd.id
+                    actualHerdID: pasture.herd?.id
                 )
             }
             if let group = pasture.group,
-               group.herd.id != herdID {
+               group.herd?.id != herdID {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDPastureGroup.coreDataEntityName,
-                    id: group.id,
+                    id: (try group.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: group.herd.id
+                    actualHerdID: group.herd?.id
                 )
             }
 
             return DashboardPastureRecord(
-                id: pasture.id,
-                name: pasture.name,
+                id: (try pasture.requiredID()),
+                name: try pasture.validatedName(),
                 acreage: pasture.acreage?.doubleValue,
                 usableAcreage: pasture.usableAcreage?.doubleValue,
                 targetAcresPerHead: pasture.targetAcresPerHead?.doubleValue,
@@ -1784,33 +1837,33 @@ actor CoreDataReadModelActor:
         _ animal: CDAnimal,
         herdID: UUID
     ) throws {
-        guard animal.herd.id == herdID else {
+        guard animal.herd?.id == herdID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDAnimal.coreDataEntityName,
-                id: animal.id,
+                id: (try animal.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: animal.herd.id
+                actualHerdID: animal.herd?.id
             )
         }
 
         for record in CoreDataAnimalProjection.managedHealthRecords(animal) {
-            guard record.herd.id == herdID else {
+            guard record.herd?.id == herdID else {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDHealthRecord.coreDataEntityName,
-                    id: record.id,
+                    id: (try record.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: record.herd.id
+                    actualHerdID: record.herd?.id
                 )
             }
         }
 
         for offspring in CoreDataAnimalProjection.managedMaternalOffspring(animal) {
-            guard offspring.herd.id == herdID else {
+            guard offspring.herd?.id == herdID else {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDAnimal.coreDataEntityName,
-                    id: offspring.id,
+                    id: (try offspring.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: offspring.herd.id
+                    actualHerdID: offspring.herd?.id
                 )
             }
         }
@@ -2209,15 +2262,31 @@ actor CoreDataReadModelActor:
         herdID: UUID,
         in context: NSManagedObjectContext
     ) throws {
+        // Home can show a count without hydrating findings when more than one is open.
+        // Reject imported undated history before that path silently accepts it.
+        let undatedRequest = NSFetchRequest<CDFieldCheckFinding>(
+            entityName: CDFieldCheckFinding.coreDataEntityName
+        )
+        try CoreDataLookup().scope(undatedRequest, toHerd: herd, in: context)
+        undatedRequest.predicate = NSPredicate(
+            format: "herd == %@ AND recordedAt == nil",
+            herd
+        )
+        undatedRequest.fetchLimit = 1
+        if let undated = try context.fetch(undatedRequest).first {
+            throw CoreDataFieldCheckMappingError.missingFindingDate(findingID: (try undated.requiredID()))
+        }
+
         let corruptRequest = NSFetchRequest<CDFieldCheckFinding>(
             entityName: CDFieldCheckFinding.coreDataEntityName
         )
+        try CoreDataLookup().scope(corruptRequest, toHerd: herd, in: context)
         corruptRequest.predicate = NSPredicate(
             format: """
             (herd == %@ AND (
-                session.herd != %@ OR
+                session == nil OR session.herd == nil OR session.herd != %@ OR
                 NOT (statusRawValue IN %@)
-            )) OR (session.herd == %@ AND herd != %@)
+            )) OR (session.herd == %@ AND (herd == nil OR herd != %@))
             """,
             herd,
             herd,
@@ -2242,11 +2311,14 @@ actor CoreDataReadModelActor:
         let corruptCheckRequest = NSFetchRequest<CDFieldCheckAnimalCheck>(
             entityName: CDFieldCheckAnimalCheck.coreDataEntityName
         )
+        try CoreDataLookup().scope(corruptCheckRequest, toHerd: herd, in: context)
         corruptCheckRequest.predicate = NSPredicate(
             format: """
-            (herd == %@ AND session.herd != %@) OR
-            (session.herd == %@ AND herd != %@)
+            (herd == %@ AND session == nil) OR
+            (herd == %@ AND (session.herd == nil OR session.herd != %@)) OR
+            (session.herd == %@ AND (herd == nil OR herd != %@))
             """,
+            herd,
             herd,
             herd,
             herd,
@@ -2256,19 +2328,22 @@ actor CoreDataReadModelActor:
         corruptCheckRequest.relationshipKeyPathsForPrefetching = ["session", "herd"]
 
         if let check = try context.fetch(corruptCheckRequest).first {
-            guard check.herd.objectID == herd.objectID else {
+            guard check.herd?.objectID == herd.objectID else {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDFieldCheckAnimalCheck.coreDataEntityName,
-                    id: check.id,
+                    id: (try check.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: check.herd.id
+                    actualHerdID: check.herd?.id
                 )
+            }
+            guard let session = check.session else {
+                throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: (try check.requiredID()))
             }
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckSession.coreDataEntityName,
-                id: check.session.id,
+                id: (try session.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: check.session.herd.id
+                actualHerdID: session.herd?.id
             )
         }
 
@@ -2311,12 +2386,12 @@ actor CoreDataReadModelActor:
         )
 
         for session in sessions {
-            guard session.herd.id == herdID else {
+            guard session.herd?.id == herdID else {
                 throw CoreDataReadModelError.invalidHerdOwnership(
                     entity: CDFieldCheckSession.coreDataEntityName,
-                    id: session.id,
+                    id: (try session.requiredID()),
                     expectedHerdID: herdID,
-                    actualHerdID: session.herd.id
+                    actualHerdID: session.herd?.id
                 )
             }
 
@@ -2326,20 +2401,23 @@ actor CoreDataReadModelActor:
                 herdID: herdID
             )
             for check in checks {
-                guard check.herd.id == herdID else {
+                guard check.herd?.id == herdID else {
                     throw CoreDataReadModelError.invalidHerdOwnership(
                         entity: CDFieldCheckAnimalCheck.coreDataEntityName,
-                        id: check.id,
+                        id: (try check.requiredID()),
                         expectedHerdID: herdID,
-                        actualHerdID: check.herd.id
+                        actualHerdID: check.herd?.id
                     )
                 }
-                guard check.session.objectID == session.objectID else {
+                guard let linkedSession = check.session else {
+                    throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: (try check.requiredID()))
+                }
+                guard linkedSession.objectID == session.objectID else {
                     throw CoreDataReadModelError.invalidSessionRelationship(
                         entity: CDFieldCheckAnimalCheck.coreDataEntityName,
-                        id: check.id,
-                        expectedSessionID: session.id,
-                        actualSessionID: check.session.id
+                        id: (try check.requiredID()),
+                        expectedSessionID: (try session.requiredID()),
+                        actualSessionID: (try linkedSession.requiredID())
                     )
                 }
             }
@@ -2381,29 +2459,32 @@ actor CoreDataReadModelActor:
         expectedSession: CDFieldCheckSession? = nil,
         herdID: UUID
     ) throws {
-        guard finding.herd.id == herdID else {
+        guard let session = finding.session else {
+            throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
+        }
+        guard finding.herd?.id == herdID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckFinding.coreDataEntityName,
-                id: finding.id,
+                id: (try finding.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: finding.herd.id
+                actualHerdID: finding.herd?.id
             )
         }
-        guard finding.session.herd.id == herdID else {
+        guard session.herd?.id == herdID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckSession.coreDataEntityName,
-                id: finding.session.id,
+                id: (try session.requiredID()),
                 expectedHerdID: herdID,
-                actualHerdID: finding.session.herd.id
+                actualHerdID: session.herd?.id
             )
         }
         if let expectedSession,
-           finding.session.objectID != expectedSession.objectID {
+           session.objectID != expectedSession.objectID {
             throw CoreDataReadModelError.invalidSessionRelationship(
                 entity: CDFieldCheckFinding.coreDataEntityName,
-                id: finding.id,
-                expectedSessionID: expectedSession.id,
-                actualSessionID: finding.session.id
+                id: (try finding.requiredID()),
+                expectedSessionID: (try expectedSession.requiredID()),
+                actualSessionID: (try session.requiredID())
             )
         }
     }

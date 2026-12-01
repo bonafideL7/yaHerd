@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <model type="com.apple.IDECoreDataModeler.DataModel" documentVersion="1.0" lastSavedToolsVersion="26300" systemVersion="26A" minimumToolsVersion="Automatic" sourceLanguage="Swift" userDefinedModelVersionIdentifier="">
     <entity name="Herd" representedClassName="CDHerd" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="createdAt" optional="NO" attributeType="Date"/>
-        <attribute name="updatedAt" optional="NO" attributeType="Date"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="createdAt" optional="YES" attributeType="Date"/>
+        <attribute name="updatedAt" optional="YES" attributeType="Date"/>
         <relationship name="tagColors" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="TagColorDefinition" inverseName="herd" inverseEntity="TagColorDefinition"/>
         <relationship name="statusReferences" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="AnimalStatusReference" inverseName="herd" inverseEntity="AnimalStatusReference"/>
         <relationship name="pastureGroups" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="PastureGroup" inverseName="herd" inverseEntity="PastureGroup"/>
@@ -26,54 +26,54 @@
         </fetchIndex>
 </entity>
     <entity name="TagColorDefinition" representedClassName="CDTagColorDefinition" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="prefix" optional="NO" attributeType="String"/>
-        <attribute name="red" optional="NO" attributeType="Double" usesScalarValueType="YES"/>
-        <attribute name="green" optional="NO" attributeType="Double" usesScalarValueType="YES"/>
-        <attribute name="blue" optional="NO" attributeType="Double" usesScalarValueType="YES"/>
-        <attribute name="alpha" optional="NO" attributeType="Double" usesScalarValueType="YES"/>
-        <attribute name="sortOrder" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="isHidden" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
-        <attribute name="isDefault" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
-        <attribute name="createdAt" optional="NO" attributeType="Date"/>
-        <attribute name="updatedAt" optional="NO" attributeType="Date"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="tagColors" inverseEntity="Herd"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="prefix" optional="NO" attributeType="String" defaultValueString=""/>
+        <attribute name="red" optional="NO" attributeType="Double" usesScalarValueType="YES" defaultValueString="0.0"/>
+        <attribute name="green" optional="NO" attributeType="Double" usesScalarValueType="YES" defaultValueString="0.0"/>
+        <attribute name="blue" optional="NO" attributeType="Double" usesScalarValueType="YES" defaultValueString="0.0"/>
+        <attribute name="alpha" optional="NO" attributeType="Double" usesScalarValueType="YES" defaultValueString="1.0"/>
+        <attribute name="sortOrder" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="isHidden" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="isDefault" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="createdAt" optional="YES" attributeType="Date"/>
+        <attribute name="updatedAt" optional="YES" attributeType="Date"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="tagColors" inverseEntity="Herd"/>
         <relationship name="tags" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="AnimalTag" inverseName="color" inverseEntity="AnimalTag"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="AnimalStatusReference" representedClassName="CDAnimalStatusReference" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="baseStatusRawValue" optional="NO" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="statusReferences" inverseEntity="Herd"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="baseStatusRawValue" optional="YES" attributeType="String"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="statusReferences" inverseEntity="Herd"/>
         <relationship name="animals" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Animal" inverseName="statusReference" inverseEntity="Animal"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="PastureGroup" representedClassName="CDPastureGroup" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="grazeDays" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="restDays" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="pastureGroups" inverseEntity="Herd"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="grazeDays" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="restDays" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="pastureGroups" inverseEntity="Herd"/>
         <relationship name="pastures" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Pasture" inverseName="group" inverseEntity="Pasture"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="Pasture" representedClassName="CDPasture" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="sortOrder" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="sortOrder" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
         <attribute name="acreage" optional="YES" attributeType="Double" usesScalarValueType="YES"/>
         <attribute name="usableAcreage" optional="YES" attributeType="Double" usesScalarValueType="YES"/>
         <attribute name="targetAcresPerHead" optional="YES" attributeType="Double" usesScalarValueType="YES"/>
         <attribute name="lastGrazedDate" optional="YES" attributeType="Date"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="pastures" inverseEntity="Herd"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="pastures" inverseEntity="Herd"/>
         <relationship name="group" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="PastureGroup" inverseName="pastures" inverseEntity="PastureGroup"/>
         <relationship name="animals" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Animal" inverseName="currentPasture" inverseEntity="Animal"/>
         <relationship name="workingSourceSessions" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="sourcePasture" inverseEntity="WorkingSession"/>
@@ -88,22 +88,22 @@
         </fetchIndex>
 </entity>
     <entity name="Animal" representedClassName="CDAnimal" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="editorRevision" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="sexRawValue" optional="NO" attributeType="String"/>
-        <attribute name="birthDate" optional="NO" attributeType="Date"/>
-        <attribute name="statusRawValue" optional="NO" attributeType="String"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="editorRevision" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="NO" attributeType="String" defaultValueString=""/>
+        <attribute name="sexRawValue" optional="NO" attributeType="String" defaultValueString="unknown"/>
+        <attribute name="birthDate" optional="YES" attributeType="Date"/>
+        <attribute name="statusRawValue" optional="YES" attributeType="String"/>
         <attribute name="saleDate" optional="YES" attributeType="Date"/>
         <attribute name="salePrice" optional="YES" attributeType="Double" usesScalarValueType="YES"/>
         <attribute name="reasonSold" optional="YES" attributeType="String"/>
         <attribute name="deathDate" optional="YES" attributeType="Date"/>
         <attribute name="causeOfDeath" optional="YES" attributeType="String"/>
-        <attribute name="isArchived" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
+        <attribute name="isArchived" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
         <attribute name="archivedAt" optional="YES" attributeType="Date"/>
         <attribute name="archiveReason" optional="YES" attributeType="String"/>
-        <attribute name="distinguishingFeaturesData" optional="NO" attributeType="Binary"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="animals" inverseEntity="Herd"/>
+        <attribute name="distinguishingFeaturesData" optional="YES" attributeType="Binary"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="animals" inverseEntity="Herd"/>
         <relationship name="statusReference" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="AnimalStatusReference" inverseName="animals" inverseEntity="AnimalStatusReference"/>
         <relationship name="currentPasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="animals" inverseEntity="Pasture"/>
         <relationship name="sire" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="sireOffspring" inverseEntity="Animal"/>
@@ -135,15 +135,15 @@
         </fetchIndex>
 </entity>
     <entity name="AnimalTag" representedClassName="CDAnimalTag" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="number" optional="NO" attributeType="String"/>
-        <attribute name="isPrimary" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
-        <attribute name="isActive" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
-        <attribute name="assignedAt" optional="NO" attributeType="Date"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="number" optional="YES" attributeType="String"/>
+        <attribute name="isPrimary" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="isActive" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="assignedAt" optional="YES" attributeType="Date"/>
         <attribute name="removedAt" optional="YES" attributeType="Date"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="animalTags" inverseEntity="Herd"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="animalTags" inverseEntity="Herd"/>
         <relationship name="color" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="TagColorDefinition" inverseName="tags" inverseEntity="TagColorDefinition"/>
-        <relationship name="animal" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="tags" inverseEntity="Animal"/>
+        <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="tags" inverseEntity="Animal"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
@@ -158,50 +158,50 @@
         </fetchIndex>
 </entity>
     <entity name="MovementRecord" representedClassName="CDMovementRecord" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="date" optional="NO" attributeType="Date"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="date" optional="YES" attributeType="Date"/>
         <attribute name="fromPastureIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="fromPastureNameSnapshot" optional="YES" attributeType="String"/>
         <attribute name="toPastureIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="toPastureNameSnapshot" optional="YES" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="movementRecords" inverseEntity="Herd"/>
-        <relationship name="animal" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="movementRecords" inverseEntity="Animal"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="movementRecords" inverseEntity="Herd"/>
+        <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="movementRecords" inverseEntity="Animal"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="StatusRecord" representedClassName="CDStatusRecord" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="date" optional="NO" attributeType="Date"/>
-        <attribute name="oldStatusRawValue" optional="NO" attributeType="String"/>
-        <attribute name="newStatusRawValue" optional="NO" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="statusRecords" inverseEntity="Herd"/>
-        <relationship name="animal" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="statusRecords" inverseEntity="Animal"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="date" optional="YES" attributeType="Date"/>
+        <attribute name="oldStatusRawValue" optional="YES" attributeType="String"/>
+        <attribute name="newStatusRawValue" optional="YES" attributeType="String"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="statusRecords" inverseEntity="Herd"/>
+        <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="statusRecords" inverseEntity="Animal"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="HealthRecord" representedClassName="CDHealthRecord" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="date" optional="NO" attributeType="Date"/>
-        <attribute name="treatment" optional="NO" attributeType="String"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="date" optional="YES" attributeType="Date"/>
+        <attribute name="treatment" optional="YES" attributeType="String"/>
         <attribute name="notes" optional="YES" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="healthRecords" inverseEntity="Herd"/>
-        <relationship name="animal" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="healthRecords" inverseEntity="Animal"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="healthRecords" inverseEntity="Herd"/>
+        <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="healthRecords" inverseEntity="Animal"/>
         <relationship name="workingSession" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="healthRecords" inverseEntity="WorkingSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="PregnancyCheck" representedClassName="CDPregnancyCheck" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="date" optional="NO" attributeType="Date"/>
-        <attribute name="resultRawValue" optional="NO" attributeType="String"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="date" optional="YES" attributeType="Date"/>
+        <attribute name="resultRawValue" optional="YES" attributeType="String"/>
         <attribute name="technician" optional="YES" attributeType="String"/>
         <attribute name="estimatedDaysPregnant" optional="YES" attributeType="Integer 64" usesScalarValueType="YES"/>
         <attribute name="dueDate" optional="YES" attributeType="Date"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="pregnancyChecks" inverseEntity="Herd"/>
-        <relationship name="animal" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="pregnancyChecks" inverseEntity="Animal"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="pregnancyChecks" inverseEntity="Herd"/>
+        <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="pregnancyChecks" inverseEntity="Animal"/>
         <relationship name="sire" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="pregnancyChecksAsSire" inverseEntity="Animal"/>
         <relationship name="workingSession" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="pregnancyChecks" inverseEntity="WorkingSession"/>
             <fetchIndex name="by_id">
@@ -209,20 +209,20 @@
         </fetchIndex>
 </entity>
     <entity name="FieldCheckSession" representedClassName="CDFieldCheckSession" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="startedAt" optional="NO" attributeType="Date"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="startedAt" optional="YES" attributeType="Date"/>
         <attribute name="completedAt" optional="YES" attributeType="Date"/>
-        <attribute name="notes" optional="NO" attributeType="String"/>
-        <attribute name="expectedHeadCountSnapshot" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="quickCowCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="quickHeiferCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="quickCalfCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="quickBullCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="quickSteerCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES"/>
-        <attribute name="pastureIDSnapshot" optional="NO" attributeType="UUID"/>
-        <attribute name="pastureNameSnapshot" optional="NO" attributeType="String"/>
+        <attribute name="notes" optional="NO" attributeType="String" defaultValueString=""/>
+        <attribute name="expectedHeadCountSnapshot" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="quickCowCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="quickHeiferCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="quickCalfCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="quickBullCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="quickSteerCount" optional="NO" attributeType="Integer 64" usesScalarValueType="YES" defaultValueString="0"/>
+        <attribute name="pastureIDSnapshot" optional="YES" attributeType="UUID"/>
+        <attribute name="pastureNameSnapshot" optional="NO" attributeType="String" defaultValueString=""/>
         <attribute name="pastureArchivedAt" optional="YES" attributeType="Date"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckSessions" inverseEntity="Herd"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckSessions" inverseEntity="Herd"/>
         <relationship name="pasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="fieldCheckSessions" inverseEntity="Pasture"/>
         <relationship name="animalChecks" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="FieldCheckAnimalCheck" inverseName="session" inverseEntity="FieldCheckAnimalCheck"/>
         <relationship name="findings" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="FieldCheckFinding" inverseName="session" inverseEntity="FieldCheckFinding"/>
@@ -237,40 +237,40 @@
         </fetchIndex>
 </entity>
     <entity name="FieldCheckAnimalCheck" representedClassName="CDFieldCheckAnimalCheck" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="animalIDSnapshot" optional="NO" attributeType="UUID"/>
-        <attribute name="rosterTagNumberSnapshot" optional="NO" attributeType="String"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="animalIDSnapshot" optional="YES" attributeType="UUID"/>
+        <attribute name="rosterTagNumberSnapshot" optional="NO" attributeType="String" defaultValueString=""/>
         <attribute name="rosterTagColorIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="damRosterTagNumberSnapshot" optional="YES" attributeType="String"/>
         <attribute name="damRosterTagColorIDSnapshot" optional="YES" attributeType="UUID"/>
-        <attribute name="animalNameSnapshot" optional="NO" attributeType="String"/>
-        <attribute name="animalSexRawValueSnapshot" optional="NO" attributeType="String"/>
-        <attribute name="animalTypeRawValueSnapshot" optional="NO" attributeType="String"/>
-        <attribute name="wasExpectedAtStart" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
+        <attribute name="animalNameSnapshot" optional="NO" attributeType="String" defaultValueString=""/>
+        <attribute name="animalSexRawValueSnapshot" optional="NO" attributeType="String" defaultValueString="unknown"/>
+        <attribute name="animalTypeRawValueSnapshot" optional="YES" attributeType="String"/>
+        <attribute name="wasExpectedAtStart" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
         <attribute name="countedAt" optional="YES" attributeType="Date"/>
         <attribute name="missingConfirmedAt" optional="YES" attributeType="Date"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckAnimalChecks" inverseEntity="Herd"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckAnimalChecks" inverseEntity="Herd"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="fieldCheckAnimalChecks" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="animalChecks" inverseEntity="FieldCheckSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="animalChecks" inverseEntity="FieldCheckSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="FieldCheckFinding" representedClassName="CDFieldCheckFinding" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="recordedAt" optional="NO" attributeType="Date"/>
-        <attribute name="typeRawValue" optional="NO" attributeType="String"/>
-        <attribute name="severityRawValue" optional="NO" attributeType="String"/>
-        <attribute name="statusRawValue" optional="NO" attributeType="String"/>
-        <attribute name="note" optional="NO" attributeType="String"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="recordedAt" optional="YES" attributeType="Date"/>
+        <attribute name="typeRawValue" optional="YES" attributeType="String"/>
+        <attribute name="severityRawValue" optional="YES" attributeType="String"/>
+        <attribute name="statusRawValue" optional="YES" attributeType="String"/>
+        <attribute name="note" optional="NO" attributeType="String" defaultValueString=""/>
         <attribute name="animalIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="animalDisplayTagNumberSnapshot" optional="YES" attributeType="String"/>
         <attribute name="animalDisplayTagColorIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="animalNameSnapshot" optional="YES" attributeType="String"/>
-        <attribute name="pastureNameSnapshot" optional="NO" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckFindings" inverseEntity="Herd"/>
+        <attribute name="pastureNameSnapshot" optional="YES" attributeType="String"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="fieldCheckFindings" inverseEntity="Herd"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="fieldCheckFindings" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="findings" inverseEntity="FieldCheckSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="FieldCheckSession" inverseName="findings" inverseEntity="FieldCheckSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
@@ -282,23 +282,23 @@
         </fetchIndex>
 </entity>
     <entity name="WorkingTreatmentTemplate" representedClassName="CDWorkingTreatmentTemplate" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="name" optional="NO" attributeType="String"/>
-        <attribute name="itemsData" optional="NO" attributeType="Binary"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingTreatmentTemplates" inverseEntity="Herd"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="itemsData" optional="YES" attributeType="Binary"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingTreatmentTemplates" inverseEntity="Herd"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="WorkingSession" representedClassName="CDWorkingSession" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="date" optional="NO" attributeType="Date"/>
-        <attribute name="statusRawValue" optional="NO" attributeType="String"/>
-        <attribute name="treatmentTemplateNameSnapshot" optional="NO" attributeType="String"/>
-        <attribute name="plannedTreatmentsData" optional="NO" attributeType="Binary"/>
-        <attribute name="sourcePastureIDSnapshot" optional="NO" attributeType="UUID"/>
-        <attribute name="sourcePastureNameSnapshot" optional="NO" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingSessions" inverseEntity="Herd"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="date" optional="YES" attributeType="Date"/>
+        <attribute name="statusRawValue" optional="YES" attributeType="String"/>
+        <attribute name="treatmentTemplateNameSnapshot" optional="NO" attributeType="String" defaultValueString="Working Session"/>
+        <attribute name="plannedTreatmentsData" optional="YES" attributeType="Binary"/>
+        <attribute name="sourcePastureIDSnapshot" optional="YES" attributeType="UUID"/>
+        <attribute name="sourcePastureNameSnapshot" optional="YES" attributeType="String"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingSessions" inverseEntity="Herd"/>
         <relationship name="sourcePasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="workingSourceSessions" inverseEntity="Pasture"/>
         <relationship name="activeAnimals" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Animal" inverseName="activeWorkingSession" inverseEntity="Animal"/>
         <relationship name="queueItems" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="WorkingQueueItem" inverseName="session" inverseEntity="WorkingQueueItem"/>
@@ -316,42 +316,42 @@
         </fetchIndex>
 </entity>
     <entity name="WorkingQueueItem" representedClassName="CDWorkingQueueItem" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="statusRawValue" optional="NO" attributeType="String"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="statusRawValue" optional="YES" attributeType="String"/>
         <attribute name="completedAt" optional="YES" attributeType="Date"/>
-        <attribute name="animalIDSnapshot" optional="NO" attributeType="UUID"/>
-        <attribute name="animalTagNumberSnapshot" optional="NO" attributeType="String"/>
+        <attribute name="animalIDSnapshot" optional="YES" attributeType="UUID"/>
+        <attribute name="animalTagNumberSnapshot" optional="NO" attributeType="String" defaultValueString=""/>
         <attribute name="animalTagColorIDSnapshot" optional="YES" attributeType="UUID"/>
-        <attribute name="animalNameSnapshot" optional="NO" attributeType="String"/>
-        <attribute name="animalSexRawValueSnapshot" optional="NO" attributeType="String"/>
+        <attribute name="animalNameSnapshot" optional="NO" attributeType="String" defaultValueString=""/>
+        <attribute name="animalSexRawValueSnapshot" optional="NO" attributeType="String" defaultValueString="unknown"/>
         <attribute name="animalDamDisplayTagNumberSnapshot" optional="YES" attributeType="String"/>
         <attribute name="animalDamDisplayTagColorIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="collectedFromPastureIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="collectedFromPastureNameSnapshot" optional="YES" attributeType="String"/>
         <attribute name="destinationPastureIDSnapshot" optional="YES" attributeType="UUID"/>
         <attribute name="destinationPastureNameSnapshot" optional="YES" attributeType="String"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingQueueItems" inverseEntity="Herd"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingQueueItems" inverseEntity="Herd"/>
         <relationship name="collectedFromPasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="workingCollectedQueueItems" inverseEntity="Pasture"/>
         <relationship name="destinationPasture" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Pasture" inverseName="workingDestinationQueueItems" inverseEntity="Pasture"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="workingQueueItems" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="queueItems" inverseEntity="WorkingSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="queueItems" inverseEntity="WorkingSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>
 </entity>
     <entity name="WorkingTreatmentRecord" representedClassName="CDWorkingTreatmentRecord" syncable="NO">
-        <attribute name="id" optional="NO" attributeType="UUID"/>
-        <attribute name="date" optional="NO" attributeType="Date"/>
-        <attribute name="treatmentItemID" optional="NO" attributeType="UUID"/>
-        <attribute name="itemNameSnapshot" optional="NO" attributeType="String"/>
-        <attribute name="given" optional="NO" attributeType="Boolean" usesScalarValueType="YES"/>
+        <attribute name="id" optional="YES" attributeType="UUID"/>
+        <attribute name="date" optional="YES" attributeType="Date"/>
+        <attribute name="treatmentItemID" optional="YES" attributeType="UUID"/>
+        <attribute name="itemNameSnapshot" optional="YES" attributeType="String"/>
+        <attribute name="given" optional="NO" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
         <attribute name="doseAmount" optional="YES" attributeType="Double" usesScalarValueType="YES"/>
         <attribute name="doseUnitRawValue" optional="YES" attributeType="String"/>
         <attribute name="administrationRouteRawValue" optional="YES" attributeType="String"/>
-        <attribute name="animalIDSnapshot" optional="NO" attributeType="UUID"/>
-        <relationship name="herd" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingTreatmentRecords" inverseEntity="Herd"/>
+        <attribute name="animalIDSnapshot" optional="YES" attributeType="UUID"/>
+        <relationship name="herd" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Herd" inverseName="workingTreatmentRecords" inverseEntity="Herd"/>
         <relationship name="animal" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Animal" inverseName="workingTreatmentRecords" inverseEntity="Animal"/>
-        <relationship name="session" optional="NO" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="treatmentRecords" inverseEntity="WorkingSession"/>
+        <relationship name="session" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="WorkingSession" inverseName="treatmentRecords" inverseEntity="WorkingSession"/>
             <fetchIndex name="by_id">
             <fetchIndexElement property="id" type="Binary" order="ascending"/>
         </fetchIndex>

@@ -8,9 +8,12 @@ import SwiftUI
 struct TagColorEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppNavigationState.self) private var navigation
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
     let existing: TagColorSnapshot?
+    let originatingSelection: TagColorSettingsMutationGuard?
 
     @State private var name: String
     @State private var prefix: String
@@ -18,11 +21,20 @@ struct TagColorEditorView: View {
     @State private var prefixEdited = false
     @State private var saveErrorMessage: String?
 
-    init(existing: TagColorSnapshot?) {
+    init(existing: TagColorSnapshot?, originatingSelection: TagColorSettingsMutationGuard?) {
         self.existing = existing
+        self.originatingSelection = originatingSelection
         _name = State(initialValue: existing?.name ?? "")
         _prefix = State(initialValue: existing?.prefix ?? "")
         _color = State(initialValue: existing?.color ?? .yellow)
+    }
+
+    private var isCurrentSelection: Bool {
+        originatingSelection?.isCurrent(in: herdSelection) == true
+    }
+
+    private var staleSelectionMessage: String {
+        "The selected Herd changed. Reopen Tag Colors before making changes."
     }
 
     var body: some View {
@@ -70,7 +82,15 @@ struct TagColorEditorView: View {
                                 .accessibilityAddTraits(.isSelected)
                         } else {
                             Button {
-                                guard tagColorLibrary.setDefaultColor(id: existing.id) else {
+                                guard herdAuthorization.canUpdate else { return }
+                                guard let didSave = originatingSelection?.performIfCurrent(
+                                    in: herdSelection,
+                                    { tagColorLibrary.setDefaultColor(id: existing.id) }
+                                ) else {
+                                    saveErrorMessage = staleSelectionMessage
+                                    return
+                                }
+                                guard didSave else {
                                     saveErrorMessage = tagColorLibrary.lastErrorMessage
                                         ?? "The default tag color could not be updated."
                                     return
@@ -78,6 +98,7 @@ struct TagColorEditorView: View {
                             } label: {
                                 Label("Set as Default Tag Color", systemImage: "checkmark.circle")
                             }
+                            .disabled(!isCurrentSelection || !herdAuthorization.canUpdate)
                         }
                     } footer: {
                         Text("New tags use the default color unless another color is selected.")
@@ -91,6 +112,28 @@ struct TagColorEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     ToolbarSaveButton {
+                        guard (existing == nil ? herdAuthorization.canInsert : herdAuthorization.canUpdate) else {
+                            saveErrorMessage = "This Herd is read-only. Your draft has not been discarded."
+                            return
+                        }
+                        guard isCurrentSelection else {
+                            saveErrorMessage = staleSelectionMessage
+                            return
+                        }
+                        if let existing {
+                            do {
+                                guard let current = try tagColorLibrary.readCurrentDefinition(id: existing.id),
+                                      current.name == existing.name,
+                                      current.prefix == existing.prefix,
+                                      current.rgba == existing.rgba else {
+                                    saveErrorMessage = "This tag color changed or was removed. Your draft is retained; reopen it before saving."
+                                    return
+                                }
+                            } catch {
+                                saveErrorMessage = UserVisibleErrorMessage.make(error)
+                                return
+                            }
+                        }
                         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmedName.isEmpty else { return }
 
@@ -106,7 +149,14 @@ struct TagColorEditorView: View {
                             rgba: RGBAColor(color: color)
                         )
 
-                        guard tagColorLibrary.upsert(def) else {
+                        guard let didSave = originatingSelection?.performIfCurrent(
+                            in: herdSelection,
+                            { tagColorLibrary.upsert(def) }
+                        ) else {
+                            saveErrorMessage = staleSelectionMessage
+                            return
+                        }
+                        guard didSave else {
                             saveErrorMessage = tagColorLibrary.lastErrorMessage
                                 ?? "The tag color could not be saved."
                             return
@@ -118,7 +168,7 @@ struct TagColorEditorView: View {
                             dismiss()
                         }
                     }
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!isCurrentSelection || !(existing == nil ? herdAuthorization.canInsert : herdAuthorization.canUpdate) || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .alert(

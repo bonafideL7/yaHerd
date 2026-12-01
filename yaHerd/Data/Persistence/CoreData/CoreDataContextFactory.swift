@@ -1,34 +1,381 @@
 @preconcurrency import CoreData
 import Synchronization
+import Foundation
+import UIKit
+
+enum HerdMutationKind: Sendable {
+    case insert, update, delete
+}
 
 /// Shares only the ability to create fresh private-queue contexts with read actors.
 /// The container is kept behind the same checked-Sendable Mutex pattern used by
 /// Core Data's write coordinators. No managed object or context is stored here.
 final class CoreDataContextFactory: Sendable {
     private let persistence: Mutex<CoreDataPersistentContainer>
+    private let recoveryWritesDisabled = Mutex(false)
+    private let sharePreparationInProgress = Mutex(false)
+    private let lastLocalSave = Mutex<Date?>(nil)
+    private let localSaveObserver = Mutex<(any NSObjectProtocol)?>(nil)
+    // Only this running process can claim its own published local saves.
+    // Older or unknown authors are processed conservatively.
+    let localTransactionAuthor = "yaHerd.local." + UUID().uuidString
+
+    var historyWakeups: CoreDataHistoryWakeups? {
+        persistence.withLock { $0.historyWakeups }
+    }
+
+    func historyStores() throws -> [CoreDataHistoryStore] {
+        try persistence.withLock { container in
+            // Store identity enumeration is independent of notification registration.
+            // Runtime consumption is started only when CloudKit wakeups are installed.
+            return try container.persistentStoreCoordinator.persistentStores.map { store in
+                let identifier: String? = store.identifier
+                guard store.type == NSSQLiteStoreType,
+                      let identifier, !identifier.isEmpty,
+                      let url = store.url, url.isFileURL else {
+                    throw CoreDataHistoryError.unidentifiedStore
+                }
+                return CoreDataHistoryStore(identifier: identifier, url: url)
+            }
+        }
+    }
+
+    func disableRecoveryWrites() {
+        recoveryWritesDisabled.withLock { $0 = true }
+    }
+
+    private func validateWritableMode() throws {
+        guard !recoveryWritesDisabled.withLock({ $0 }),
+              persistence.withLock({ $0.accessMode == .readWrite }) else {
+            throw CoreDataPersistenceError.readOnlyStore
+        }
+    }
+
+    func authorization(for selection: HerdSelectionSnapshot, recordIdentity: URL? = nil) -> HerdAuthorization {
+        guard !recoveryWritesDisabled.withLock({ $0 }), let herdID = selection.id, let rootIdentity = selection.rootIdentity else { return .denied() }
+        let context = makeReadContext(expectedHerdRoot: rootIdentity)
+        do {
+            let ids = try context.performAndWait {
+                guard let root = try CoreDataLookup().herd(id: herdID, in: context) else {
+                    throw HerdRepositoryError.missingHerd
+                }
+                guard let recordIdentity else { return (root.objectID, root.objectID) }
+                guard let recordID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: recordIdentity),
+                      let record = try? context.existingObject(with: recordID),
+                      !record.isDeleted,
+                      recordID == root.objectID ||
+                          (record as? any CoreDataHerdOwnedManagedObject)?.herd?.objectID == root.objectID else {
+                    throw HerdRepositoryError.missingHerd
+                }
+                return (root.objectID, recordID)
+            }
+            return persistence.withLock { $0.authorization(rootID: ids.0, recordID: ids.1) }
+        } catch {
+            return .denied()
+        }
+    }
+
+    func sharingMetadata(for objectIDs: [NSManagedObjectID]) -> [NSManagedObjectID: HerdSharingMetadata] {
+        persistence.withLock { $0.sharingMetadata(for: objectIDs) }
+    }
+
+    func verifyHerdGraph(for selection: HerdSelectionSnapshot) async throws -> HerdGraphVerification {
+        try validateHerdAccess()
+        guard let id = selection.id, let identity = selection.rootIdentity,
+              !CoreDataPersistentContainer.isDeparted(identity) else { return .unavailable }
+        try validateSelectedHerdAccess(rootIdentity: identity)
+        let context = makeReadContext(expectedHerdRoot: identity)
+        let graph = try await context.perform {
+            let lookup = CoreDataLookup()
+            guard let root = try lookup.herd(id: id, in: context) else {
+                throw HerdRepositoryError.missingHerd
+            }
+            _ = try root.toSummary()
+            let objects = try lookup.objectsForSharing(root: root, in: context)
+            return (root.objectID, objects.map(\.objectID))
+        }
+        try Task.checkCancellation()
+        let result = try persistence.withLock {
+            try $0.verifyHerdMembership(rootID: graph.0, objectIDs: graph.1)
+        }
+        try validateSelectedHerdAccess(rootIdentity: identity)
+        return result
+    }
+
+    func discoverOwnedShare(for selection: HerdSelectionSnapshot) async throws -> HerdShareDiscovery {
+        try validateHerdAccess()
+        guard let id = selection.id, let identity = selection.rootIdentity else {
+            throw HerdRepositoryError.missingHerd
+        }
+        let context = makeReadContext(expectedHerdRoot: identity)
+        let graph = try await context.perform {
+            let lookup = CoreDataLookup()
+            guard let root = try lookup.herd(id: id, in: context) else {
+                throw HerdRepositoryError.missingHerd
+            }
+            _ = try root.toSummary()
+            let objects = try lookup.objectsForSharing(root: root, in: context)
+            return (root.objectID, objects.map(\.objectID))
+        }
+        let result = try persistence.withLock {
+            try $0.inspectOwnedShare(rootID: graph.0, objectIDs: graph.1)
+        }
+        try validateHerdAccess()
+        return result
+    }
+
+    func prepareOwnedShare(for selection: HerdSelectionSnapshot) async throws -> HerdShareDiscovery {
+        try Task.checkCancellation()
+        try validateHerdAccess()
+        guard let id = selection.id, let identity = selection.rootIdentity else {
+            throw HerdRepositoryError.missingHerd
+        }
+        // Shared by all callers of this factory, including other scenes.
+        // Do not release the reservation merely because a UI task cancels;
+        // the native sharing operation may still be committing a share.
+        let reserved = sharePreparationInProgress.withLock { active in
+            guard !active else { return false }
+            active = true
+            return true
+        }
+        guard reserved else { throw CoreDataHerdSharingError.inProgress }
+        defer { sharePreparationInProgress.withLock { $0 = false } }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                try persistence.withLock {
+                    try $0.prepareOwnedShare(herdID: id, rootIdentity: identity) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+        // Native completion is not proof that every current child belongs to
+        // the same zone; re-read a fresh graph and the persisted share cache.
+        try validateHerdAccess()
+        let discovered = try await discoverOwnedShare(for: selection)
+        guard case .existing = discovered else {
+            throw CoreDataHerdSharingError.incompleteMembership
+        }
+        historyWakeups?.requestProcessing()
+        return discovered
+    }
+
+    @MainActor
+    func makeOwnedSharingController(
+        rootIdentity: URL,
+        onChange: @escaping @MainActor @Sendable () -> Void,
+        onFailure: @escaping @MainActor @Sendable () -> Void
+    ) throws -> UIViewController {
+        let presentation = try persistence.withLock {
+            try $0.makeOwnedSharingPresentation(
+                rootIdentity: rootIdentity, onChange: onChange, onFailure: onFailure
+            )
+        }
+        return presentation()
+    }
+
+    func acceptHerdInvitation(_ invitation: HerdInvitation) async throws {
+        try validateHerdAccess()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                try persistence.withLock {
+                    try $0.acceptHerdInvitation(invitation) { result in
+                        continuation.resume(with: result.mapError { $0 as Error })
+                    }
+                }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+        try validateHerdAccess()
+        historyWakeups?.requestProcessing()
+    }
+
+    func importedInvitationRoots(identities: Set<String>, roots: [URL]) throws -> Set<String> {
+        try persistence.withLock {
+            try $0.importedInvitationRoots(identities: identities, roots: roots)
+        }
+    }
+
+    func leaveJoinedHerd(rootIdentity: URL) async throws {
+        try validateHerdAccess()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                try persistence.withLock {
+                    try $0.leaveJoinedHerd(rootIdentity: rootIdentity) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            } catch { continuation.resume(throwing: error) }
+        }
+        historyWakeups?.requestProcessing()
+    }
+
+    func stopOwnedSharing(rootIdentity: URL) async throws {
+        try validateHerdAccess()
+        let reserved = sharePreparationInProgress.withLock { active in
+            guard !active else { return false }
+            active = true
+            return true
+        }
+        guard reserved else { throw CoreDataHerdSharingError.inProgress }
+        defer { sharePreparationInProgress.withLock { $0 = false } }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                try persistence.withLock {
+                    try $0.stopOwnedSharing(rootIdentity: rootIdentity) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            } catch { continuation.resume(throwing: error) }
+        }
+        historyWakeups?.requestProcessing()
+    }
+
+    var cloudStoreActivity: [String: CloudStoreActivity] {
+        persistence.withLock { $0.cloudStoreActivity }
+    }
+
+    var storageActivity: StorageActivitySnapshot {
+        StorageActivitySnapshot(
+            lastLocalSave: lastLocalSave.withLock { $0 },
+            cloud: persistence.withLock { $0.cloudStorageActivity }
+        )
+    }
 
     init(persistence: sending CoreDataPersistentContainer) {
         self.persistence = Mutex(persistence)
+
+        // One observer covers the transaction executor and direct repository
+        // saves. The author identifies only this factory's local write contexts.
+        // Notifications arrive on the saving context's queue.
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSManagedObjectContext.didSaveObjectIDsNotification,
+            object: nil, queue: nil
+        ) { [weak self] notification in
+            guard let self, let context = notification.object as? NSManagedObjectContext,
+                  context.transactionAuthor == self.localTransactionAuthor,
+                  context.parent == nil else { return }
+
+            let changed = [NSInsertedObjectIDsKey, NSUpdatedObjectIDsKey, NSDeletedObjectIDsKey]
+                .contains { key in
+                    guard let ids = notification.userInfo?[key] as? Set<NSManagedObjectID> else {
+                        return false
+                    }
+                    return ids.contains { $0.persistentStore?.type == NSSQLiteStoreType }
+                }
+            guard changed else { return }
+
+            self.lastLocalSave.withLock { $0 = Date() }
+            NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
+        }
+        localSaveObserver.withLock { $0 = observer }
     }
 
-    func makeReadContext() -> NSManagedObjectContext {
-        persistence.withLock { container in
+    deinit {
+        localSaveObserver.withLock { observer in
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+    }
+
+    var herdImportState: HerdImportState {
+        persistence.withLock { $0.herdImportState }
+    }
+
+    func makeReadContext(expectedHerdRoot: URL? = nil) -> NSManagedObjectContext {
+        let context = persistence.withLock { container in
             Self.makePrivateContext(
                 name: "CoreDataReadContext",
                 using: container
             )
         }
+        Self.bind(context, to: expectedHerdRoot)
+        return context
     }
 
-    func makeWriteContext() throws -> NSManagedObjectContext {
-        try persistence.withLock { container in
-            guard container.accessMode == .readWrite else {
-                throw CoreDataPersistenceError.readOnlyStore
+    func validateHerdAccess() throws {
+        guard !herdImportState.blocksHerdAccess else {
+            throw HerdRepositoryError.accountUnavailable
+        }
+    }
+
+    func validateSelectedHerdAccess(rootIdentity: URL?) throws {
+        try persistence.withLock {
+            try $0.validateSelectedHerdAccess(rootIdentity: rootIdentity)
+        }
+    }
+
+    /// Single application save boundary, called on the context's queue.
+    /// Native mirroring imports do not use this application write path.
+    func authorizeSave(in context: NSManagedObjectContext, herdID: UUID?) throws {
+        try validateWritableMode()
+        try validateHerdAccess()
+        context.processPendingChanges()
+        guard context.hasChanges else { return }
+        if let herdID {
+            try CoreDataLookup().prepareForSave(herdID: herdID, in: context) { rootID, recordID, kind in
+                let authorization = self.persistence.withLock {
+                    $0.authorization(rootID: rootID, recordID: recordID)
+                }
+                let permitted: Bool
+                switch kind {
+                case .insert: permitted = authorization.canInsert
+                case .update: permitted = authorization.canUpdate
+                case .delete: permitted = authorization.canDelete
+                }
+                guard permitted else {
+                    throw CoreDataPersistenceError.herdWriteNotAuthorized(authorization.role)
+                }
+            }
+        } else {
+            // Only creation of an owned Herd is permitted without a selected
+            // root. An unscoped operation cannot mutate any existing record.
+            guard context.updatedObjects.isEmpty, context.deletedObjects.isEmpty,
+                  context.insertedObjects.count == 1,
+                  let root = context.insertedObjects.first as? CDHerd else {
+                throw CoreDataPersistenceError.unscopedMultiStoreWrite
+            }
+            let destination = try persistence.withLock { try $0.authorizedNewHerdStore() }
+            if let assigned = root.objectID.persistentStore, assigned !== destination {
+                throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable)
+            }
+            context.assign(root, to: destination)
+        }
+        try validateWritableMode()
+        try validateHerdAccess()
+    }
+
+    func makeWriteContext(expectedHerdRoot: URL? = nil) throws -> NSManagedObjectContext {
+        try validateWritableMode()
+        if let expectedHerdRoot, CoreDataPersistentContainer.isDeparted(expectedHerdRoot) {
+            throw HerdRepositoryError.missingHerd
+        }
+        let context = try persistence.withLock { container in
+            guard !container.herdImportState.blocksHerdAccess else {
+                throw HerdRepositoryError.accountUnavailable
             }
             return Self.makePrivateContext(
                 name: "CoreDataWriteContext",
                 using: container
             )
+        }
+        let author = localTransactionAuthor
+        context.performAndWait {
+            context.transactionAuthor = author
+        }
+        Self.bind(context, to: expectedHerdRoot)
+        return context
+    }
+
+    /// An expected root belongs to this context only. Unscoped inventory
+    /// and creation contexts remain independent of the active Herd.
+    private static func bind(_ context: NSManagedObjectContext, to root: URL?) {
+        guard let root else { return }
+        context.performAndWait {
+            context.userInfo[CoreDataLookup.expectedHerdRootKey] = root
         }
     }
 

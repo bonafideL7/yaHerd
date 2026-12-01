@@ -3,10 +3,10 @@ import Foundation
 
 @objc(CDHerd)
 final class CDHerd: NSManagedObject {
-    @NSManaged var id: UUID
-    @NSManaged var name: String
-    @NSManaged var createdAt: Date
-    @NSManaged var updatedAt: Date
+    @NSManaged var id: UUID?
+    @NSManaged var name: String?
+    @NSManaged var createdAt: Date?
+    @NSManaged var updatedAt: Date?
 
     @NSManaged var tagColors: NSSet?
     @NSManaged var statusReferences: NSSet?

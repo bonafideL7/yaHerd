@@ -45,8 +45,8 @@ final class CoreDataWorkingTreatmentTemplateRepository:
             return try Self.fetchTemplates(herd: herd, in: context).map { template in
                 let items = try WorkingMapper.treatmentTemplateItems(template)
                 return WorkingTreatmentTemplateSummary(
-                    id: template.id,
-                    name: template.name,
+                    id: (try template.requiredID()),
+                    name: try WorkingMapper.treatmentTemplateName(template),
                     treatmentCount: items.count
                 )
             }
@@ -57,11 +57,13 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        let context = contextFactory.makeReadContext()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
-            guard try lookup.herd(id: herdID, in: context) != nil else {
+            guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try Self.validateNoOrphanedTemplates(herd: herd, in: context)
             guard let template = try lookup.herdOwned(
                 CDWorkingTreatmentTemplate.self,
                 id: id,
@@ -71,8 +73,8 @@ final class CoreDataWorkingTreatmentTemplateRepository:
                 return nil
             }
             return WorkingTreatmentTemplateDetailSnapshot(
-                id: template.id,
-                name: template.name,
+                id: (try template.requiredID()),
+                name: try WorkingMapper.treatmentTemplateName(template),
                 plannedTreatments: try WorkingMapper.treatmentTemplateItems(template)
             )
         }
@@ -83,7 +85,7 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         try WorkingTreatmentPlanRules.validate(items)
         let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return try performWrite { context, herd in
-            let newID = try self.uniqueTemplateID(herdID: herd.id, in: context)
+            let newID = try self.uniqueTemplateID(herdID: (try herd.requiredID()), in: context)
             if try Self.templateNameExists(normalizedName, excluding: nil, herd: herd, in: context) {
                 throw WorkingRepositoryError.duplicateTemplateName(normalizedName)
             }
@@ -102,6 +104,14 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         name: String,
         items: [WorkingTreatmentPlanItem]
     ) throws {
+        try updateTemplateFields(id: id, name: name, items: items, expected: nil)
+    }
+
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        try updateTemplateFields(id: id, name: name, items: items, expected: expected)
+    }
+
+    private func updateTemplateFields(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot?) throws {
         try WorkingTreatmentPlanRules.validate(items)
         let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -109,12 +119,22 @@ final class CoreDataWorkingTreatmentTemplateRepository:
             guard let template = try self.lookup.herdOwned(
                 CDWorkingTreatmentTemplate.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw WorkingRepositoryError.templateNotFound
             }
 
+            if let expected {
+                let current = WorkingTreatmentTemplateDetailSnapshot(
+                    id: try template.requiredID(),
+                    name: try WorkingMapper.treatmentTemplateName(template),
+                    plannedTreatments: try WorkingMapper.treatmentTemplateItems(template)
+                )
+                guard current == expected else {
+                    throw StaleTreatmentTemplateEditError()
+                }
+            }
             if try Self.templateNameExists(normalizedName, excluding: id, herd: herd, in: context) {
                 throw WorkingRepositoryError.duplicateTemplateName(normalizedName)
             }
@@ -136,7 +156,7 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         let requestedIDs = Set(ids)
         try performWrite(beforeSave: beforeSave) { context, herd in
             let templates = try Self.fetchTemplates(herd: herd, in: context)
-            let templatesByID = Dictionary(uniqueKeysWithValues: templates.map { ($0.id, $0) })
+            let templatesByID = Dictionary(uniqueKeysWithValues: try templates.map { (try $0.requiredID(), $0) })
             guard requestedIDs.allSatisfy({ templatesByID[$0] != nil }) else {
                 throw WorkingRepositoryError.templateNotFound
             }
@@ -169,7 +189,8 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        return (contextFactory.makeReadContext(), herdID)
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        return (contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
     }
 
     private func performWrite<Result: Sendable>(
@@ -182,15 +203,17 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        let context = try contextFactory.makeWriteContext()
+        let context = try contextFactory.makeWriteContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             do {
                 guard let herd = try lookup.herd(id: herdID, in: context) else {
                     throw HerdRepositoryError.missingHerd
                 }
+                try Self.validateNoOrphanedTemplates(herd: herd, in: context)
                 let result = try operation(context, herd)
                 if context.hasChanges {
                     try beforeSave?(context)
+                    try contextFactory.authorizeSave(in: context, herdID: herdID)
                     do {
                         try context.save()
                     } catch {
@@ -210,13 +233,41 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         }
     }
 
+    // A newly imported template has no other Herd-owned relationship to establish
+    // ownership until its Herd link arrives. Block template operations rather than
+    // silently hiding imported templates or creating colliding local definitions.
+    nonisolated static func validateNoOrphanedTemplates(
+        herd: CDHerd,
+        in context: NSManagedObjectContext
+    ) throws {
+        let herdID = try herd.requiredID()
+        guard let store = try CoreDataLookup().store(forHerdID: herdID, in: context) else {
+            throw HerdRepositoryError.missingHerd
+        }
+        let request = NSFetchRequest<CDWorkingTreatmentTemplate>(
+            entityName: CDWorkingTreatmentTemplate.coreDataEntityName
+        )
+        request.predicate = NSPredicate(format: "herd == nil")
+        request.affectedStores = [store]
+        request.fetchLimit = 1
+        if try !context.fetch(request).isEmpty {
+            throw CoreDataWorkingRepositoryError.invalidHerdOwnership(
+                relationship: "template.herd",
+                expectedHerdID: herdID,
+                actualHerdID: nil
+            )
+        }
+    }
+
     private nonisolated static func fetchTemplates(
         herd: CDHerd,
         in context: NSManagedObjectContext
     ) throws -> [CDWorkingTreatmentTemplate] {
+        try validateNoOrphanedTemplates(herd: herd, in: context)
         let request = NSFetchRequest<CDWorkingTreatmentTemplate>(
             entityName: CDWorkingTreatmentTemplate.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(format: "herd == %@", herd)
         request.sortDescriptors = [
             NSSortDescriptor(key: "name", ascending: true),
@@ -225,7 +276,7 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         let templates = try context.fetch(request)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
             templates,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
         return templates
     }
@@ -237,8 +288,9 @@ final class CoreDataWorkingTreatmentTemplateRepository:
         in context: NSManagedObjectContext
     ) throws -> Bool {
         try fetchTemplates(herd: herd, in: context).contains { template in
-            template.id != id
-                && template.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            guard try template.requiredID() != id else { return false }
+            return try WorkingMapper.treatmentTemplateName(template)
+                .compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
         }
     }
 

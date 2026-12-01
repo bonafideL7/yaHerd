@@ -38,11 +38,54 @@ enum CoreDataAppHerdBootstrapper {
         }
     }
 
-    private static func fetchHerdIDs(
+    /// During two-store CloudKit startup, an empty private store may still be
+    /// awaiting import. Select an existing owned root only; never create one
+    /// while mirroring is active or accidentally select a shared participant Herd.
+    static func resolveExistingPrivateHerdID(
+        assembly: CoreDataPersistenceAssembly,
+        privateStoreURL: URL
+    ) throws -> UUID {
+        let context = assembly.contextFactory.makeReadContext()
+        return try context.performAndWait {
+            let targetURL = privateStoreURL.standardizedFileURL.resolvingSymlinksInPath()
+            guard let privateStore = context.persistentStoreCoordinator?
+                .persistentStores.first(where: {
+                    $0.url?.standardizedFileURL.resolvingSymlinksInPath() == targetURL
+                }) else {
+                throw CoreDataPersistenceError.storeLoadFailed(
+                    url: privateStoreURL,
+                    description: "The owned Herd SQLite store is not loaded."
+                )
+            }
+
+            let request = NSFetchRequest<CDHerd>(
+                entityName: CDHerd.coreDataEntityName
+            )
+            request.affectedStores = [privateStore]
+            let roots = try context.fetch(request)
+            switch roots.count {
+            case 0:
+                throw HerdRepositoryError.missingHerd
+            case 1:
+                // An import can expose a UUID before its required fields.
+                // Never expose an incomplete root as the selected Herd.
+                return try roots[0].toSummary().id
+            default:
+                throw CoreDataAppHerdBootstrapError.multipleLocalHerds(
+                    count: roots.count
+                )
+            }
+        }
+    }
+
+    static func fetchHerdIDs(
         using contextFactory: CoreDataContextFactory
     ) throws -> [UUID] {
         let context = contextFactory.makeReadContext()
         return try context.performAndWait {
+            guard context.persistentStoreCoordinator?.persistentStores.count == 1 else {
+                throw CoreDataPersistenceError.unscopedMultiStoreWrite
+            }
             let request = NSFetchRequest<CDHerd>(
                 entityName: CDHerd.coreDataEntityName
             )
@@ -56,7 +99,7 @@ enum CoreDataAppHerdBootstrapper {
                     ascending: true
                 )
             ]
-            return try context.fetch(request).map(\.id)
+            return try context.fetch(request).map { try $0.toSummary().id }
         }
     }
 
@@ -71,7 +114,7 @@ enum CoreDataAppHerdBootstrapper {
             let existing = try context.fetch(request)
 
             if existing.count == 1 {
-                return existing[0].id
+                return try existing[0].toSummary().id
             }
             if existing.count > 1 {
                 throw CoreDataAppHerdBootstrapError.multipleLocalHerds(
@@ -84,7 +127,7 @@ enum CoreDataAppHerdBootstrapper {
             herd.name = defaultHerdName
             herd.createdAt = now
             herd.updatedAt = now
-            return herd.id
+            return try herd.requiredID()
         }
     }
 }

@@ -96,6 +96,19 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         )
     }
 
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try await working.saveEdits(forQueueItemID: queueItemID, inSessionID: sessionID, input: input, expected: expected)
+    }
+
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws {
+        try await working.updateSessionTreatments(id: id, plannedTreatments: plannedTreatments, expectedTreatments: expectedTreatments)
+    }
+
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
@@ -128,8 +141,32 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         )
     }
 
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try await working.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID, expected: expected)
+    }
+
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        try working.fetchSessionLifecycleReview(id: id)
+    }
+
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try await working.deleteSession(id: id, expected: expected)
+    }
+
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try await working.reopenSession(id: id, expected: expected)
+    }
+
     func deleteSession(id: UUID) async throws {
         try await working.deleteSession(id: id)
+    }
+
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws {
+        try await working.completeSession(id: id, assignments: assignments, expected: expected)
     }
 
     func completeSession(
@@ -159,6 +196,10 @@ final class CoreDataWorkingAppRepository: WorkingRepository {
         items: [WorkingTreatmentPlanItem]
     ) throws {
         try templates.updateTemplate(id: id, name: name, items: items)
+    }
+
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        try templates.updateTemplate(id: id, name: name, items: items, expected: expected)
     }
 
     func deleteTemplates(ids: [UUID]) throws {

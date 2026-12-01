@@ -26,7 +26,8 @@ final class CoreDataSampleDataSeeder: SampleDataSeeding {
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        let context = assembly.contextFactory.makeReadContext()
+        try assembly.contextFactory.validateHerdAccess()
+        let context = assembly.contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         let lookup = assembly.lookup
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
@@ -36,17 +37,22 @@ final class CoreDataSampleDataSeeder: SampleDataSeeding {
         }
     }
 
-    func seedSampleDataIfNeeded() async throws -> Bool {
-        try await seed(size: .compact)
+    func seedSampleDataIfNeeded(for herdID: UUID, selectionRevision: UInt64) async throws -> Bool {
+        try await seed(size: .compact, for: herdID, selectionRevision: selectionRevision)
     }
 
-    func seedLargeSampleDataIfNeeded() async throws -> Bool {
-        try await seed(size: .large)
+    func seedLargeSampleDataIfNeeded(for herdID: UUID, selectionRevision: UInt64) async throws -> Bool {
+        try await seed(size: .large, for: herdID, selectionRevision: selectionRevision)
     }
 
-    private func seed(size: CoreDataSampleHerdFactory.Size) async throws -> Bool {
+    private func seed(
+        size: CoreDataSampleHerdFactory.Size,
+        for herdID: UUID,
+        selectionRevision: UInt64
+    ) async throws -> Bool {
         try writePolicy.validateCanWrite()
-        guard let herdID = selection.currentHerdID else {
+        guard selection.currentHerdID == herdID,
+              selection.selectionRevision == selectionRevision else {
             throw HerdRepositoryError.missingHerd
         }
         // Working template CRUD is synchronous on the MainActor, so reserve
@@ -62,6 +68,12 @@ final class CoreDataSampleDataSeeder: SampleDataSeeding {
         defer { assembly.pastureResidentWriteCoordinator.releasePastureDeletion() }
         await assembly.animalWriteBoundary.beginAnimalWrite()
         defer { assembly.animalWriteBoundary.endAnimalWrite() }
+        // Selection may change while waiting for either write gate.
+        // Do not revive a request after selecting another Herd and returning.
+        guard selection.currentHerdID == herdID,
+              selection.selectionRevision == selectionRevision else {
+            throw HerdRepositoryError.missingHerd
+        }
         // Also exclude concurrent materialization of canonical Tag Color IDs.
 
         let reserved = try CoreDataTagColorMaterializationCoordinator.shared.reserve(
@@ -79,7 +91,7 @@ final class CoreDataSampleDataSeeder: SampleDataSeeding {
             )
         }
         let lookup = assembly.lookup
-        let inserted = try await assembly.transactionExecutor.performWrite { context in
+        let inserted = try await assembly.transactionExecutor.performWrite(herdID: herdID, expectedHerdRoot: selection.selectedRootIdentity) { context in
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
@@ -111,10 +123,21 @@ enum CoreDataSampleHerdFactory {
 
     /// Shared preflight for both the empty-state affordance and transactional gate.
     static func isEmpty(herd: CDHerd, in context: NSManagedObjectContext) throws -> Bool {
+        // Sample creation bypasses repository write transactions. Keep the same
+        // imported-history ownership preflight before it can insert treatments.
+        try CoreDataAnimalMutation.validateLinkedImportedHistoryHerdOwnership(
+            herd: herd, in: context
+        )
+        // Template imports can precede their Herd link; never seed conflicting
+        // definitions before the pending ownership relationship is resolved.
+        try CoreDataWorkingTreatmentTemplateRepository.validateNoOrphanedTemplates(
+            herd: herd, in: context
+        )
         // A group can exist without a Pasture. Do not overwrite or create
         // duplicate logical group names in a user-configured Herd.
-        for name in ["Animal", "Pasture", "PastureGroup", "FieldCheckSession", "WorkingSession"] {
+        for name in ["Animal", "Pasture", "PastureGroup", "FieldCheckSession", "WorkingSession", "WorkingQueueItem", "WorkingTreatmentRecord"] {
             let request = NSFetchRequest<NSManagedObject>(entityName: name)
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(format: "herd == %@", herd)
             request.fetchLimit = 1
             if !(try context.fetch(request)).isEmpty {
@@ -141,10 +164,11 @@ enum CoreDataSampleHerdFactory {
         let existingColorsRequest = NSFetchRequest<CDTagColorDefinition>(
             entityName: CDTagColorDefinition.coreDataEntityName
         )
+        try CoreDataLookup().scope(existingColorsRequest, toHerd: herd, in: context)
         existingColorsRequest.predicate = NSPredicate(format: "herd == %@", herd)
         let existingColors = try context.fetch(existingColorsRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            existingColors, herdID: herd.id
+            existingColors, herdID: (try herd.requiredID())
         )
         var colors = Dictionary(uniqueKeysWithValues: existingColors.map { ($0.id, $0) })
         let hasDefault = existingColors.contains { $0.isDefault && !$0.isHidden }
@@ -169,6 +193,7 @@ enum CoreDataSampleHerdFactory {
         let statusRequest = NSFetchRequest<CDAnimalStatusReference>(
             entityName: CDAnimalStatusReference.coreDataEntityName
         )
+        try CoreDataLookup().scope(statusRequest, toHerd: herd, in: context)
         statusRequest.predicate = NSPredicate(format: "herd == %@", herd)
         var statusRefs = try context.fetch(statusRequest)
         for status in AnimalStatus.allCases {
@@ -302,9 +327,9 @@ enum CoreDataSampleHerdFactory {
                 history.date = daysAgo(min(80 + index % 90, max(1, ageInDays - 1)))
                 let from = pastures[(index + 1) % pastures.count]
                 history.fromPastureIDSnapshot = from.id
-                history.fromPastureNameSnapshot = from.name
+                history.fromPastureNameSnapshot = try from.validatedName()
                 history.toPastureIDSnapshot = animal.currentPasture?.id
-                history.toPastureNameSnapshot = animal.currentPasture?.name
+                history.toPastureNameSnapshot = try animal.currentPasture.map { try $0.validatedName() }
                 history.herd = herd
                 history.animal = animal
             }
@@ -370,6 +395,7 @@ enum CoreDataSampleHerdFactory {
         let templateRequest = NSFetchRequest<CDWorkingTreatmentTemplate>(
             entityName: CDWorkingTreatmentTemplate.coreDataEntityName
         )
+        try CoreDataLookup().scope(templateRequest, toHerd: herd, in: context)
         templateRequest.predicate = NSPredicate(format: "herd == %@", herd)
         var templates = try context.fetch(templateRequest)
         let planned = [
@@ -417,17 +443,17 @@ enum CoreDataSampleHerdFactory {
             session.quickBullCount = 0
             session.quickSteerCount = 0
             session.pastureIDSnapshot = pasture.id
-            session.pastureNameSnapshot = pasture.name
+            session.pastureNameSnapshot = try pasture.validatedName()
             session.pastureArchivedAt = nil
             session.pasture = pasture
             session.herd = herd
 
             for (position, animal) in roster.enumerated() {
-                let primary = CoreDataAnimalProjection.primaryTagFields(
+                let primary = try CoreDataAnimalProjection.primaryTagFields(
                     CoreDataAnimalProjection.managedTags(animal)
                 )
-                let dam = animal.dam.map {
-                    CoreDataAnimalProjection.primaryTagFields(
+                let dam = try animal.dam.map {
+                    try CoreDataAnimalProjection.primaryTagFields(
                         CoreDataAnimalProjection.managedTags($0)
                     )
                 }
@@ -451,8 +477,8 @@ enum CoreDataSampleHerdFactory {
             }
 
             let matching = roster.first
-            let primary = matching.map {
-                CoreDataAnimalProjection.primaryTagFields(
+            let primary = try matching.map {
+                try CoreDataAnimalProjection.primaryTagFields(
                     CoreDataAnimalProjection.managedTags($0)
                 )
             }
@@ -472,7 +498,7 @@ enum CoreDataSampleHerdFactory {
                     FieldCheckFindingStatus.resolved, .monitoring, .open
                 ][findingIndex].rawValue
                 finding.note = ["Pasture checked", "Observe eye", "Check trough"][findingIndex]
-                finding.pastureNameSnapshot = pasture.name
+                finding.pastureNameSnapshot = try pasture.validatedName()
                 finding.animalIDSnapshot = findingIndex == 2 ? nil : matching?.id
                 finding.animalDisplayTagNumberSnapshot =
                     findingIndex == 2 ? nil : primary?.number
@@ -510,11 +536,11 @@ enum CoreDataSampleHerdFactory {
                 !$0.isArchived
             }
             for (position, animal) in candidates.prefix(8).enumerated() {
-                let primary = CoreDataAnimalProjection.primaryTagFields(
+                let primary = try CoreDataAnimalProjection.primaryTagFields(
                     CoreDataAnimalProjection.managedTags(animal)
                 )
-                let dam = animal.dam.map {
-                    CoreDataAnimalProjection.primaryTagFields(
+                let dam = try animal.dam.map {
+                    try CoreDataAnimalProjection.primaryTagFields(
                         CoreDataAnimalProjection.managedTags($0)
                     )
                 }

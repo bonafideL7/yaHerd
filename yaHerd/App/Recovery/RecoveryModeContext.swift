@@ -9,13 +9,16 @@ import SwiftUI
 struct RecoveryModeContext: Equatable, Sendable {
   let startupError: String
   let enteredAt: Date
+  let hasInMemoryStore: Bool
 
   init(
     startupError: String,
-    enteredAt: Date = .now
+    enteredAt: Date = .now,
+    hasInMemoryStore: Bool = true
   ) {
     self.startupError = startupError
     self.enteredAt = enteredAt
+    self.hasInMemoryStore = hasInMemoryStore
   }
 }
 

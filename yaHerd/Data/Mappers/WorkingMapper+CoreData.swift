@@ -2,8 +2,9 @@
 import Foundation
 
 enum CoreDataWorkingMappingError: Error, Equatable {
-    case invalidSessionStatus(sessionID: UUID, value: String)
-    case invalidQueueStatus(queueItemID: UUID, value: String)
+    case invalidSessionStatus(sessionID: UUID, value: String?)
+    case invalidQueueStatus(queueItemID: UUID, value: String?)
+    case missingQueueAnimalID(queueItemID: UUID)
     case invalidAnimalSex(queueItemID: UUID, value: String)
     case invalidPregnancyResult(checkID: UUID, value: String)
     case invalidDoseUnit(recordID: UUID, value: String)
@@ -11,6 +12,8 @@ enum CoreDataWorkingMappingError: Error, Equatable {
     case corruptPlannedTreatments(sessionID: UUID)
     case corruptTreatmentTemplate(templateID: UUID)
     case corruptTreatmentRecord(recordID: UUID)
+    case missingTreatmentDate(recordID: UUID)
+    case missingSessionDate(sessionID: UUID)
 }
 
 private struct CoreDataWorkingTreatmentPlanItemPayload: Decodable {
@@ -58,11 +61,28 @@ private struct CoreDataWorkingTreatmentPlanItemPayload: Decodable {
 }
 
 enum WorkingMapper {
+    static func sessionDate(_ session: CDWorkingSession) throws -> Date {
+        guard let date = session.date else {
+            throw CoreDataWorkingMappingError.missingSessionDate(sessionID: (try session.requiredID()))
+        }
+        return date
+    }
+
+    static func queueAnimalID(from item: CDWorkingQueueItem) throws -> UUID {
+        guard let animalID = item.animalIDSnapshot else {
+            throw CoreDataWorkingMappingError.missingQueueAnimalID(queueItemID: (try item.requiredID()))
+        }
+        return animalID
+    }
+
     static func makeSessionSummary(from session: CDWorkingSession) throws -> WorkingSessionSummary {
         let queueItems = managedQueueItems(session)
+        for item in queueItems {
+            _ = try queueAnimalID(from: item)
+        }
         return WorkingSessionSummary(
-            id: session.id,
-            date: session.date,
+            id: (try session.requiredID()),
+            date: try sessionDate(session),
             status: try workingStatus(session),
             sourcePastureName: session.sourcePastureNameSnapshot,
             treatmentTemplateName: session.treatmentTemplateNameSnapshot,
@@ -79,8 +99,8 @@ enum WorkingMapper {
             .sorted(by: queueItemSort)
 
         return WorkingSessionDetailSnapshot(
-            id: session.id,
-            date: session.date,
+            id: (try session.requiredID()),
+            date: try sessionDate(session),
             status: try workingStatus(session),
             sourcePastureID: session.sourcePastureIDSnapshot,
             sourcePastureName: session.sourcePastureNameSnapshot,
@@ -92,11 +112,12 @@ enum WorkingMapper {
     }
 
     static func makeQueueItemSnapshot(from item: CDWorkingQueueItem) throws -> WorkingQueueItemSnapshot {
-        WorkingQueueItemSnapshot(
-            id: item.id,
+        let animalID = try queueAnimalID(from: item)
+        return WorkingQueueItemSnapshot(
+            id: (try item.requiredID()),
             status: try queueStatus(item),
             completedAt: item.completedAt,
-            animalID: item.animalIDSnapshot,
+            animalID: animalID,
             animalName: item.animalNameSnapshot,
             animalDisplayTagNumber: item.animalTagNumberSnapshot,
             animalDisplayTagColorID: item.animalTagColorIDSnapshot,
@@ -115,50 +136,71 @@ enum WorkingMapper {
         queueItem: CDWorkingQueueItem,
         animal: CDAnimal
     ) throws -> WorkingQueueItemEditorSnapshot {
+        let animalID = try queueAnimalID(from: queueItem)
         let plannedTreatments = try plannedTreatments(session)
         let treatmentRecords = try managedTreatmentRecords(session)
             .filter {
-                $0.animalIDSnapshot == queueItem.animalIDSnapshot
-                    && $0.animal?.id == animal.id
+                try $0.animalIDSnapshot == animalID
+                    && $0.animal?.id == animal.requiredID()
             }
+            .map { record in (record: record, date: try treatmentDate(record)) }
             .sorted { lhs, rhs in
-                let leftIndex = plannedTreatments.firstIndex { $0.id == lhs.treatmentItemID } ?? Int.max
-                let rightIndex = plannedTreatments.firstIndex { $0.id == rhs.treatmentItemID } ?? Int.max
+                let leftIndex = plannedTreatments.firstIndex { $0.id == lhs.record.treatmentItemID } ?? Int.max
+                let rightIndex = plannedTreatments.firstIndex { $0.id == rhs.record.treatmentItemID } ?? Int.max
                 if leftIndex != rightIndex {
                     return leftIndex < rightIndex
                 }
                 if lhs.date != rhs.date {
                     return lhs.date > rhs.date
                 }
-                return lhs.id.uuidString < rhs.id.uuidString
+                return (try lhs.record.requiredID()).uuidString < (try rhs.record.requiredID()).uuidString
             }
-            .map(makeTreatmentRecordSnapshot)
+            .map { try makeTreatmentRecordSnapshot(from: $0.record) }
 
         let pregnancyCheck = try managedPregnancyChecks(session)
-            .filter { $0.animal.id == animal.id }
+            .filter { check in
+                guard let linked = check.animal else {
+                    throw CoreDataAnimalRepositoryError.missingPregnancyAnimalRelationship(
+                        recordID: (try check.requiredID())
+                    )
+                }
+                return (try linked.requiredID()) == (try animal.requiredID())
+            }
+            .map { check in
+                (check: check, date: try CoreDataAnimalProjection.pregnancyDate(check))
+            }
             .sorted {
                 if $0.date != $1.date {
                     return $0.date > $1.date
                 }
-                return $0.id.uuidString < $1.id.uuidString
+                return (try $0.check.requiredID()).uuidString < (try $1.check.requiredID()).uuidString
             }
             .first
-            .map(makePregnancyCheckSnapshot)
+            .map { try makePregnancyCheckSnapshot(from: $0.check) }
 
-        let generatedHealth = managedHealthRecords(session).filter {
-            $0.animal.id == animal.id
-        }
+        let generatedHealth = try managedHealthRecords(session)
+            .filter { record in
+                guard let linked = record.animal else {
+                    throw CoreDataAnimalRepositoryError.missingHealthAnimalRelationship(
+                        recordID: (try record.requiredID())
+                    )
+                }
+                return linked.id == animal.id
+            }
+            .map { record in
+                (record, try CoreDataAnimalProjection.healthTreatment(record))
+            }
         let observationNotes = generatedHealth.first {
-            $0.treatment == WorkingGeneratedHealthRecord.observation.treatmentName
-        }?.notes ?? ""
+            $0.1 == WorkingGeneratedHealthRecord.observation.treatmentName
+        }?.0.notes ?? ""
         let castrationPerformed = generatedHealth.contains {
-            $0.treatment == WorkingGeneratedHealthRecord.castration.treatmentName
+            $0.1 == WorkingGeneratedHealthRecord.castration.treatmentName
         }
 
         return WorkingQueueItemEditorSnapshot(
-            id: queueItem.id,
-            sessionID: session.id,
-            sessionDate: session.date,
+            id: (try queueItem.requiredID()),
+            sessionID: (try session.requiredID()),
+            sessionDate: try sessionDate(session),
             sessionStatus: try workingStatus(session),
             sessionSourcePastureName: session.sourcePastureNameSnapshot,
             plannedTreatments: plannedTreatments,
@@ -166,13 +208,13 @@ enum WorkingMapper {
             completedAt: queueItem.completedAt,
             collectedFromPastureName: queueItem.collectedFromPastureNameSnapshot,
             destinationPastureID: queueItem.destinationPastureIDSnapshot,
-            animalID: queueItem.animalIDSnapshot,
+            animalID: animalID,
             animalDisplayTagNumber: queueItem.animalTagNumberSnapshot,
             animalDisplayTagColorID: queueItem.animalTagColorIDSnapshot,
             animalDamDisplayTagNumber: queueItem.animalDamDisplayTagNumberSnapshot,
             animalDamDisplayTagColorID: queueItem.animalDamDisplayTagColorIDSnapshot,
             animalSex: try animalSex(queueItem),
-            animalAgeInMonths: AnimalAgeFormatter.ageInMonths(from: animal.birthDate),
+            animalAgeInMonths: AnimalAgeFormatter.ageInMonths(from: try CoreDataAnimalProjection.birthDate(animal)),
             treatmentRecords: treatmentRecords,
             pregnancyCheck: pregnancyCheck,
             castrationPerformedInSession: castrationPerformed,
@@ -180,14 +222,22 @@ enum WorkingMapper {
         )
     }
 
+    static func treatmentDate(_ record: CDWorkingTreatmentRecord) throws -> Date {
+        guard let date = record.date else {
+            throw CoreDataWorkingMappingError.missingTreatmentDate(recordID: (try record.requiredID()))
+        }
+        return date
+    }
+
     static func makeTreatmentRecordSnapshot(
         from record: CDWorkingTreatmentRecord
     ) throws -> WorkingTreatmentRecordSnapshot {
+        let date = try treatmentDate(record)
         let unit: WorkingTreatmentDoseUnit?
         if let rawValue = record.doseUnitRawValue {
             guard let decoded = WorkingTreatmentDoseUnit(rawValue: rawValue) else {
                 throw CoreDataWorkingMappingError.invalidDoseUnit(
-                    recordID: record.id,
+                    recordID: (try record.requiredID()),
                     value: rawValue
                 )
             }
@@ -200,13 +250,19 @@ enum WorkingMapper {
         if let rawValue = record.administrationRouteRawValue {
             guard let decoded = WorkingTreatmentAdministrationRoute(rawValue: rawValue) else {
                 throw CoreDataWorkingMappingError.invalidAdministrationRoute(
-                    recordID: record.id,
+                    recordID: (try record.requiredID()),
                     value: rawValue
                 )
             }
             route = decoded
         } else {
             route = nil
+        }
+
+        guard let itemName = record.itemNameSnapshot,
+              let treatmentItemID = record.treatmentItemID,
+              record.animalIDSnapshot != nil else {
+            throw CoreDataWorkingMappingError.corruptTreatmentRecord(recordID: (try record.requiredID()))
         }
 
         let dose = WorkingTreatmentDose(
@@ -217,22 +273,22 @@ enum WorkingMapper {
         do {
             try WorkingTreatmentPlanRules.validate([
                 WorkingTreatmentEntryInput(
-                    date: record.date,
-                    treatmentItemID: record.treatmentItemID,
-                    itemName: record.itemNameSnapshot,
+                    date: date,
+                    treatmentItemID: treatmentItemID,
+                    itemName: itemName,
                     given: record.given,
                     dose: dose
                 )
             ])
         } catch {
-            throw CoreDataWorkingMappingError.corruptTreatmentRecord(recordID: record.id)
+            throw CoreDataWorkingMappingError.corruptTreatmentRecord(recordID: (try record.requiredID()))
         }
 
         return WorkingTreatmentRecordSnapshot(
-            id: record.id,
-            date: record.date,
-            treatmentItemID: record.treatmentItemID,
-            itemName: record.itemNameSnapshot,
+            id: (try record.requiredID()),
+            date: date,
+            treatmentItemID: treatmentItemID,
+            itemName: itemName,
             given: record.given,
             dose: dose
         )
@@ -241,15 +297,16 @@ enum WorkingMapper {
     static func makePregnancyCheckSnapshot(
         from check: CDPregnancyCheck
     ) throws -> WorkingPregnancyCheckSnapshot {
-        guard let result = PregnancyResult(rawValue: check.resultRawValue) else {
+        guard let rawValue = check.resultRawValue,
+              let result = PregnancyResult(rawValue: rawValue) else {
             throw CoreDataWorkingMappingError.invalidPregnancyResult(
-                checkID: check.id,
-                value: check.resultRawValue
+                checkID: (try check.requiredID()),
+                value: check.resultRawValue ?? ""
             )
         }
 
         return WorkingPregnancyCheckSnapshot(
-            date: check.date,
+            date: try CoreDataAnimalProjection.pregnancyDate(check),
             result: result,
             estimatedDaysPregnant: check.estimatedDaysPregnant?.intValue,
             dueDate: check.dueDate,
@@ -258,20 +315,33 @@ enum WorkingMapper {
     }
 
     static func plannedTreatments(_ session: CDWorkingSession) throws -> [WorkingTreatmentPlanItem] {
-        do {
-            return try decodePersistedPlan(session.plannedTreatmentsData)
-        } catch {
-            throw CoreDataWorkingMappingError.corruptPlannedTreatments(sessionID: session.id)
+        guard let data = session.plannedTreatmentsData else {
+            throw CoreDataWorkingMappingError.corruptPlannedTreatments(sessionID: (try session.requiredID()))
         }
+        do {
+            return try decodePersistedPlan(data)
+        } catch {
+            throw CoreDataWorkingMappingError.corruptPlannedTreatments(sessionID: (try session.requiredID()))
+        }
+    }
+
+    static func treatmentTemplateName(_ template: CDWorkingTreatmentTemplate) throws -> String {
+        guard let name = template.name else {
+            throw CoreDataWorkingMappingError.corruptTreatmentTemplate(templateID: (try template.requiredID()))
+        }
+        return name
     }
 
     static func treatmentTemplateItems(
         _ template: CDWorkingTreatmentTemplate
     ) throws -> [WorkingTreatmentPlanItem] {
+        guard let itemsData = template.itemsData else {
+            throw CoreDataWorkingMappingError.corruptTreatmentTemplate(templateID: (try template.requiredID()))
+        }
         do {
-            return try decodePersistedPlan(template.itemsData)
+            return try decodePersistedPlan(itemsData)
         } catch {
-            throw CoreDataWorkingMappingError.corruptTreatmentTemplate(templateID: template.id)
+            throw CoreDataWorkingMappingError.corruptTreatmentTemplate(templateID: (try template.requiredID()))
         }
     }
 
@@ -287,9 +357,10 @@ enum WorkingMapper {
     }
 
     private static func workingStatus(_ session: CDWorkingSession) throws -> WorkingSessionStatus {
-        guard let status = WorkingSessionStatus(rawValue: session.statusRawValue) else {
+        guard let rawValue = session.statusRawValue,
+              let status = WorkingSessionStatus(rawValue: rawValue) else {
             throw CoreDataWorkingMappingError.invalidSessionStatus(
-                sessionID: session.id,
+                sessionID: (try session.requiredID()),
                 value: session.statusRawValue
             )
         }
@@ -297,9 +368,10 @@ enum WorkingMapper {
     }
 
     private static func queueStatus(_ item: CDWorkingQueueItem) throws -> WorkingQueueStatus {
-        guard let status = WorkingQueueStatus(rawValue: item.statusRawValue) else {
+        guard let rawValue = item.statusRawValue,
+              let status = WorkingQueueStatus(rawValue: rawValue) else {
             throw CoreDataWorkingMappingError.invalidQueueStatus(
-                queueItemID: item.id,
+                queueItemID: (try item.requiredID()),
                 value: item.statusRawValue
             )
         }
@@ -309,7 +381,7 @@ enum WorkingMapper {
     private static func animalSex(_ item: CDWorkingQueueItem) throws -> Sex {
         guard let sex = Sex(rawValue: item.animalSexRawValueSnapshot) else {
             throw CoreDataWorkingMappingError.invalidAnimalSex(
-                queueItemID: item.id,
+                queueItemID: (try item.requiredID()),
                 value: item.animalSexRawValueSnapshot
             )
         }

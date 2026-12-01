@@ -46,6 +46,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
             throw HerdRepositoryError.missingHerd
         }
 
+        let selectionRevision = selection.selectionRevision
         let normalized = try Self.validate(plan)
         let lookup = self.lookup
 
@@ -53,11 +54,25 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
         await residentWriteCoordinator.acquirePastureDeletion()
         let mutationDate = Date()
         do {
-            let executed = try await transactionExecutor.performWrite(beforeSave: beforeSave) { context in
+            // A deletion plan is valid only for its original selection.
+            try Task.checkCancellation()
+            guard selection.currentHerdID == herdID,
+                  selection.selectionRevision == selectionRevision else {
+                throw CancellationError()
+            }
+            let executed = try await transactionExecutor.performWrite(herdID: herdID, expectedHerdRoot: selection.selectedRootIdentity, beforeSave: beforeSave) { context in
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
 
+            try CoreDataFieldCheckRepository.validateLinkedImportedFieldCheckHerdOwnership(
+                herd: herd, in: context
+            )
+            // Deleting a Pasture can nullify references on Working queue items
+            // imported before their direct Herd ownership relationship arrives.
+            try CoreDataAnimalMutation.validateLinkedImportedHistoryHerdOwnership(
+                herd: herd, in: context
+            )
             try Self.revalidateExpectedStates(
                 normalized.expectedStates,
                 herd: herd,
@@ -199,7 +214,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
             guard let pasture = try lookup.herdOwned(
                 CDPasture.self,
                 id: expected.pastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw PastureDeletionTransactionError.pastureMissing(
@@ -208,18 +223,23 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
             }
 
             let request = NSFetchRequest<CDAnimal>(entityName: CDAnimal.coreDataEntityName)
+            try CoreDataLookup().scope(request, toHerd: herd, in: context)
             request.predicate = NSPredicate(
-                format: "herd == %@ AND currentPasture == %@ AND isArchived == NO AND statusRawValue == %@",
+                format: "herd == %@ AND currentPasture == %@",
                 herd,
-                pasture,
-                AnimalStatus.active.rawValue
+                pasture
             )
             let residents = try context.fetch(request)
             try CoreDataAnimalMutation.validateUniqueApplicationIDs(
                 residents,
-                herdID: herd.id
+                herdID: (try herd.requiredID())
             )
-            guard Set(residents.map(\.id)) == expected.residentAnimalIDs else {
+            let activeResidents = try residents.filter { animal in
+                _ = try CoreDataAnimalProjection.birthDate(animal)
+                let status = try CoreDataAnimalProjection.status(animal)
+                return !animal.isArchived && status == .active
+            }
+            guard Set(try activeResidents.map { try $0.requiredID() }) == expected.residentAnimalIDs else {
                 throw PastureDeletionTransactionError.residentSetChanged(
                     pastureID: expected.pastureID
                 )
@@ -241,7 +261,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
             guard let resolved = try lookup.herdOwned(
                 CDPasture.self,
                 id: toPastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw PastureDeletionTransactionError.destinationPastureMissing(
@@ -257,7 +277,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
             guard let animal = try lookup.herdOwned(
                 CDAnimal.self,
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw PastureDeletionTransactionError.animalMissing(animalID: animalID)
@@ -276,7 +296,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
                 in: context,
                 at: date
             )
-            CoreDataAnimalMutation.rotateRevision(animal)
+            try CoreDataAnimalMutation.rotateRevision(animal)
         }
     }
 
@@ -291,6 +311,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
         let request = NSFetchRequest<CDFieldCheckSession>(
             entityName: CDFieldCheckSession.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(
             format: "herd == %@ AND pastureIDSnapshot IN %@",
             herd,
@@ -313,7 +334,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
             guard let pasture = try lookup.herdOwned(
                 CDPasture.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw PastureDeletionTransactionError.pastureMissing(pastureID: id)
@@ -322,6 +343,7 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
         }
 
         let survivorRequest = NSFetchRequest<CDAnimal>(entityName: CDAnimal.coreDataEntityName)
+        try CoreDataLookup().scope(survivorRequest, toHerd: herd, in: context)
         survivorRequest.predicate = NSPredicate(
             format: "herd == %@ AND currentPasture.id IN %@",
             herd,
@@ -330,21 +352,22 @@ final class CoreDataPastureDeletionTransactionWriter: PastureDeletionTransaction
         let survivors = try context.fetch(survivorRequest)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
             survivors,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
         for animal in survivors {
             guard let currentID = animal.currentPasture?.id,
                   targetIDs.contains(currentID) else {
                 continue
             }
-            if !animal.isArchived,
-               AnimalStatus(rawValue: animal.statusRawValue) == .active {
+            _ = try CoreDataAnimalProjection.birthDate(animal)
+            let status = try CoreDataAnimalProjection.status(animal)
+            if !animal.isArchived && status == .active {
                 throw PastureDeletionTransactionError.residentSetChanged(
                     pastureID: currentID
                 )
             }
             animal.currentPasture = nil
-            CoreDataAnimalMutation.rotateRevision(animal)
+            try CoreDataAnimalMutation.rotateRevision(animal)
         }
 
         for id in ids {

@@ -12,6 +12,7 @@ enum ApplicationFeatureArea: String, CaseIterable, Hashable, Sendable {
 
 enum ApplicationMutationSource: Equatable, Sendable {
     case local(DataMutationReason)
+    case remote(storeID: String, reasons: Set<DataMutationReason>, requiresFullRefresh: Bool)
 }
 
 struct ApplicationMutationEvent: Equatable, Sendable {
@@ -47,8 +48,9 @@ protocol SuccessfulMutationRecording {
     func recordSuccessfulMutation(reason: DataMutationReason)
 }
 
-/// Central application change stream. Repository decorators publish only after a local command
-/// succeeds so dependent screens can invalidate stale read models without persistence coupling.
+/// Central application change stream. Repository decorators publish after a local
+/// command succeeds; the history consumer publishes after a remote batch is read.
+/// Both paths use the same feature revisions and event subscriptions.
 @MainActor
 @Observable
 final class ApplicationMutationCenter: ApplicationMutationStreaming {
@@ -74,7 +76,31 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
     }
 
     func recordSuccessfulMutation(reason: DataMutationReason) {
-        publish(reason: reason)
+        publish(source: .local(reason), affectedAreas: affectedAreas(for: reason))
+    }
+
+    /// A mixed history batch emits one event and increments each affected
+    /// revision once, using the same dependency mapping as local mutations.
+    func recordRemoteChanges(
+        storeID: String, reasons: Set<DataMutationReason>, requiresFullRefresh: Bool
+    ) {
+        let fullRefresh = requiresFullRefresh || reasons.isEmpty || reasons.contains(.herd)
+        let areas = fullRefresh
+            ? Set(ApplicationFeatureArea.allCases)
+            : reasons.reduce(into: Set<ApplicationFeatureArea>()) { areas, reason in
+                areas.formUnion(affectedAreas(for: reason))
+            }
+        ReliabilityLog.persistence.debug(
+            "operation=remote-feature-refresh full_refresh=\(fullRefresh) affected_areas=\(areas.count)"
+        )
+        publish(
+            source: .remote(
+                storeID: storeID,
+                reasons: reasons,
+                requiresFullRefresh: fullRefresh
+            ),
+            affectedAreas: areas
+        )
     }
 
     func revision(for area: ApplicationFeatureArea) -> UInt64 {
@@ -131,14 +157,15 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
         return stream
     }
 
-    private func publish(reason: DataMutationReason) {
-        let affectedAreas = affectedAreas(for: reason)
+    private func publish(
+        source: ApplicationMutationSource, affectedAreas: Set<ApplicationFeatureArea>
+    ) {
         incrementRevisions(for: affectedAreas)
 
         nextSequence &+= 1
         let event = ApplicationMutationEvent(
             sequence: nextSequence,
-            source: .local(reason),
+            source: source,
             affectedAreas: affectedAreas
         )
         latestEvent = event

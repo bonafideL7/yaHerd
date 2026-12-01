@@ -103,8 +103,16 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             }
             let sessions = try Self.fetchSessions(herd: herd, in: context)
             try Self.validateFieldCheckIdentity(herd: herd, in: context)
-            return try sessions.map {
+            // Validate dates for the requested chronological list, not for
+            // unrelated sessions used only by identity/relationship checks.
+            let summaries = try sessions.map {
                 try FieldCheckMapper.makeSessionSummary(from: $0)
+            }
+            return summaries.sorted {
+                if $0.startedAt != $1.startedAt {
+                    return $0.startedAt > $1.startedAt
+                }
+                return $0.id.uuidString < $1.id.uuidString
             }
         }
     }
@@ -115,6 +123,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try Self.validateLinkedImportedFieldCheckHerdOwnership(herd: herd, in: context)
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: id,
@@ -134,10 +143,11 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
             }
+            try Self.validateLinkedImportedFieldCheckHerdOwnership(herd: herd, in: context)
             let findings = try Self.fetchFindings(herd: herd, in: context)
             try CoreDataAnimalMutation.validateUniqueApplicationIDs(
                 findings,
-                herdID: herd.id
+                herdID: (try herd.requiredID())
             )
             for finding in findings {
                 try Self.validateFindingReadRelationship(
@@ -145,17 +155,20 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                     selectedHerd: herd
                 )
             }
-            let open = try findings
-                .filter { try Self.findingStatus($0) != .resolved }
+            let dated = try findings.map { finding in
+                (finding: finding, date: try FieldCheckMapper.recordedAt(from: finding))
+            }
+            let open = try dated
+                .filter { try Self.findingStatus($0.finding) != .resolved }
                 .sorted {
-                    if $0.recordedAt != $1.recordedAt {
-                        return $0.recordedAt > $1.recordedAt
+                    if $0.date != $1.date {
+                        return $0.date > $1.date
                     }
-                    return $0.id.uuidString < $1.id.uuidString
+                    return (try $0.finding.requiredID()).uuidString < (try $1.finding.requiredID()).uuidString
                 }
             let selected = limit > 0 ? Array(open.prefix(limit)) : open
             return try selected.map {
-                try FieldCheckMapper.makeFindingSnapshot(from: $0)
+                try FieldCheckMapper.makeFindingSnapshot(from: $0.finding)
             }
         }
     }
@@ -175,22 +188,22 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let pasture = try lookup.herdOwned(
                 CDPasture.self,
                 id: input.pastureID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.pastureNotFound
             }
 
-            let rosterAnimals = try Self.fetchActiveAnimals(
-                pasture: pasture,
-                herd: herd,
-                in: context
-            ).sorted(by: Self.rosterSort)
+            // Validate once per roster, before persisting any Animal type snapshots.
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
+            let rosterAnimals = try Self.sortedRoster(
+                Self.fetchActiveAnimals(pasture: pasture, herd: herd, in: context)
+            )
 
             let session = CDFieldCheckSession(context: context)
             session.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDFieldCheckSession.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -203,8 +216,8 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             session.quickCalfCount = 0
             session.quickBullCount = 0
             session.quickSteerCount = 0
-            session.pastureIDSnapshot = pasture.id
-            session.pastureNameSnapshot = pasture.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            session.pastureIDSnapshot = (try pasture.requiredID())
+            session.pastureNameSnapshot = try pasture.validatedName().trimmingCharacters(in: .whitespacesAndNewlines)
             session.pastureArchivedAt = nil
             session.herd = herd
             session.pasture = pasture
@@ -221,7 +234,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 )
             }
 
-            return session.id
+            return (try session.requiredID())
         }
     }
 
@@ -229,8 +242,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         try await completeSession(id: id, beforeSave: nil)
     }
 
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws {
+        try await completeSession(id: id, review: review, beforeSave: nil)
+    }
+
     func completeSession(
         id: UUID,
+        review: FieldCheckCompletionReview? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -238,10 +256,16 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.sessionNotFound
+            }
+            _ = try FieldCheckMapper.startedAt(from: session)
+            if let review {
+                try Self.validateFieldCheckIdentity(herd: herd, in: context)
+                let current = try FieldCheckMapper.makeSessionDetail(from: session)
+                guard review.matches(current) else { throw StaleFieldCheckSessionError() }
             }
             guard FieldCheckSessionLockRules.canEditSessionData(
                 completedAt: session.completedAt
@@ -258,8 +282,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         try await reopenSession(id: id, beforeSave: nil)
     }
 
+    func reopenSession(id: UUID, expectedCompletedAt: Date) async throws {
+        try await reopenSession(id: id, expectedCompletedAt: expectedCompletedAt, beforeSave: nil)
+    }
+
     func reopenSession(
         id: UUID,
+        expectedCompletedAt: Date? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -267,10 +296,17 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: id,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.sessionNotFound
+            }
+            _ = try FieldCheckMapper.startedAt(from: session)
+            if let expectedCompletedAt {
+                guard session.completedAt == expectedCompletedAt,
+                      session.pastureArchivedAt == nil, session.pasture != nil else {
+                    throw StaleFieldCheckSessionError()
+                }
             }
             session.completedAt = nil
         }
@@ -294,24 +330,37 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         counts: [AnimalType: Int],
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
+        _ = try await persistQuickAnimalTypeCounts(sessionID: sessionID, counts: counts, expectedCounts: nil, beforeSave: beforeSave)
+    }
+
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int] {
+        try await persistQuickAnimalTypeCounts(sessionID: sessionID, counts: counts, expectedCounts: expectedCounts, beforeSave: nil)
+    }
+
+    private func persistQuickAnimalTypeCounts(
+        sessionID: UUID,
+        counts: [AnimalType: Int],
+        expectedCounts: [AnimalType: Int]?,
+        beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
+    ) async throws -> [AnimalType: Int] {
         let lookup = self.lookup
-        try await performWrite(beforeSave: beforeSave) { context, herd in
+        return try await performWrite(beforeSave: beforeSave) { context, herd in
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.sessionNotFound
             }
             try Self.ensureSessionIsEditable(session)
-            try Self.applyQuickAnimalTypeCounts(
-                Self.normalizedQuickAnimalTypeCounts(
-                    counts,
-                    for: session
-                ),
-                to: session
-            )
+            if let expectedCounts,
+               try Self.normalizedQuickAnimalTypeCounts(Self.currentQuickAnimalTypeCounts(for: session), for: session) != expectedCounts {
+                throw StaleFieldCheckCountsError()
+            }
+            let saved = try Self.normalizedQuickAnimalTypeCounts(counts, for: session)
+            try Self.applyQuickAnimalTypeCounts(saved, to: session)
+            return saved
         }
     }
 
@@ -319,9 +368,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         try await updateNotes(sessionID: sessionID, notes: notes, beforeSave: nil)
     }
 
+    func updateNotes(sessionID: UUID, notes: String, expectedNotes: String) async throws {
+        try await updateNotes(sessionID: sessionID, notes: notes, expectedNotes: expectedNotes, beforeSave: nil)
+    }
+
     func updateNotes(
         sessionID: UUID,
         notes: String,
+        expectedNotes: String? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -329,12 +383,16 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.sessionNotFound
             }
             try Self.ensureSessionIsEditable(session)
+            if let expectedNotes,
+               session.notes.trimmingCharacters(in: .whitespacesAndNewlines) != expectedNotes.trimmingCharacters(in: .whitespacesAndNewlines) {
+                throw StaleFieldCheckNotesError()
+            }
             session.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
@@ -363,11 +421,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             let check = try Self.requiredAnimalCheck(
                 id: animalCheckID,
                 sessionID: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            try Self.ensureSessionIsEditable(check.session)
+            guard let session = check.session else {
+                throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: (try check.requiredID()))
+            }
+            try Self.ensureSessionIsEditable(session)
 
             if isCounted {
                 check.countedAt = .now
@@ -375,7 +436,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             } else {
                 check.countedAt = nil
             }
-            try Self.normalizeQuickAnimalTypeCounts(for: check.session)
+            try Self.normalizeQuickAnimalTypeCounts(for: session)
         }
     }
 
@@ -403,11 +464,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             let check = try Self.requiredAnimalCheck(
                 id: animalCheckID,
                 sessionID: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            try Self.ensureSessionIsEditable(check.session)
+            guard let session = check.session else {
+                throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: (try check.requiredID()))
+            }
+            try Self.ensureSessionIsEditable(session)
 
             if isMissing {
                 check.missingConfirmedAt = .now
@@ -415,7 +479,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             } else {
                 check.missingConfirmedAt = nil
             }
-            try Self.normalizeQuickAnimalTypeCounts(for: check.session)
+            try Self.normalizeQuickAnimalTypeCounts(for: session)
         }
     }
 
@@ -445,7 +509,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.sessionNotFound
@@ -455,29 +519,31 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let animal = try lookup.herdOwned(
                 CDAnimal.self,
                 id: animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.animalNotFound
             }
+            _ = try CoreDataAnimalProjection.birthDate(animal)
             guard !animal.isArchived,
                   try CoreDataAnimalProjection.status(animal) == .active else {
                 throw FieldCheckRepositoryError.animalNotActive
             }
+            _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
 
             guard let destinationPasture = try Self.sessionPasture(
                 for: session,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.pastureNotFound
             }
 
-            if let existing = Self.animalCheck(for: animalID, in: session) {
+            if let existing = try Self.animalCheck(for: animalID, in: session) {
                 existing.countedAt = checkedAt
                 existing.missingConfirmedAt = nil
-                if animal.currentPasture?.id != destinationPasture.id {
+                if animal.currentPasture?.id != (try destinationPasture.requiredID()) {
                     try CoreDataAnimalMutation.move(
                         animal,
                         to: destinationPasture,
@@ -485,13 +551,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                         in: context,
                         at: checkedAt
                     )
-                    CoreDataAnimalMutation.rotateRevision(animal)
+                    try CoreDataAnimalMutation.rotateRevision(animal)
                 }
                 try Self.normalizeQuickAnimalTypeCounts(for: session)
                 return
             }
 
-            if animal.currentPasture?.id != destinationPasture.id {
+            try CoreDataAnimalMutation.validateLinkedClinicalHistory(herd: herd, in: context)
+            if animal.currentPasture?.id != (try destinationPasture.requiredID()) {
                 try CoreDataAnimalMutation.move(
                     animal,
                     to: destinationPasture,
@@ -499,7 +566,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                     in: context,
                     at: checkedAt
                 )
-                CoreDataAnimalMutation.rotateRevision(animal)
+                try CoreDataAnimalMutation.rotateRevision(animal)
             }
 
             _ = try Self.insertAnimalCheck(
@@ -536,7 +603,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             guard let session = try lookup.herdOwned(
                 CDFieldCheckSession.self,
                 id: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 in: context
             ) else {
                 throw FieldCheckRepositoryError.sessionNotFound
@@ -545,19 +612,28 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
 
             let animal = try Self.optionalAnimal(
                 id: input.animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            let linkedAnimalID = input.animalID ?? animal?.id
-            let check = linkedAnimalID.flatMap {
-                Self.animalCheck(for: $0, in: session)
+            let linkedAnimalID = try input.animalID ?? animal.map { try $0.requiredID() }
+            let check = try linkedAnimalID.flatMap {
+                try Self.animalCheck(for: $0, in: session)
+            }
+
+            // Preserve the recorded roster snapshot. Consult the live tag only
+            // when no roster check exists, and reject incomplete imported dates.
+            let livePrimary: AnimalPrimaryTagFields?
+            if check == nil {
+                livePrimary = try animal.map(Self.primaryTagFields)
+            } else {
+                livePrimary = nil
             }
 
             let finding = CDFieldCheckFinding(context: context)
             finding.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDFieldCheckFinding.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -568,13 +644,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             finding.note = input.note.trimmingCharacters(in: .whitespacesAndNewlines)
             finding.animalIDSnapshot = linkedAnimalID
             finding.animalDisplayTagNumberSnapshot = check?.rosterTagNumberSnapshot
-                ?? animal.map(Self.primaryTagFields)?.number
+                ?? livePrimary?.number
             // A roster check captures the original color, including a nil
             // color for animals that were untagged when the check began.
             // Only findings without a roster check use the live animal.
             finding.animalDisplayTagColorIDSnapshot = check != nil
                 ? check?.rosterTagColorIDSnapshot
-                : animal.map(Self.primaryTagFields)?.colorID
+                : livePrimary?.colorID
             finding.animalNameSnapshot = check?.animalNameSnapshot ?? animal?.name
             finding.pastureNameSnapshot = session.pastureNameSnapshot
             finding.herd = herd
@@ -585,7 +661,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 .findingMutationStaged(
                     operation: .add,
                     sessionID: sessionID,
-                    findingID: finding.id
+                    findingID: (try finding.requiredID())
                 ),
                 context
             )
@@ -611,10 +687,15 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         )
     }
 
+    func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput, expected: FieldCheckFindingSnapshot) async throws {
+        try await updateFinding(sessionID: sessionID, findingID: findingID, input: input, expected: expected, beforeSave: nil)
+    }
+
     func updateFinding(
         sessionID: UUID,
         findingID: UUID,
         input: FieldCheckFindingInput,
+        expected: FieldCheckFindingSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -623,12 +704,17 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             let finding = try Self.requiredFinding(
                 id: findingID,
                 sessionID: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            let session = finding.session
+            guard let session = finding.session else {
+                throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
+            }
             try Self.ensureSessionIsEditable(session)
+            if let expected, try FieldCheckMapper.makeFindingSnapshot(from: finding) != expected {
+                throw StaleFieldCheckFindingError()
+            }
 
             let oldLinkedAnimalID = finding.animalIDSnapshot
             let oldShouldSyncMissing =
@@ -637,13 +723,22 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
 
             let animal = try Self.optionalAnimal(
                 id: input.animalID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            let linkedAnimalID = input.animalID ?? animal?.id
-            let check = linkedAnimalID.flatMap {
-                Self.animalCheck(for: $0, in: session)
+            let linkedAnimalID = try input.animalID ?? animal.map { try $0.requiredID() }
+            let check = try linkedAnimalID.flatMap {
+                try Self.animalCheck(for: $0, in: session)
+            }
+
+            // Preserve the recorded roster snapshot. Consult the live tag only
+            // when no roster check exists, and reject incomplete imported dates.
+            let livePrimary: AnimalPrimaryTagFields?
+            if check == nil {
+                livePrimary = try animal.map(Self.primaryTagFields)
+            } else {
+                livePrimary = nil
             }
 
             finding.recordedAt = input.recordedAt
@@ -653,13 +748,13 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             finding.note = input.note.trimmingCharacters(in: .whitespacesAndNewlines)
             finding.animalIDSnapshot = linkedAnimalID
             finding.animalDisplayTagNumberSnapshot = check?.rosterTagNumberSnapshot
-                ?? animal.map(Self.primaryTagFields)?.number
+                ?? livePrimary?.number
             // A roster check captures the original color, including a nil
             // color for animals that were untagged when the check began.
             // Only findings without a roster check use the live animal.
             finding.animalDisplayTagColorIDSnapshot = check != nil
                 ? check?.rosterTagColorIDSnapshot
-                : animal.map(Self.primaryTagFields)?.colorID
+                : livePrimary?.colorID
             finding.animalNameSnapshot = check?.animalNameSnapshot ?? animal?.name
             finding.pastureNameSnapshot = session.pastureNameSnapshot
             finding.animal = animal
@@ -707,10 +802,15 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         )
     }
 
+    func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus, expected: FieldCheckFindingSnapshot) async throws {
+        try await updateFindingStatus(sessionID: sessionID, findingID: findingID, status: status, expected: expected, beforeSave: nil)
+    }
+
     func updateFindingStatus(
         sessionID: UUID,
         findingID: UUID,
         status: FieldCheckFindingStatus,
+        expected: FieldCheckFindingSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -719,11 +819,17 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             let finding = try Self.requiredFinding(
                 id: findingID,
                 sessionID: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            try Self.ensureSessionCanUpdateFindingStatus(finding.session)
+            guard let session = finding.session else {
+                throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
+            }
+            try Self.ensureSessionCanUpdateFindingStatus(session)
+            if let expected, try FieldCheckMapper.makeFindingSnapshot(from: finding) != expected {
+                throw StaleFieldCheckFindingError()
+            }
 
             let linkedAnimalID = finding.animalIDSnapshot
             finding.statusRawValue = status.rawValue
@@ -738,7 +844,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             if try Self.findingType(finding) == .missingAnimal {
                 try Self.syncMissingStatus(
                     forAnimalID: linkedAnimalID,
-                    in: finding.session
+                    in: session
                 )
             }
         }
@@ -755,9 +861,14 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         )
     }
 
+    func deleteFinding(sessionID: UUID, findingID: UUID, expected: FieldCheckFindingSnapshot) async throws {
+        try await deleteFinding(sessionID: sessionID, findingID: findingID, expected: expected, beforeSave: nil)
+    }
+
     func deleteFinding(
         sessionID: UUID,
         findingID: UUID,
+        expected: FieldCheckFindingSnapshot? = nil,
         beforeSave: (@Sendable (NSManagedObjectContext) throws -> Void)?
     ) async throws {
         let lookup = self.lookup
@@ -766,19 +877,24 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             let finding = try Self.requiredFinding(
                 id: findingID,
                 sessionID: sessionID,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
-            let session = finding.session
+            guard let session = finding.session else {
+                throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
+            }
             try Self.ensureSessionIsEditable(session)
+            if let expected, try FieldCheckMapper.makeFindingSnapshot(from: finding) != expected {
+                throw StaleFieldCheckFindingError()
+            }
 
             let linkedAnimalID = finding.animalIDSnapshot
             if try Self.findingType(finding) == .missingAnimal {
                 try Self.syncMissingStatus(
                     forAnimalID: linkedAnimalID,
                     in: session,
-                    excludingFindingID: finding.id
+                    excludingFindingID: (try finding.requiredID())
                 )
             }
             try findingMutationCheckpoint?(
@@ -805,7 +921,11 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         let targetIDs = Set(ids)
         try await performWrite { context, herd in
             let sessions = try Self.fetchSessions(herd: herd, in: context)
-            for session in sessions where targetIDs.contains(session.pastureIDSnapshot) {
+            for session in sessions {
+                guard let pastureIDSnapshot = session.pastureIDSnapshot,
+                      targetIDs.contains(pastureIDSnapshot) else {
+                    continue
+                }
                 session.pastureArchivedAt = archivedAt
             }
         }
@@ -817,7 +937,8 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         guard let herdID = selection.currentHerdID else {
             throw HerdRepositoryError.missingHerd
         }
-        return (contextFactory.makeReadContext(), herdID)
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
+        return (contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
     }
 
     private func performWrite<Result: Sendable>(
@@ -831,11 +952,18 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             throw HerdRepositoryError.missingHerd
         }
 
+        let selectionRevision = selection.selectionRevision
         let gate = fieldCheckWriteGate
         await gate.acquire()
         await animalWriteBoundary.acquireFieldCheck()
 
         do {
+            // Do not admit a request whose Herd changed while it was queued.
+            try Task.checkCancellation()
+            guard selection.currentHerdID == herdID,
+                  selection.selectionRevision == selectionRevision else {
+                throw CancellationError()
+            }
             try pastureResidentWriteCoordinator.beginFieldCheckWrite()
         } catch {
             animalWriteBoundary.releaseFieldCheck()
@@ -847,6 +975,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         let animalWriteBoundary = self.animalWriteBoundary
         do {
             let result = try await transactionExecutor.performWrite(
+                herdID: herdID, expectedHerdRoot: selection.selectedRootIdentity,
                 beforeSave: beforeSave,
                 afterTransaction: {
                     animalWriteBoundary.releaseFieldCheck()
@@ -855,6 +984,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
                 guard let herd = try lookup.herd(id: herdID, in: context) else {
                     throw HerdRepositoryError.missingHerd
                 }
+                try Self.validateLinkedImportedFieldCheckHerdOwnership(herd: herd, in: context)
                 return try operation(context, herd)
             }
             pastureResidentWriteCoordinator.endFieldCheckWrite()
@@ -864,6 +994,71 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             pastureResidentWriteCoordinator.endFieldCheckWrite()
             await gate.release()
             throw error
+        }
+    }
+}
+
+// An imported session can arrive through a Pasture or a child before its Herd.
+// Guard selected-Herd projections and mutations instead of hiding this history.
+extension CoreDataFieldCheckRepository {
+    nonisolated static func validateLinkedImportedFieldCheckHerdOwnership(
+        herd: CDHerd,
+        in context: NSManagedObjectContext
+    ) throws {
+        try CoreDataAnimalMutation.validateUnownedImportedPastures(herd: herd, in: context)
+        try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
+        let request = NSFetchRequest<CDFieldCheckSession>(
+            entityName: CDFieldCheckSession.coreDataEntityName
+        )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
+        request.predicate = NSPredicate(
+            format: """
+            herd == nil AND (
+                pasture.herd == %@ OR
+                SUBQUERY(animalChecks, $check, $check.herd == %@).@count > 0 OR
+                SUBQUERY(findings, $finding, $finding.herd == %@).@count > 0
+            )
+            """,
+            herd, herd, herd
+        )
+        request.fetchLimit = 1
+        if let session = try context.fetch(request).first {
+            throw CoreDataReadModelError.invalidHerdOwnership(
+                entity: CDFieldCheckSession.coreDataEntityName,
+                id: (try session.requiredID()),
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: nil
+            )
+        }
+        try validateLinkedImportedChildHerdOwnership(
+            CDFieldCheckAnimalCheck.self, herd: herd, in: context
+        )
+        try validateLinkedImportedChildHerdOwnership(
+            CDFieldCheckFinding.self, herd: herd, in: context
+        )
+    }
+
+    private nonisolated static func validateLinkedImportedChildHerdOwnership<Object>(
+        _ type: Object.Type,
+        herd: CDHerd,
+        in context: NSManagedObjectContext
+    ) throws where Object: NSManagedObject & CoreDataHerdOwnedManagedObject {
+        // Child records may arrive with their owning session or animal before
+        // the independent Herd link. They still belong to this Herd's history.
+        let request = NSFetchRequest<Object>(entityName: Object.coreDataEntityName)
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
+        request.predicate = NSPredicate(
+            format: "herd == nil AND (session.herd == %@ OR animal.herd == %@)",
+            herd, herd
+        )
+        request.fetchLimit = 1
+        if let child = try context.fetch(request).first {
+            throw CoreDataReadModelError.invalidHerdOwnership(
+                entity: Object.coreDataEntityName,
+                id: (try child.requiredID()),
+                expectedHerdID: (try herd.requiredID()),
+                actualHerdID: nil
+            )
         }
     }
 }
@@ -878,18 +1073,16 @@ private extension CoreDataFieldCheckRepository {
         let request = NSFetchRequest<CDFieldCheckSession>(
             entityName: CDFieldCheckSession.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(format: "herd == %@", herd)
         let sessions = try context.fetch(request)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
             sessions,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
-        return sessions.sorted {
-            if $0.startedAt != $1.startedAt {
-                return $0.startedAt > $1.startedAt
-            }
-            return $0.id.uuidString < $1.id.uuidString
-        }
+        // This is also used by herd-wide identity scans and pasture archiving.
+        // Neither operation should require unrelated sessions to have dates.
+        return sessions
     }
 
     nonisolated static func fetchFindings(
@@ -899,6 +1092,7 @@ private extension CoreDataFieldCheckRepository {
         let request = NSFetchRequest<CDFieldCheckFinding>(
             entityName: CDFieldCheckFinding.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(format: "herd == %@", herd)
         return try context.fetch(request)
     }
@@ -910,6 +1104,7 @@ private extension CoreDataFieldCheckRepository {
         let request = NSFetchRequest<CDFieldCheckAnimalCheck>(
             entityName: CDFieldCheckAnimalCheck.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(format: "herd == %@", herd)
         return try context.fetch(request)
     }
@@ -922,38 +1117,43 @@ private extension CoreDataFieldCheckRepository {
         let request = NSFetchRequest<CDAnimal>(
             entityName: CDAnimal.coreDataEntityName
         )
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(
-            format: "herd == %@ AND currentPasture == %@ AND isArchived == NO AND statusRawValue == %@",
+            format: "herd == %@ AND currentPasture == %@",
             herd,
-            pasture,
-            AnimalStatus.active.rawValue
+            pasture
         )
-        let animals = try context.fetch(request)
+        let candidates = try context.fetch(request)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-            animals,
-            herdID: herd.id
+            candidates,
+            herdID: (try herd.requiredID())
         )
-        return animals
+        return try candidates.filter { animal in
+            _ = try CoreDataAnimalProjection.birthDate(animal)
+            let status = try CoreDataAnimalProjection.status(animal)
+            return !animal.isArchived && status == .active
+        }
     }
 
     nonisolated static func validateFieldCheckIdentity(
         herd: CDHerd,
         in context: NSManagedObjectContext
     ) throws {
+        try validateLinkedImportedFieldCheckHerdOwnership(herd: herd, in: context)
         let sessions = try fetchSessions(herd: herd, in: context)
         let checks = try fetchAnimalChecks(herd: herd, in: context)
         let findings = try fetchFindings(herd: herd, in: context)
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
             sessions,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
             checks,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
         try CoreDataAnimalMutation.validateUniqueApplicationIDs(
             findings,
-            herdID: herd.id
+            herdID: (try herd.requiredID())
         )
 
         // A selected session can retain an inverse child whose Herd relationship
@@ -961,11 +1161,8 @@ private extension CoreDataFieldCheckRepository {
         // would miss it. Check both directions before building Domain snapshots.
         for session in sessions {
             for check in (session.animalChecks?.allObjects as? [CDFieldCheckAnimalCheck]) ?? [] {
-                try validateReadChildRelationship(
-                    entity: CDFieldCheckAnimalCheck.coreDataEntityName,
-                    id: check.id,
-                    childHerd: check.herd,
-                    session: check.session,
+                try validateAnimalCheckReadRelationship(
+                    check,
                     selectedHerd: herd,
                     expectedSession: session
                 )
@@ -982,11 +1179,8 @@ private extension CoreDataFieldCheckRepository {
         // The reverse corruption (selected-Herd child attached to a foreign
         // session) will not appear in a selected session's inverse collection.
         for check in checks {
-            try validateReadChildRelationship(
-                entity: CDFieldCheckAnimalCheck.coreDataEntityName,
-                id: check.id,
-                childHerd: check.herd,
-                session: check.session,
+            try validateAnimalCheckReadRelationship(
+                check,
                 selectedHerd: herd
             )
         }
@@ -998,16 +1192,39 @@ private extension CoreDataFieldCheckRepository {
         }
     }
 
+    nonisolated static func validateAnimalCheckReadRelationship(
+        _ check: CDFieldCheckAnimalCheck,
+        selectedHerd: CDHerd,
+        expectedSession: CDFieldCheckSession? = nil
+    ) throws {
+        guard let session = check.session else {
+            throw CoreDataFieldCheckMappingError.missingAnimalCheckSession(checkID: (try check.requiredID()))
+        }
+        _ = try FieldCheckMapper.animalID(from: check)
+        try validateReadChildRelationship(
+            entity: CDFieldCheckAnimalCheck.coreDataEntityName,
+            id: (try check.requiredID()),
+            childHerd: check.herd,
+            session: session,
+            selectedHerd: selectedHerd,
+            expectedSession: expectedSession
+        )
+    }
+
     nonisolated static func validateFindingReadRelationship(
         _ finding: CDFieldCheckFinding,
         selectedHerd: CDHerd,
         expectedSession: CDFieldCheckSession? = nil
     ) throws {
+        guard let session = finding.session else {
+            throw CoreDataFieldCheckMappingError.missingFindingSession(findingID: (try finding.requiredID()))
+        }
+        _ = try FieldCheckMapper.recordedAt(from: finding)
         try validateReadChildRelationship(
             entity: CDFieldCheckFinding.coreDataEntityName,
-            id: finding.id,
+            id: (try finding.requiredID()),
             childHerd: finding.herd,
-            session: finding.session,
+            session: session,
             selectedHerd: selectedHerd,
             expectedSession: expectedSession
         )
@@ -1016,25 +1233,26 @@ private extension CoreDataFieldCheckRepository {
     nonisolated static func validateReadChildRelationship(
         entity: String,
         id: UUID,
-        childHerd: CDHerd,
+        childHerd: CDHerd?,
         session: CDFieldCheckSession,
         selectedHerd: CDHerd,
         expectedSession: CDFieldCheckSession? = nil
     ) throws {
-        guard childHerd.objectID == selectedHerd.objectID else {
+        let selectedHerdID = try selectedHerd.requiredID()
+        guard childHerd?.objectID == selectedHerd.objectID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: entity,
                 id: id,
-                expectedHerdID: selectedHerd.id,
-                actualHerdID: childHerd.id
+                expectedHerdID: selectedHerdID,
+                actualHerdID: childHerd?.id
             )
         }
-        guard session.herd.objectID == selectedHerd.objectID else {
+        guard session.herd?.objectID == selectedHerd.objectID else {
             throw CoreDataReadModelError.invalidHerdOwnership(
                 entity: CDFieldCheckSession.coreDataEntityName,
-                id: session.id,
-                expectedHerdID: selectedHerd.id,
-                actualHerdID: session.herd.id
+                id: (try session.requiredID()),
+                expectedHerdID: selectedHerdID,
+                actualHerdID: session.herd?.id
             )
         }
         if let expectedSession,
@@ -1042,8 +1260,8 @@ private extension CoreDataFieldCheckRepository {
             throw CoreDataReadModelError.invalidSessionRelationship(
                 entity: entity,
                 id: id,
-                expectedSessionID: expectedSession.id,
-                actualSessionID: session.id
+                expectedSessionID: (try expectedSession.requiredID()),
+                actualSessionID: (try session.requiredID())
             )
         }
     }
@@ -1060,9 +1278,10 @@ private extension CoreDataFieldCheckRepository {
             id: id,
             herdID: herdID,
             in: context
-        ), check.session.id == sessionID else {
+        ), check.session?.id == sessionID else {
             throw FieldCheckRepositoryError.animalCheckNotFound
         }
+        _ = try FieldCheckMapper.animalID(from: check)
         return check
     }
 
@@ -1078,9 +1297,10 @@ private extension CoreDataFieldCheckRepository {
             id: id,
             herdID: herdID,
             in: context
-        ), finding.session.id == sessionID else {
+        ), finding.session?.id == sessionID else {
             throw FieldCheckRepositoryError.findingNotFound
         }
+        _ = try FieldCheckMapper.recordedAt(from: finding)
         return finding
     }
 
@@ -1110,9 +1330,10 @@ private extension CoreDataFieldCheckRepository {
         if let pasture = session.pasture {
             return pasture
         }
+        guard let pastureID = session.pastureIDSnapshot else { return nil }
         return try lookup.herdOwned(
             CDPasture.self,
-            id: session.pastureIDSnapshot,
+            id: pastureID,
             herdID: herdID,
             in: context
         )
@@ -1127,17 +1348,17 @@ private extension CoreDataFieldCheckRepository {
         lookup: CoreDataLookup,
         in context: NSManagedObjectContext
     ) throws -> CDFieldCheckAnimalCheck {
-        let primary = primaryTagFields(animal)
-        let damPrimary = animal.dam.map(primaryTagFields)
+        let primary = try primaryTagFields(animal)
+        let damPrimary = try animal.dam.map { try primaryTagFields($0) }
 
         let check = CDFieldCheckAnimalCheck(context: context)
         check.id = try CoreDataAnimalMutation.uniqueID(
             for: CDFieldCheckAnimalCheck.self,
-            herdID: herd.id,
+            herdID: (try herd.requiredID()),
             lookup: lookup,
             in: context
         )
-        check.animalIDSnapshot = animal.id
+        check.animalIDSnapshot = (try animal.requiredID())
         check.rosterTagNumberSnapshot = primary.number
         check.rosterTagColorIDSnapshot = primary.colorID
         if animal.dam != nil {
@@ -1169,6 +1390,7 @@ private extension CoreDataFieldCheckRepository {
         guard let session else {
             throw FieldCheckRepositoryError.sessionNotFound
         }
+        _ = try FieldCheckMapper.startedAt(from: session)
         guard FieldCheckSessionLockRules.canEditSessionData(
             completedAt: session.completedAt
         ) else {
@@ -1182,6 +1404,7 @@ private extension CoreDataFieldCheckRepository {
         guard let session else {
             throw FieldCheckRepositoryError.sessionNotFound
         }
+        _ = try FieldCheckMapper.startedAt(from: session)
         guard FieldCheckSessionLockRules.canUpdateFindingStatus(
             completedAt: session.completedAt
         ) else {
@@ -1197,7 +1420,7 @@ private extension CoreDataFieldCheckRepository {
         guard FieldCheckFindingRules.shouldMarkAnimalMissing(for: input.type),
               input.status != .resolved,
               let linkedAnimalID,
-              let check = animalCheck(for: linkedAnimalID, in: session) else {
+              let check = try animalCheck(for: linkedAnimalID, in: session) else {
             return
         }
 
@@ -1213,7 +1436,7 @@ private extension CoreDataFieldCheckRepository {
     ) throws {
         guard let animalID,
               let session,
-              let check = animalCheck(for: animalID, in: session) else {
+              let check = try animalCheck(for: animalID, in: session) else {
             return
         }
 
@@ -1235,25 +1458,31 @@ private extension CoreDataFieldCheckRepository {
         excludingFindingID: UUID?
     ) throws -> CDFieldCheckFinding? {
         let candidates = try managedFindings(session).filter { finding in
-            guard finding.id != excludingFindingID,
+            guard (try finding.requiredID()) != excludingFindingID,
                   finding.animalIDSnapshot == animalID,
                   try findingType(finding) == .missingAnimal else {
                 return false
             }
             return try findingStatus(finding) != .resolved
         }
-        return candidates.max { left, right in
-            left.recordedAt < right.recordedAt
+        let dated = try candidates.map { finding in
+            (finding: finding, date: try FieldCheckMapper.recordedAt(from: finding))
         }
+        return dated.max { $0.date < $1.date }?.finding
     }
 
     nonisolated static func animalCheck(
         for animalID: UUID,
         in session: CDFieldCheckSession
-    ) -> CDFieldCheckAnimalCheck? {
-        managedChecks(session).first {
-            $0.animalIDSnapshot == animalID
+    ) throws -> CDFieldCheckAnimalCheck? {
+        var matchedCheck: CDFieldCheckAnimalCheck?
+        for check in managedChecks(session) {
+            let storedAnimalID = try FieldCheckMapper.animalID(from: check)
+            if storedAnimalID == animalID && matchedCheck == nil {
+                matchedCheck = check
+            }
         }
+        return matchedCheck
     }
 
     nonisolated static func currentQuickAnimalTypeCounts(
@@ -1305,14 +1534,8 @@ private extension CoreDataFieldCheckRepository {
         for session: CDFieldCheckSession
     ) throws -> [FieldCheckQuickCountRosterEntry] {
         try managedChecks(session).map { check in
-            guard let animalType = AnimalType(
-                rawValue: check.animalTypeRawValueSnapshot
-            ) else {
-                throw CoreDataFieldCheckMappingError.invalidAnimalType(
-                    checkID: check.id,
-                    value: check.animalTypeRawValueSnapshot
-                )
-            }
+            _ = try FieldCheckMapper.animalID(from: check)
+            let animalType = try FieldCheckMapper.animalType(from: check)
             return FieldCheckQuickCountRosterEntry(
                 animalType: animalType,
                 wasExpectedAtStart: check.wasExpectedAtStart,
@@ -1325,11 +1548,9 @@ private extension CoreDataFieldCheckRepository {
     nonisolated static func findingType(
         _ finding: CDFieldCheckFinding
     ) throws -> FieldCheckFindingType {
-        guard let result = FieldCheckFindingType(
-            rawValue: finding.typeRawValue
-        ) else {
+        guard let result = finding.typeRawValue.flatMap(FieldCheckFindingType.init(rawValue:)) else {
             throw CoreDataFieldCheckMappingError.invalidFindingType(
-                findingID: finding.id,
+                findingID: (try finding.requiredID()),
                 value: finding.typeRawValue
             )
         }
@@ -1339,11 +1560,9 @@ private extension CoreDataFieldCheckRepository {
     nonisolated static func findingStatus(
         _ finding: CDFieldCheckFinding
     ) throws -> FieldCheckFindingStatus {
-        guard let result = FieldCheckFindingStatus(
-            rawValue: finding.statusRawValue
-        ) else {
+        guard let result = finding.statusRawValue.flatMap(FieldCheckFindingStatus.init(rawValue:)) else {
             throw CoreDataFieldCheckMappingError.invalidFindingStatus(
-                findingID: finding.id,
+                findingID: (try finding.requiredID()),
                 value: finding.statusRawValue
             )
         }
@@ -1352,27 +1571,26 @@ private extension CoreDataFieldCheckRepository {
 
     nonisolated static func primaryTagFields(
         _ animal: CDAnimal
-    ) -> AnimalPrimaryTagFields {
-        CoreDataAnimalProjection.primaryTagFields(
+    ) throws -> AnimalPrimaryTagFields {
+        try CoreDataAnimalProjection.primaryTagFields(
             CoreDataAnimalProjection.managedTags(animal)
         )
     }
 
-    nonisolated static func rosterSort(
-        _ left: CDAnimal,
-        _ right: CDAnimal
-    ) -> Bool {
-        let leftPrimary = primaryTagFields(left).number
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let rightPrimary = primaryTagFields(right).number
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let lhs = leftPrimary.isEmpty ? left.name : leftPrimary
-        let rhs = rightPrimary.isEmpty ? right.name : rightPrimary
-        let comparison = lhs.localizedStandardCompare(rhs)
-        if comparison != .orderedSame {
-            return comparison == .orderedAscending
+    nonisolated static func sortedRoster(_ animals: [CDAnimal]) throws -> [CDAnimal] {
+        let keyed = try animals.map { animal in
+            (animal: animal, primary: try primaryTagFields(animal).number
+                .trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        return left.id.uuidString < right.id.uuidString
+        return try keyed.sorted { left, right in
+            let lhs = left.primary.isEmpty ? left.animal.name : left.primary
+            let rhs = right.primary.isEmpty ? right.animal.name : right.primary
+            let comparison = lhs.localizedStandardCompare(rhs)
+            if comparison != .orderedSame {
+                return comparison == .orderedAscending
+            }
+            return (try left.animal.requiredID()).uuidString < (try right.animal.requiredID()).uuidString
+        }.map(\.animal)
     }
 
     nonisolated static func managedChecks(

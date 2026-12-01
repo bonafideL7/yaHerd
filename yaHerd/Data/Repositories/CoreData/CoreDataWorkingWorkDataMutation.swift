@@ -36,6 +36,8 @@ enum CoreDataWorkingWorkDataMutation {
         lookup: CoreDataLookup,
         in context: NSManagedObjectContext
     ) throws {
+        _ = try CoreDataAnimalProjection.birthDate(animal)
+        _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
         let plannedTreatments = try WorkingMapper.plannedTreatments(session)
         try WorkingTreatmentPlanRules.validate(
             input.treatmentEntries,
@@ -43,17 +45,17 @@ enum CoreDataWorkingWorkDataMutation {
         )
         let sire = try validateReferences(
             input: input,
-            herdID: herd.id,
+            herdID: (try herd.requiredID()),
             lookup: lookup,
             in: context
         )
 
-        deleteTreatmentRecords(session: session, animal: animal, in: context)
+        try deleteTreatmentRecords(session: session, animal: animal, in: context)
         for entry in input.treatmentEntries {
             let record = CDWorkingTreatmentRecord(context: context)
             record.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDWorkingTreatmentRecord.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -68,19 +70,19 @@ enum CoreDataWorkingWorkDataMutation {
             }
             record.doseUnitRawValue = entry.dose.unit?.rawValue
             record.administrationRouteRawValue = entry.dose.route?.rawValue
-            record.animalIDSnapshot = animal.id
+            record.animalIDSnapshot = (try animal.requiredID())
             record.herd = herd
             record.animal = animal
             record.session = session
         }
 
-        deletePregnancyChecks(session: session, animal: animal, in: context)
+        try deletePregnancyChecks(session: session, animal: animal, in: context)
         if WorkingWorkDataRules.shouldRecordPregnancyCheck(input.pregnancyCheck),
            let pregnancyInput = input.pregnancyCheck {
             let check = CDPregnancyCheck(context: context)
             check.id = try CoreDataAnimalMutation.uniqueID(
                 for: CDPregnancyCheck.self,
-                herdID: herd.id,
+                herdID: (try herd.requiredID()),
                 lookup: lookup,
                 in: context
             )
@@ -99,7 +101,7 @@ enum CoreDataWorkingWorkDataMutation {
             check.workingSession = session
         }
 
-        deleteHealthRecords(session: session, animal: animal, in: context)
+        try deleteHealthRecords(session: session, animal: animal, in: context)
 
         if input.castrationPerformed {
             try insertGeneratedHealthRecord(
@@ -135,10 +137,12 @@ enum CoreDataWorkingWorkDataMutation {
         session: CDWorkingSession,
         animal: CDAnimal,
         in context: NSManagedObjectContext
-    ) {
-        deleteTreatmentRecords(session: session, animal: animal, in: context)
-        deletePregnancyChecks(session: session, animal: animal, in: context)
-        deleteHealthRecords(session: session, animal: animal, in: context)
+    ) throws {
+        _ = try CoreDataAnimalProjection.birthDate(animal)
+        _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
+        try deleteTreatmentRecords(session: session, animal: animal, in: context)
+        try deletePregnancyChecks(session: session, animal: animal, in: context)
+        try deleteHealthRecords(session: session, animal: animal, in: context)
     }
 
     private static func insertGeneratedHealthRecord(
@@ -154,7 +158,7 @@ enum CoreDataWorkingWorkDataMutation {
         let record = CDHealthRecord(context: context)
         record.id = try CoreDataAnimalMutation.uniqueID(
             for: CDHealthRecord.self,
-            herdID: herd.id,
+            herdID: (try herd.requiredID()),
             lookup: lookup,
             in: context
         )
@@ -170,9 +174,16 @@ enum CoreDataWorkingWorkDataMutation {
         session: CDWorkingSession,
         animal: CDAnimal,
         in context: NSManagedObjectContext
-    ) {
+    ) throws {
         let records = (session.treatmentRecords?.allObjects as? [CDWorkingTreatmentRecord]) ?? []
-        for record in records where record.animalIDSnapshot == animal.id {
+        for record in records {
+            guard record.treatmentItemID != nil,
+                  record.animalIDSnapshot != nil else {
+                throw CoreDataWorkingMappingError.corruptTreatmentRecord(recordID: (try record.requiredID()))
+            }
+            _ = try WorkingMapper.treatmentDate(record)
+        }
+        for record in records where record.animalIDSnapshot == (try animal.requiredID()) {
             context.delete(record)
         }
     }
@@ -181,9 +192,14 @@ enum CoreDataWorkingWorkDataMutation {
         session: CDWorkingSession,
         animal: CDAnimal,
         in context: NSManagedObjectContext
-    ) {
+    ) throws {
         let checks = (session.pregnancyChecks?.allObjects as? [CDPregnancyCheck]) ?? []
-        for check in checks where check.animal.id == animal.id {
+        if let unlinked = checks.first(where: { $0.animal == nil }) {
+            throw CoreDataAnimalRepositoryError.missingPregnancyAnimalRelationship(
+                recordID: (try unlinked.requiredID())
+            )
+        }
+        for check in checks where check.animal?.id == (try animal.requiredID()) {
             context.delete(check)
         }
     }
@@ -192,9 +208,14 @@ enum CoreDataWorkingWorkDataMutation {
         session: CDWorkingSession,
         animal: CDAnimal,
         in context: NSManagedObjectContext
-    ) {
+    ) throws {
         let records = (session.healthRecords?.allObjects as? [CDHealthRecord]) ?? []
-        for record in records where record.animal.id == animal.id {
+        if let unlinked = records.first(where: { $0.animal == nil }) {
+            throw CoreDataAnimalRepositoryError.missingHealthAnimalRelationship(
+                recordID: (try unlinked.requiredID())
+            )
+        }
+        for record in records where record.animal?.id == (try animal.requiredID()) {
             context.delete(record)
         }
     }

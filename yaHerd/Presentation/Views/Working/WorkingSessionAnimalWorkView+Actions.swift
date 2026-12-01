@@ -63,7 +63,7 @@ extension WorkingSessionAnimalWorkView {
             showsPrimaryToggle: false,
             requiresNumber: true
         ) { number, colorID, _ in
-            guard allowsEditing else { return }
+            guard allowsEditing, revalidateWorkSnapshot() else { return }
             isMutatingWork = true
             Task { @MainActor in
                 defer { isMutatingWork = false }
@@ -98,7 +98,8 @@ extension WorkingSessionAnimalWorkView {
     }
 
     func seedStateIfNeeded() {
-        guard let snapshot, seededSnapshotID != snapshot.id else { return }
+        guard isPresentingCurrentHerd,
+              let snapshot, seededSnapshotID != snapshot.id else { return }
         seededSnapshotID = snapshot.id
 
         let recordsByTreatmentID = Dictionary(
@@ -164,7 +165,7 @@ extension WorkingSessionAnimalWorkView {
     }
 
     func addTreatmentToSession(at index: Int) {
-        guard allowsEditing,
+        guard allowsEditing, revalidateWorkSnapshot(),
               let snapshot,
               treatmentEntries.indices.contains(index) else {
             return
@@ -183,18 +184,22 @@ extension WorkingSessionAnimalWorkView {
         isMutatingWork = true
         Task { @MainActor in
             defer { isMutatingWork = false }
+            guard isPresentingCurrentHerd else { return }
 
             do {
                 try await repository.updateSessionTreatments(
                     id: snapshot.sessionID,
-                    plannedTreatments: updatedItems
+                    plannedTreatments: updatedItems,
+                    expectedTreatments: snapshot.plannedTreatments
                 )
+                guard isPresentingCurrentHerd else { return }
                 if treatmentEntries.indices.contains(index) {
                     treatmentEntries[index].name = trimmedName
                     treatmentEntries[index].isPlanned = true
                 }
                 viewModel.load()
             } catch {
+                guard isPresentingCurrentHerd else { return }
                 errorMessage = UserVisibleErrorMessage.make(error)
                 showingError = true
             }
@@ -202,7 +207,7 @@ extension WorkingSessionAnimalWorkView {
     }
 
     func saveSessionVaccinations() {
-        guard let snapshot else { return }
+        guard isPresentingCurrentHerd, let snapshot else { return }
         let name = sessionVaccinationName.trimmingCharacters(in: .whitespacesAndNewlines)
         let items = snapshot.plannedTreatments
         guard !name.isEmpty, !items.isEmpty else { return }
@@ -263,7 +268,7 @@ extension WorkingSessionAnimalWorkView {
     }
 
     func saveWork() {
-        guard allowsEditing,
+        guard allowsEditing, revalidateWorkSnapshot(),
               !destinationSelectionRequiresReview,
               let snapshot else {
             return
@@ -347,15 +352,19 @@ extension WorkingSessionAnimalWorkView {
         isMutatingWork = true
         Task { @MainActor in
             defer { isMutatingWork = false }
+            guard isPresentingCurrentHerd else { return }
 
             do {
                 try await repository.saveEdits(
                     forQueueItemID: snapshot.id,
                     inSessionID: snapshot.sessionID,
-                    input: input
+                    input: input,
+                    expected: snapshot
                 )
+                guard isPresentingCurrentHerd else { return }
                 dismiss()
             } catch {
+                guard isPresentingCurrentHerd else { return }
                 errorMessage = UserVisibleErrorMessage.make(error)
                 showingError = true
             }
@@ -406,19 +415,23 @@ extension WorkingSessionAnimalWorkView {
     }
 
     func deleteWorkData() {
-        guard allowsEditing, let snapshot else { return }
+        guard allowsEditing, revalidateWorkSnapshot(), let snapshot else { return }
 
         isMutatingWork = true
         Task { @MainActor in
             defer { isMutatingWork = false }
+            guard isPresentingCurrentHerd else { return }
 
             do {
                 try await repository.deleteWorkData(
                     forQueueItemID: snapshot.id,
-                    inSessionID: snapshot.sessionID
+                    inSessionID: snapshot.sessionID,
+                    expected: snapshot
                 )
+                guard isPresentingCurrentHerd else { return }
                 dismiss()
             } catch {
+                guard isPresentingCurrentHerd else { return }
                 errorMessage = UserVisibleErrorMessage.make(error)
                 showingError = true
             }

@@ -3,7 +3,8 @@ import SwiftUI
 struct WorkingSessionAnimalWorkView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.workingSessionFeatureDependencies) var workingDependencies
-    @Environment(\.appDataAccessMode) var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) var herdAuthorization: SelectedHerdAuthorizationController
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @EnvironmentObject var tagColorLibrary: TagColorLibraryStore
 
     var repository: any WorkingQueueItemEditingRepository {
@@ -47,6 +48,9 @@ struct WorkingSessionAnimalWorkView: View {
     @State var errorMessage: String?
     @State var showingError = false
     @State var isMutatingWork = false
+    @State private var remoteDraftChanged = false
+    @State private var remoteReadFailed = false
+    @State var editorHerdIdentity: WorkingQueueEditorHerdIdentity?
 
     init(sessionID: UUID, queueItemID: UUID) {
         _viewModel = StateObject(
@@ -77,8 +81,17 @@ struct WorkingSessionAnimalWorkView: View {
         snapshot?.sessionStatus != .active
     }
 
+    var isPresentingCurrentHerd: Bool {
+        editorHerdIdentity?.isCurrent(in: herdSelection) == true
+    }
+
     var allowsEditing: Bool {
-        dataAccessMode.allowsDataMutations && !isSessionLocked && !isMutatingWork
+        isPresentingCurrentHerd
+            && herdAuthorization.canMutate
+            && !isSessionLocked
+            && !isMutatingWork
+            && !remoteDraftChanged
+            && !remoteReadFailed
     }
 
     var isFemale: Bool {
@@ -110,7 +123,16 @@ struct WorkingSessionAnimalWorkView: View {
 
     var body: some View {
         Group {
-            if let snapshot {
+            if editorHerdIdentity != nil && !isPresentingCurrentHerd {
+                ContentUnavailableView(
+                    "Animal Work Unavailable",
+                    systemImage: "arrow.left.arrow.right",
+                    description: Text("The selected Herd changed. Reopen the animal work editor to continue.")
+                )
+            } else if !isPresentingCurrentHerd {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let snapshot {
                 workForm(snapshot)
             } else if viewModel.errorMessage == nil {
                 ProgressView()
@@ -123,21 +145,34 @@ struct WorkingSessionAnimalWorkView: View {
                 )
             }
         }
-        .navigationTitle(navigationTitle)
+        .navigationTitle(isPresentingCurrentHerd ? navigationTitle : "Animal Work")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(isMutatingWork)
-        .interactiveDismissDisabled(isMutatingWork)
+        .navigationBarBackButtonHidden(isMutatingWork && isPresentingCurrentHerd)
+        .interactiveDismissDisabled(isMutatingWork && isPresentingCurrentHerd)
         .toolbar {
-            if snapshot != nil && !isSessionLocked {
+            if isPresentingCurrentHerd, remoteReadFailed, !remoteDraftChanged, !isMutatingWork {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        retryWorkValidation()
+                    } label: {
+                        Label("Retry Work Validation", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+            if isPresentingCurrentHerd, snapshot != nil && !isSessionLocked {
                 workToolbar
             }
         }
         .task {
+            if editorHerdIdentity == nil {
+                editorHerdIdentity = WorkingQueueEditorHerdIdentity(selection: herdSelection)
+            }
+            guard isPresentingCurrentHerd else { return }
             let mutationStream = workingDependencies.mutationStream
             let startingSequence = mutationStream.currentSequence
 
-            viewModel.configure(repository: repository)
-            viewModel.load()
+            viewModel.configure(repository: repository, herdSelection: herdSelection)
+            _ = revalidateWorkSnapshot()
             loadPastures()
             seedStateIfNeeded()
             seedSessionSourcePastureReferenceIfNeeded()
@@ -152,10 +187,14 @@ struct WorkingSessionAnimalWorkView: View {
             seedSessionSourcePastureReferenceIfNeeded()
         }
         .sheet(isPresented: $showingTagReplacement) {
-            tagReplacementSheet
+            if isPresentingCurrentHerd {
+                tagReplacementSheet
+            }
         }
         .sheet(isPresented: $showingSirePicker) {
-            sirePickerSheet
+            if isPresentingCurrentHerd {
+                sirePickerSheet
+            }
         }
         .alert("Save Session Vaccinations", isPresented: $showingSaveSessionVaccination) {
             TextField("Vaccination name", text: $sessionVaccinationName)
@@ -182,15 +221,53 @@ struct WorkingSessionAnimalWorkView: View {
             Text("Treatments, pregnancy checks, procedures, and observations recorded for this animal in this session will be deleted. The animal remains in the session.")
         }
         .alert("Can’t Save", isPresented: $showingError) {
+            if remoteReadFailed && !remoteDraftChanged {
+                Button("Retry Validation") {
+                    retryWorkValidation()
+                }
+            }
             Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage ?? viewModel.errorMessage ?? "Unknown error")
         }
         .onChange(of: viewModel.errorMessage) { _, newValue in
-            if newValue != nil {
+            if newValue != nil && isPresentingCurrentHerd {
                 showingError = true
             }
         }
+        .onChange(of: herdSelection.selectionRevision) { _, _ in
+            invalidateForHerdChange()
+        }
+    }
+
+    private func invalidateForHerdChange() {
+        guard editorHerdIdentity != nil, !isPresentingCurrentHerd else { return }
+        viewModel.invalidateForHerdChange()
+        treatmentEntries = []
+        availablePastures = []
+        pastureReferencesLoaded = false
+        selectedDestinationPastureID = nil
+        sourcePastureReference = nil
+        destinationSelectionRequiresReview = false
+        recordPregnancyCheck = false
+        pregnancyResult = .unknown
+        estimatedDaysText = ""
+        dueDate = .now
+        automaticallyCalculatedDueDate = nil
+        selectedSire = nil
+        castrationPerformed = false
+        observationNotes = ""
+        seededSnapshotID = nil
+        remoteReadFailed = false
+        remoteDraftChanged = false
+        showingSirePicker = false
+        showingTagReplacement = false
+        showingDeleteConfirmation = false
+        showingSaveSessionVaccination = false
+        sessionVaccinationName = ""
+        savedVaccinationName = nil
+        errorMessage = nil
+        showingError = false
     }
 
     private var navigationTitle: String {
@@ -213,7 +290,7 @@ struct WorkingSessionAnimalWorkView: View {
         after startingSequence: UInt64
     ) async {
         for await event in mutationStream.events(after: startingSequence) {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isPresentingCurrentHerd else { return }
 
             switch event.source {
             case .local(.pasture):
@@ -221,10 +298,65 @@ struct WorkingSessionAnimalWorkView: View {
                 guard !refreshSessionSourcePastureAfterMutation() else { return }
             case .local(.animal):
                 await revalidateSelectedSireAfterMutation()
+            case .remote(_, let reasons, let fullRefresh):
+                if fullRefresh || reasons.contains(.working) || reasons.contains(.animal) ||
+                    reasons.contains(.tagColor) {
+                    _ = revalidateWorkSnapshot()
+                }
+                // Mixed batches can affect both reference sets. A Working
+                // change can also alter the session's source/destination.
+                if fullRefresh || reasons.contains(.pasture) || reasons.contains(.working) {
+                    refreshDestinationPasturesAfterMutation()
+                    guard !refreshSessionSourcePastureAfterMutation() else { return }
+                }
+                if fullRefresh || reasons.contains(.animal) || reasons.contains(.working) ||
+                    reasons.contains(.tagColor) {
+                    await revalidateSelectedSireAfterMutation()
+                }
             case .local:
                 break
             }
         }
+    }
+
+    /// Re-read before a mutation as well as after a remote event. A failed
+    /// read is retryable, whereas an actual change invalidates the draft.
+    @discardableResult
+    func revalidateWorkSnapshot() -> Bool {
+        guard isPresentingCurrentHerd, !remoteDraftChanged else { return false }
+        let previous = snapshot
+        let previousReadError = viewModel.errorMessage
+        let wasReadFailed = remoteReadFailed
+        viewModel.load()
+        // A thrown read retains the prior snapshot; a successful read returning
+        // nil means the record was removed and cannot authorize an old draft.
+        if let previous, previous != snapshot {
+            remoteReadFailed = false
+            remoteDraftChanged = true
+            errorMessage = "This animal or working session changed. Your draft is retained; reopen the editor before saving."
+            showingError = true
+            return false
+        }
+        if let readError = viewModel.errorMessage {
+            remoteReadFailed = true
+            errorMessage = readError
+            showingError = true
+            return false
+        }
+        remoteReadFailed = false
+        if wasReadFailed, errorMessage == previousReadError {
+            errorMessage = nil
+        }
+        return snapshot != nil
+    }
+
+    private func retryWorkValidation() {
+        guard isPresentingCurrentHerd, !isMutatingWork,
+              remoteReadFailed, !remoteDraftChanged else { return }
+        guard revalidateWorkSnapshot() else { return }
+        // Only seed if initial loading failed. Existing drafts remain untouched.
+        seedStateIfNeeded()
+        seedSessionSourcePastureReferenceIfNeeded()
     }
 
     @MainActor
@@ -337,6 +469,7 @@ struct WorkingSessionAnimalWorkView: View {
                 id: checkedSireID
             )
             guard !Task.isCancelled,
+                  isPresentingCurrentHerd,
                   WorkingQueueEditorIdentity.shouldClearSelectedSire(
                     checkedSireID: checkedSireID,
                     currentSireID: selectedSire?.id,

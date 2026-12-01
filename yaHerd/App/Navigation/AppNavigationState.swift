@@ -213,6 +213,20 @@ final class HerdRouter {
         showRemovedStatuses = false
         showArchivedRecords = false
     }
+
+    /// A Herd switch must not reuse record paths or list criteria from another Herd.
+    func resetForHerdChange() {
+        path.removeAll()
+        searchPath.removeAll()
+        mode = .animals
+        sortOrder = .tagAscending
+        pastureFilter = .all
+        isSearchPresented = false
+        showingFilters = false
+        showingSort = false
+        clearAnimalCriteria()
+    }
+
 }
 
 @MainActor
@@ -352,12 +366,13 @@ enum AppRestorableWorkflow: Codable, Equatable {
 }
 
 struct AppNavigationSnapshot: Codable, Equatable {
-    static let currentVersion = 3
+    static let currentVersion = 4
     static let supportedVersions = 1...currentVersion
 
     var version: Int = currentVersion
     var selectedTab: AppTab
     var selectedHerdID: UUID?
+    var selectedHerdRootIdentity: URL?
     var herdRouter: HerdRouterSnapshot
     var activeWorkflow: AppRestorableWorkflow?
 
@@ -365,6 +380,7 @@ struct AppNavigationSnapshot: Codable, Equatable {
         case version
         case selectedTab
         case selectedHerdID
+        case selectedHerdRootIdentity
         case herdRouter
         case activeWorkflow
         case workflowRouter
@@ -375,12 +391,14 @@ struct AppNavigationSnapshot: Codable, Equatable {
         version: Int = currentVersion,
         selectedTab: AppTab,
         selectedHerdID: UUID?,
+        selectedHerdRootIdentity: URL? = nil,
         herdRouter: HerdRouterSnapshot,
         activeWorkflow: AppRestorableWorkflow?
     ) {
         self.version = version
         self.selectedTab = selectedTab
         self.selectedHerdID = selectedHerdID
+        self.selectedHerdRootIdentity = selectedHerdRootIdentity
         self.herdRouter = herdRouter
         self.activeWorkflow = activeWorkflow
     }
@@ -390,6 +408,7 @@ struct AppNavigationSnapshot: Codable, Equatable {
         try container.encode(version, forKey: .version)
         try container.encode(selectedTab, forKey: .selectedTab)
         try container.encodeIfPresent(selectedHerdID, forKey: .selectedHerdID)
+        try container.encodeIfPresent(selectedHerdRootIdentity, forKey: .selectedHerdRootIdentity)
         try container.encode(herdRouter, forKey: .herdRouter)
         try container.encodeIfPresent(activeWorkflow, forKey: .activeWorkflow)
     }
@@ -399,6 +418,7 @@ struct AppNavigationSnapshot: Codable, Equatable {
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
         selectedTab = try container.decode(AppTab.self, forKey: .selectedTab)
         selectedHerdID = try container.decodeIfPresent(UUID.self, forKey: .selectedHerdID)
+        selectedHerdRootIdentity = try container.decodeIfPresent(URL.self, forKey: .selectedHerdRootIdentity)
         herdRouter = try container.decode(HerdRouterSnapshot.self, forKey: .herdRouter)
 
         if let workflow = try container.decodeIfPresent(AppRestorableWorkflow.self, forKey: .activeWorkflow) {
@@ -442,6 +462,7 @@ private struct LegacyWorkflowRouterSnapshot: Codable {
 @MainActor
 protocol AppNavigationRestorationValidating {
     func currentHerdID() throws -> UUID?
+    func currentHerdRootIdentity() throws -> URL?
     func animalExists(id: UUID) throws -> Bool
     func pastureExists(id: UUID) throws -> Bool
     // Durable restoration admits only active sessions.
@@ -455,6 +476,7 @@ protocol AppNavigationRestorationValidating {
 @MainActor
 struct RepositoryAppNavigationRestorationValidator: AppNavigationRestorationValidating {
     let herdRepository: any HerdRepository
+    let selection: any CurrentHerdSelectionReading
     let animalRepository: any AnimalDetailReading
     let pastureRepository: any PastureExistenceChecking
     let fieldCheckRepository: any FieldCheckSessionDetailReading
@@ -462,6 +484,10 @@ struct RepositoryAppNavigationRestorationValidator: AppNavigationRestorationVali
 
     func currentHerdID() throws -> UUID? {
         try herdRepository.fetchCurrentHerd().id
+    }
+
+    func currentHerdRootIdentity() throws -> URL? {
+        selection.selectedRootIdentity
     }
 
     func animalExists(id: UUID) throws -> Bool {
@@ -503,6 +529,7 @@ struct RepositoryAppNavigationRestorationValidator: AppNavigationRestorationVali
 final class AppNavigationState {
     var selectedTab: AppTab = .home
     var selectedHerdID: UUID?
+    var selectedHerdRootIdentity: URL?
     let herdRouter = HerdRouter()
     let workflowRouter = WorkflowRouter()
     var presentedSheet: AppPresentedSheet?
@@ -528,6 +555,7 @@ final class AppNavigationState {
         AppNavigationSnapshot(
             selectedTab: selectedTab,
             selectedHerdID: selectedHerdID,
+            selectedHerdRootIdentity: selectedHerdRootIdentity,
             herdRouter: herdRouter.snapshot,
             activeWorkflow: restorableWorkflow
         )
@@ -543,18 +571,22 @@ final class AppNavigationState {
     ) {
         resetTransientPresentations()
         selectedHerdID = try? validator.currentHerdID()
+        selectedHerdRootIdentity = try? validator.currentHerdRootIdentity()
 
         guard let snapshot = decodeSnapshot(from: payload) else { return }
 
         selectedTab = snapshot.selectedTab
         herdRouter.restore(snapshot.herdRouter)
 
-        let targetsCurrentHerd = snapshot.selectedHerdID == nil
-            || snapshot.selectedHerdID == selectedHerdID
-        guard targetsCurrentHerd else {
-            herdRouter.path.removeAll()
-            herdRouter.searchPath.removeAll()
-            clearIdentityBoundPastureFilter()
+        // Without an explicit Herd identity, a stored snapshot cannot own
+        // any current Herd's record routes, filters, or workflow state.
+        guard let selectedHerdID, let selectedHerdRootIdentity,
+              snapshot.selectedHerdID == selectedHerdID,
+              snapshot.selectedHerdRootIdentity == selectedHerdRootIdentity else {
+            // No list state from a previous Herd is safe to restore.
+            selectedTab = .home
+            herdRouter.resetForHerdChange()
+            resetTransientPresentations()
             return
         }
 
@@ -563,6 +595,20 @@ final class AppNavigationState {
         validateRestoredPastureFilter(using: validator)
         restoreActiveWorkflow(snapshot.activeWorkflow, using: validator)
         migrateLegacyWorkflowListRoutes()
+    }
+
+    /// Called after the selected Herd has been validated and changed by the
+    /// application's authoritative Herd selection. No old record identity,
+    /// modal workflow, or search filter is safe to carry across Herds.
+    func resetForHerdChange(to herdID: UUID?, rootIdentity: URL? = nil, force: Bool = false) {
+        // A new selection revision invalidates the prior navigation even when
+        // a rapid Herd A → B → A switch ends on the original UUID.
+        guard force || selectedHerdID != herdID || selectedHerdRootIdentity != rootIdentity else { return }
+        selectedHerdID = herdID
+        selectedHerdRootIdentity = rootIdentity
+        selectedTab = .home
+        herdRouter.resetForHerdChange()
+        resetTransientPresentations()
     }
 
     func restorationPayload() -> String? {
@@ -711,39 +757,88 @@ final class AppNavigationState {
         }
     }
 
+    /// Incoming URLs are not trusted navigation state: a record URL may refer to
+    /// a different Herd or a share that has since been revoked. Validate every
+    /// target against the selected Herd before dismissing any current editor.
     @discardableResult
-    func handle(url: URL) -> Bool {
+    func handle(
+        url: URL,
+        using validator: any AppNavigationRestorationValidating
+    ) -> Bool {
         guard url.scheme?.lowercased() == "yaherd" else { return false }
 
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let destination = url.host?.lowercased() ?? ""
         let pathValues = url.pathComponents.filter { $0 != "/" }
+        let request: AppNavigationRequest
 
         switch destination {
         case "animal":
-            guard let value = pathValues.first, let id = UUID(uuidString: value) else { return false }
-            handle(.openAnimal(id))
+            guard let value = pathValues.first,
+                  let id = UUID(uuidString: value) else { return false }
+            request = .openAnimal(id)
         case "pasture":
-            guard let value = pathValues.first, let id = UUID(uuidString: value) else { return false }
-            handle(.openPasture(id))
+            guard let value = pathValues.first,
+                  let id = UUID(uuidString: value) else { return false }
+            request = .openPasture(id)
         case "field-check":
-            guard let value = pathValues.first, let sessionID = UUID(uuidString: value) else { return false }
+            guard let value = pathValues.first,
+                  let sessionID = UUID(uuidString: value) else { return false }
             if let findingValue = components?.queryItems?.first(where: { $0.name == "finding" })?.value,
                let findingID = UUID(uuidString: findingValue) {
-                handle(.openFinding(sessionID: sessionID, findingID: findingID))
+                request = .openFinding(sessionID: sessionID, findingID: findingID)
             } else {
-                handle(.continueFieldCheck(sessionID))
+                request = .continueFieldCheck(sessionID)
             }
         case "work-session":
-            guard let value = pathValues.first, let id = UUID(uuidString: value) else { return false }
-            handle(.continueWorkingSession(id))
+            guard let value = pathValues.first,
+                  let id = UUID(uuidString: value) else { return false }
+            request = .continueWorkingSession(id)
         case "search":
             let query = components?.queryItems?.first(where: { $0.name == "q" })?.value ?? ""
-            handle(.searchAnimals(query))
+            request = .searchAnimals(query)
         default:
             return false
         }
 
+        // An unselected or superseded Herd cannot receive a record or search
+        // destination. The validator reads through the current Herd's scoped
+        // repositories; a missing target or transient read failure fails closed.
+        guard let selectedHerdID,
+              let selectedHerdRootIdentity,
+              (try? validator.currentHerdID()) == selectedHerdID,
+              (try? validator.currentHerdRootIdentity()) == selectedHerdRootIdentity else { return false }
+
+        do {
+            let exists: Bool
+            switch request {
+            case .openAnimal(let animalID):
+                exists = try validator.animalExists(id: animalID)
+            case .openPasture(let pastureID):
+                exists = try validator.pastureExists(id: pastureID)
+            case .openFinding(let sessionID, let findingID):
+                guard let findingValidator = validator as? any FocusedFieldCheckFindingValidating
+                else { return false }
+                guard try validator.fieldCheckSessionExists(id: sessionID) else {
+                    return false
+                }
+                exists = try findingValidator.fieldCheckFindingExists(
+                    sessionID: sessionID,
+                    findingID: findingID
+                )
+            case .continueFieldCheck(let sessionID):
+                exists = try validator.fieldCheckSessionExists(id: sessionID)
+            case .continueWorkingSession(let sessionID):
+                exists = try validator.workingSessionExists(id: sessionID)
+            case .searchAnimals:
+                exists = true
+            }
+            guard exists else { return false }
+        } catch {
+            return false
+        }
+
+        handle(request)
         return true
     }
 

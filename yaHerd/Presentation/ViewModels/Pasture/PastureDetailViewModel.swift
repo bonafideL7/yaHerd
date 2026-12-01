@@ -39,6 +39,7 @@ final class PastureDetailViewModel {
     var isEditing = false
     var hasLoaded = false
     var errorMessage: String?
+    private var editingBaseline: PastureDetailSnapshot?
     private var loadedPastureID: UUID?
     private var lastLoadedRevision: UInt64 = 0
 
@@ -85,11 +86,27 @@ final class PastureDetailViewModel {
     func observe(
         pastureID: UUID,
         using repository: any PastureDetailRepository,
-        mutationStream: any ApplicationMutationStreaming
+        mutationStream: any ApplicationMutationStreaming,
+        expectedHerdID: UUID?,
+        expectedSelectionRevision: UInt64,
+        selection: AppCurrentHerdSelection
     ) async {
+        guard isOriginatingSelectionCurrent(
+            expectedHerdID: expectedHerdID,
+            expectedSelectionRevision: expectedSelectionRevision,
+            selection: selection
+        ), !Task.isCancelled else {
+            resetForHerdChange()
+            return
+        }
+
         let startingRevision = mutationStream.pastureRevision
         if loadedPastureID != pastureID || !hasLoaded || lastLoadedRevision < startingRevision {
-            if load(pastureID: pastureID, using: repository) {
+            if load(
+                pastureID: pastureID, using: repository,
+                expectedHerdID: expectedHerdID,
+                expectedSelectionRevision: expectedSelectionRevision, selection: selection
+            ) {
                 lastLoadedRevision = startingRevision
             }
         }
@@ -98,29 +115,61 @@ final class PastureDetailViewModel {
             for: .pastures,
             after: lastLoadedRevision
         ) {
-            guard !Task.isCancelled else { return }
-            if load(pastureID: pastureID, using: repository) {
+            guard !Task.isCancelled,
+                  isOriginatingSelectionCurrent(
+                    expectedHerdID: expectedHerdID,
+                    expectedSelectionRevision: expectedSelectionRevision,
+                    selection: selection
+                  ) else { return }
+            if load(
+                pastureID: pastureID, using: repository,
+                expectedHerdID: expectedHerdID,
+                expectedSelectionRevision: expectedSelectionRevision, selection: selection
+            ) {
                 lastLoadedRevision = revision
             }
         }
     }
 
     @discardableResult
-    func load(pastureID: UUID, using repository: any PastureDetailRepository) -> Bool {
+    func load(
+        pastureID: UUID,
+        using repository: any PastureDetailRepository,
+        expectedHerdID: UUID?,
+        expectedSelectionRevision: UInt64,
+        selection: AppCurrentHerdSelection
+    ) -> Bool {
+        guard isOriginatingSelectionCurrent(
+            expectedHerdID: expectedHerdID,
+            expectedSelectionRevision: expectedSelectionRevision,
+            selection: selection
+        ) else {
+            resetForHerdChange()
+            return false
+        }
         if loadedPastureID != pastureID {
             resetForPastureChange()
         }
         defer { hasLoaded = true }
 
         do {
-            let loadedDetail = try LoadPastureDetailUseCase(repository: repository).execute(id: pastureID)
+            guard let loadedDetail = try repository.fetchPastureDetail(id: pastureID) else {
+                detail = nil
+                residentAnimals = []
+                errorMessage = "This pasture is no longer available."
+                return true
+            }
+            let residents = try repository.fetchResidentAnimals(pastureID: pastureID)
             detail = loadedDetail
-            residentAnimals = try repository.fetchResidentAnimals(pastureID: pastureID)
+            residentAnimals = residents
             loadedPastureID = pastureID
+            errorMessage = nil
             if !isEditing {
                 form.populate(from: loadedDetail)
+            } else if let baseline = editingBaseline,
+                      Self.editableValuesChanged(from: baseline, to: loadedDetail) {
+                errorMessage = "This pasture changed on another device. Your draft is retained; reopen the editor before saving."
             }
-            errorMessage = nil
             return true
         } catch {
             errorMessage = UserVisibleErrorMessage.make(error)
@@ -128,13 +177,27 @@ final class PastureDetailViewModel {
         }
     }
 
-    func beginEditing() {
+    func beginEditing(
+        expectedHerdID: UUID?,
+        expectedSelectionRevision: UInt64,
+        selection: AppCurrentHerdSelection
+    ) {
+        guard isOriginatingSelectionCurrent(
+            expectedHerdID: expectedHerdID,
+            expectedSelectionRevision: expectedSelectionRevision,
+            selection: selection
+        ) else {
+            resetForHerdChange()
+            return
+        }
         guard let detail else { return }
+        editingBaseline = detail
         form.populate(from: detail)
         isEditing = true
     }
 
     func cancelEditing() {
+        editingBaseline = nil
         guard let detail else {
             isEditing = false
             return
@@ -143,22 +206,40 @@ final class PastureDetailViewModel {
         isEditing = false
     }
 
-    func save(pastureID: UUID, using repository: any PastureUpdateRepository & PastureResidentAnimalReader) {
+    func save(
+        pastureID: UUID,
+        using repository: any PastureDetailEditingRepository,
+        expectedHerdID: UUID,
+        expectedSelectionRevision: UInt64,
+        selection: AppCurrentHerdSelection
+    ) {
+        guard selection.currentHerdID == expectedHerdID,
+              selection.selectionRevision == expectedSelectionRevision else {
+            return
+        }
         guard loadedPastureID == pastureID, detail?.id == pastureID else {
             errorMessage = "The selected pasture changed before this edit could be saved. Please try again."
             return
         }
 
         do {
+            guard let baseline = editingBaseline,
+                  let current = try repository.fetchPastureDetail(id: pastureID),
+                  !Self.editableValuesChanged(from: baseline, to: current) else {
+                errorMessage = "This pasture changed or was removed. Your draft is retained; reopen the editor before saving."
+                return
+            }
             let input = try form.makeUpdateInput()
             let updated = try UpdatePastureUseCase(repository: repository).execute(
                 id: pastureID,
-                input: input
+                input: input,
+                expected: PastureInput(name: baseline.name, acreage: baseline.acreage, usableAcreage: baseline.usableAcreage, targetAcresPerHead: baseline.targetAcresPerHead)
             )
             detail = updated
             residentAnimals = try repository.fetchResidentAnimals(pastureID: pastureID)
             loadedPastureID = pastureID
             form.populate(from: updated)
+            editingBaseline = nil
             isEditing = false
             errorMessage = nil
         } catch {
@@ -166,7 +247,37 @@ final class PastureDetailViewModel {
         }
     }
 
+    func resetForHerdChange() {
+        resetForPastureChange()
+        lastLoadedRevision = 0
+        form.name = ""
+        form.acreageText = ""
+        form.usableAcreageText = ""
+        form.targetAcresPerHeadText = ""
+        form.errorMessage = nil
+    }
+
+    private func isOriginatingSelectionCurrent(
+        expectedHerdID: UUID?,
+        expectedSelectionRevision: UInt64,
+        selection: AppCurrentHerdSelection
+    ) -> Bool {
+        guard let expectedHerdID else { return false }
+        return selection.currentHerdID == expectedHerdID
+            && selection.selectionRevision == expectedSelectionRevision
+    }
+
+    private static func editableValuesChanged(
+        from baseline: PastureDetailSnapshot, to current: PastureDetailSnapshot
+    ) -> Bool {
+        baseline.name != current.name ||
+            baseline.acreage != current.acreage ||
+            baseline.usableAcreage != current.usableAcreage ||
+            baseline.targetAcresPerHead != current.targetAcresPerHead
+    }
+
     private func resetForPastureChange() {
+        editingBaseline = nil
         detail = nil
         residentAnimals = []
         isEditing = false

@@ -5,9 +5,12 @@ struct FieldCheckAnimalDetailView: View {
     private var animalRepository: any AnimalDetailRepository { fieldCheckDependencies.animalRepository }
     private var fieldCheckRepository: any FieldCheckAnimalDetailRepository { fieldCheckDependencies.animalDetailRepository }
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
 
     @State private var model = FieldCheckAnimalDetailViewModel()
+    @State private var originatingHerdID: UUID?
+    @State private var originatingHerdSelectionRevision: UInt64?
     @State private var isLineageExpanded = false
     @State private var showingAddOffspring = false
     @State private var showingAddFinding = false
@@ -17,15 +20,26 @@ struct FieldCheckAnimalDetailView: View {
     let animalID: UUID
 
     private var displayedTagNumber: String {
-        model.animalDetail?.displayTagNumber ?? ""
+        guard isPresentingOriginatingHerd else { return "" }
+        return model.animalDetail?.displayTagNumber ?? ""
     }
 
     private var displayedTagColorID: UUID? {
-        model.animalDetail?.displayTagColorID
+        guard isPresentingOriginatingHerd else { return nil }
+        return model.animalDetail?.displayTagColorID
+    }
+
+    private var isPresentingOriginatingHerd: Bool {
+        model.isOriginatingSelectionCurrent(
+            herdSelection,
+            originatingHerdID: originatingHerdID,
+            originatingSelectionRevision: originatingHerdSelectionRevision
+        )
     }
 
     private var isSessionEditable: Bool {
-        dataAccessMode.allowsDataMutations
+        herdAuthorization.canMutate
+            && isPresentingOriginatingHerd
             && model.sessionDetail?.isCompleted == false
             && model.sessionDetail?.isPastureArchived == false
     }
@@ -43,7 +57,13 @@ struct FieldCheckAnimalDetailView: View {
 
     var body: some View {
         Group {
-            if let detail = model.animalDetail {
+            if originatingHerdSelectionRevision != nil && !isPresentingOriginatingHerd {
+                ContentUnavailableView(
+                    "Herd Changed",
+                    systemImage: "arrow.left.arrow.right",
+                    description: Text("Reopen this animal in the selected Herd to continue.")
+                )
+            } else if isPresentingOriginatingHerd, let detail = model.animalDetail {
                 Form {
                     if let animalCheck = model.animalCheck {
                         fieldCheckStatusSection(animalCheck, isEditable: isSessionEditable)
@@ -83,6 +103,7 @@ struct FieldCheckAnimalDetailView: View {
             }
         }
         .sheet(isPresented: $showingAddOffspring, onDismiss: {
+            guard isPresentingOriginatingHerd else { return }
             model.refresh(
                 animalID: animalID,
                 sessionID: sessionID,
@@ -90,7 +111,7 @@ struct FieldCheckAnimalDetailView: View {
                 fieldCheckRepository: fieldCheckRepository
             )
         }) {
-            if let preparedEditor = model.preparedOffspringEditor {
+            if isPresentingOriginatingHerd, let preparedEditor = model.preparedOffspringEditor {
                 AddAnimalView(
                     title: "Add Offspring",
                     initialDraft: preparedEditor.draft,
@@ -99,53 +120,72 @@ struct FieldCheckAnimalDetailView: View {
                     try await model.addTrackedAnimalToSession(
                         animalID: createdAnimal.id,
                         sessionID: sessionID,
-                        fieldCheckRepository: fieldCheckRepository
+                        fieldCheckRepository: fieldCheckRepository,
+                        mayContinue: { isPresentingOriginatingHerd }
                     )
                 }
             }
         }
         .sheet(isPresented: $showingAddFinding) {
-            NavigationStack {
-                FieldCheckFindingEditorView(
-                    suggestedTypes: [.pinkEye, .limping, .missingAnimal],
-                    animals: model.sessionDetail?.animalChecks ?? [],
-                    initialAnimalID: animalID
-                ) { input in
-                    guard isSessionEditable else { return }
-                    Task { @MainActor in
-                        await model.addFinding(
-                            animalID: animalID,
-                            sessionID: sessionID,
-                            input: input,
-                            animalRepository: animalRepository,
-                            fieldCheckRepository: fieldCheckRepository
-                        )
+            if isPresentingOriginatingHerd {
+                NavigationStack {
+                    FieldCheckFindingEditorView(
+                        suggestedTypes: [.pinkEye, .limping, .missingAnimal],
+                        animals: model.sessionDetail?.animalChecks ?? [],
+                        initialAnimalID: animalID
+                    ) { input in
+                        guard isSessionEditable else { throw FieldCheckFindingSaveError.unavailable }
+                        guard await model.addFinding(
+                                animalID: animalID,
+                                sessionID: sessionID,
+                                input: input,
+                                animalRepository: animalRepository,
+                                fieldCheckRepository: fieldCheckRepository,
+                                mayContinue: { isPresentingOriginatingHerd }
+                        ) else {
+                            let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
+                            model.errorMessage = nil
+                            throw FieldCheckFindingSaveError.failed(message)
+                        }
                     }
                 }
             }
         }
         .sheet(item: $editingFinding) { finding in
-            NavigationStack {
-                FieldCheckFindingEditorView(
-                    suggestedTypes: [.pinkEye, .limping, .missingAnimal],
-                    animals: model.sessionDetail?.animalChecks ?? [],
-                    finding: finding
-                ) { input in
-                    guard isSessionEditable else { return }
-                    Task { @MainActor in
-                        await model.updateFinding(
-                            animalID: animalID,
-                            sessionID: sessionID,
-                            findingID: finding.id,
-                            input: input,
-                            animalRepository: animalRepository,
-                            fieldCheckRepository: fieldCheckRepository
-                        )
+            if isPresentingOriginatingHerd {
+                NavigationStack {
+                    FieldCheckFindingEditorView(
+                        suggestedTypes: [.pinkEye, .limping, .missingAnimal],
+                        animals: model.sessionDetail?.animalChecks ?? [],
+                        finding: finding,
+                        validateSave: {
+                            guard isSessionEditable,
+                                  let current = try fieldCheckRepository.fetchSessionDetail(id: sessionID),
+                                  !current.isCompleted, !current.isPastureArchived else { return false }
+                            return current.findings.contains(finding)
+                        }
+                    ) { input in
+                        guard isSessionEditable else { throw FieldCheckFindingSaveError.unavailable }
+                        guard await model.updateFinding(
+                                animalID: animalID,
+                                sessionID: sessionID,
+                                findingID: finding.id,
+                                input: input,
+                                expected: finding,
+                                animalRepository: animalRepository,
+                                fieldCheckRepository: fieldCheckRepository,
+                                mayContinue: { isPresentingOriginatingHerd }
+                        ) else {
+                            let message = model.errorMessage ?? "The finding could not be saved. Your input has been retained."
+                            model.errorMessage = nil
+                            throw FieldCheckFindingSaveError.failed(message)
+                        }
                     }
                 }
             }
         }
         .refreshable {
+            guard isPresentingOriginatingHerd else { return }
             model.refresh(
                 animalID: animalID,
                 sessionID: sessionID,
@@ -154,6 +194,10 @@ struct FieldCheckAnimalDetailView: View {
             )
         }
         .task {
+            guard originatingHerdID == nil else { return }
+            originatingHerdID = herdSelection.currentHerdID
+            originatingHerdSelectionRevision = herdSelection.selectionRevision
+            guard isPresentingOriginatingHerd else { return }
             if !model.hasLoaded {
                 model.load(
                     animalID: animalID,
@@ -167,6 +211,20 @@ struct FieldCheckAnimalDetailView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(model.errorMessage ?? "Unknown error")
+        }
+        .onChange(of: fieldCheckDependencies.mutationStream.fieldCheckRevision) { _, _ in
+            guard isPresentingOriginatingHerd else { return }
+            model.load(
+                animalID: animalID, sessionID: sessionID,
+                animalRepository: animalRepository,
+                fieldCheckRepository: fieldCheckRepository
+            )
+        }
+        .onChange(of: herdSelection.selectionRevision) { _, _ in
+            guard !isPresentingOriginatingHerd else { return }
+            showingAddOffspring = false
+            showingAddFinding = false
+            editingFinding = nil
         }
     }
 
@@ -216,7 +274,8 @@ struct FieldCheckAnimalDetailView: View {
                         sessionID: sessionID,
                         isCounted: true,
                         animalRepository: animalRepository,
-                        fieldCheckRepository: fieldCheckRepository
+                        fieldCheckRepository: fieldCheckRepository,
+                        mayContinue: { isPresentingOriginatingHerd }
                     )
                 }
             } label: {
@@ -233,7 +292,8 @@ struct FieldCheckAnimalDetailView: View {
                         sessionID: sessionID,
                         isCounted: false,
                         animalRepository: animalRepository,
-                        fieldCheckRepository: fieldCheckRepository
+                        fieldCheckRepository: fieldCheckRepository,
+                        mayContinue: { isPresentingOriginatingHerd }
                     )
                 }
             } label: {
@@ -250,7 +310,8 @@ struct FieldCheckAnimalDetailView: View {
                             sessionID: sessionID,
                             isCounted: true,
                             animalRepository: animalRepository,
-                            fieldCheckRepository: fieldCheckRepository
+                            fieldCheckRepository: fieldCheckRepository,
+                            mayContinue: { isPresentingOriginatingHerd }
                         )
                     }
                 } label: {
@@ -267,7 +328,8 @@ struct FieldCheckAnimalDetailView: View {
                             sessionID: sessionID,
                             isMissing: true,
                             animalRepository: animalRepository,
-                            fieldCheckRepository: fieldCheckRepository
+                            fieldCheckRepository: fieldCheckRepository,
+                            mayContinue: { isPresentingOriginatingHerd }
                         )
                     }
                 } label: {
@@ -327,8 +389,10 @@ struct FieldCheckAnimalDetailView: View {
                         sessionID: sessionID,
                         findingID: finding.id,
                         status: status,
+                        expected: finding,
                         animalRepository: animalRepository,
-                        fieldCheckRepository: fieldCheckRepository
+                        fieldCheckRepository: fieldCheckRepository,
+                        mayContinue: { isPresentingOriginatingHerd }
                     )
                 }
             } : nil
@@ -343,8 +407,10 @@ struct FieldCheckAnimalDetailView: View {
                                 animalID: animalID,
                                 sessionID: sessionID,
                                 findingID: finding.id,
+                                expected: finding,
                                 animalRepository: animalRepository,
-                                fieldCheckRepository: fieldCheckRepository
+                                fieldCheckRepository: fieldCheckRepository,
+                                mayContinue: { isPresentingOriginatingHerd }
                             )
                         }
                     }
