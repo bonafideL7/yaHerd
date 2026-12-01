@@ -163,14 +163,22 @@ actor CoreDataPersistentHistoryConsumer {
             // or checkpoint failure. Later wakeups and foreground entry can retry.
             let drained = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
             if !inventoryReady || !drained {
+                ReliabilityLog.persistence.notice(
+                    "operation=history-retry inventory_ready=\(inventoryReady) history_drained=\(drained)"
+                )
                 do {
                     try await Task.sleep(for: .seconds(2))
                 } catch {
                     return
                 }
-                _ = await refreshInventory()
+                let retryInventoryReady = await refreshInventory()
                 if !contextFactory.herdImportState.blocksHerdAccess {
-                    _ = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
+                    let retryDrained = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
+                    if !retryInventoryReady || !retryDrained {
+                        ReliabilityLog.persistence.warning(
+                            "operation=history-retry incomplete inventory_ready=\(retryInventoryReady) history_drained=\(retryDrained)"
+                        )
+                    }
                 }
             }
             await inspectIfRequested(wakeups: wakeups, reportInspection: reportInspection)

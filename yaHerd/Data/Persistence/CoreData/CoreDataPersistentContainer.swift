@@ -281,11 +281,28 @@ struct CloudStoreActivity: Equatable, Sendable {
         let endDate: Date?
         let state: HerdImportState
         var issue: Issue? = nil
+        // Consecutive observed failures for this store and operation type,
+        // retained while a retry is in progress. Not a queue depth.
+        var consecutiveFailures: Int = 0
+        var lastSuccessfulCompletion: Date? = nil
 
         func follows(_ previous: Self?) -> Bool {
             guard let previous else { return true }
             return startDate > previous.startDate ||
                 (startDate == previous.startDate && previous.endDate == nil && endDate != nil)
+        }
+
+        func retainingDiagnostics(from previous: Self?) -> Self {
+            var result = self
+            result.lastSuccessfulCompletion = previous?.lastSuccessfulCompletion
+            result.consecutiveFailures = previous?.consecutiveFailures ?? 0
+            if state == .complete {
+                result.consecutiveFailures = 0
+                result.lastSuccessfulCompletion = endDate
+            } else if state == .failed || state == .accountUnavailable {
+                result.consecutiveFailures += 1
+            }
+            return result
         }
     }
 
@@ -345,18 +362,18 @@ private final class HerdImportResults: Sendable {
             // explicit authentication failure is evidence of lost access.
             if event.type == .export {
                 guard value.follows(state.exports[storeID]) else { return false }
-                state.exports[storeID] = value
+                state.exports[storeID] = value.retainingDiagnostics(from: state.exports[storeID])
             } else if event.type == .setup {
                 guard value.follows(state.setup[storeID]) else {
                     return false
                 }
-                state.setup[storeID] = value
+                state.setup[storeID] = value.retainingDiagnostics(from: state.setup[storeID])
                 if outcome != .complete {
                     state.imports.removeValue(forKey: storeID)
                 }
             } else if event.type == .import {
                 guard value.follows(state.imports[storeID]) else { return false }
-                state.imports[storeID] = value
+                state.imports[storeID] = value.retainingDiagnostics(from: state.imports[storeID])
             } else {
                 return false
             }
@@ -769,25 +786,23 @@ final class CoreDataPersistentContainer {
                 guard let event = notification.userInfo?[
                     NSPersistentCloudKitContainer.eventNotificationUserInfoKey
                 ] as? NSPersistentCloudKitContainer.Event else { return }
-                #if DEBUG
-                CloudKitDevelopmentEventLog.record(event)
-                #endif
+                // Log native events in both environments, including an
+                // earlier completion arriving after a newer start.
+                CloudKitTransferLog.record(event)
                 let previousAccess = results.importState(for: [event.storeIdentifier])
                 if results.record(event) {
+                    let currentAccess = results.importState(for: [event.storeIdentifier])
                     NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
-                    // Ordinary exports do not trigger import processing.
-                    // Authentication changes must invalidate access promptly.
-                    if event.type == .export {
-                        let currentAccess = results.importState(for: [event.storeIdentifier])
-                        if previousAccess.blocksHerdAccess != currentAccess.blocksHerdAccess {
-                            NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
-                        }
-                        return
+                    // Readiness changes (including authorization loss) need
+                    // immediate directory invalidation. Other setup/import
+                    // completions use the coalesced history consumer instead
+                    // of causing another synchronous inventory fetch.
+                    if previousAccess != currentAccess {
+                        NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
                     }
-                    NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
-                    // Even a failed import may have committed some transactions.
-                    // A setup/import completion is a second chance to catch up.
-                    if event.endDate != nil {
+                    // Even a failed import may have committed transactions.
+                    // Ordinary exports do not request a history drain.
+                    if event.type != .export, event.endDate != nil {
                         historyWakeups?.requestProcessing()
                     }
                 }
@@ -887,14 +902,12 @@ final class CoreDataPersistentContainer {
         }
 
         storesLoaded = true
-        #if DEBUG
         if cloudKitConfigured {
             ReliabilityLog.persistenceEvent(
                 "icloud-mirroring-active",
                 detail: "private-and-shared-stores; watch icloud_transfer events"
             )
         }
-        #endif
         return CoreDataPersistentContainer(
             container: container,
             accessMode: .readWrite,
@@ -1727,11 +1740,9 @@ private final class OwnedSharingDelegate: NSObject, UICloudSharingControllerDele
     }
 }
 
-#if DEBUG
-/// Development-only event visibility for diagnosing whether a local save was
-/// exported and whether another installation imported from iCloud. No records,
-/// account identifiers, or event payloads are logged.
-enum CloudKitDevelopmentEventLog {
+/// Native transfer observations in development and production. Never log
+/// account identifiers, record contents, invitations, or error payloads.
+enum CloudKitTransferLog {
     static func operationName(
         for type: NSPersistentCloudKitContainer.EventType
     ) -> String {
@@ -1753,25 +1764,30 @@ enum CloudKitDevelopmentEventLog {
         let state = status(endDate: event.endDate, succeeded: event.succeeded)
         let store = event.storeIdentifier
         let eventID = event.identifier.uuidString
+        let elapsed = event.endDate.map {
+            String(format: "%.1f", max(0, $0.timeIntervalSince(event.startDate)))
+        } ?? "pending"
 
-        if let error = event.error, event.endDate != nil {
-            let failure = error as NSError
+        if event.endDate != nil, !event.succeeded {
+            let failure = event.error as NSError?
+            let domain = failure?.domain ?? "unknown"
+            let code = failure?.code ?? 0
             ReliabilityLog.persistence.error(
-                "icloud_transfer action=\(action, privacy: .public) state=failed store=\(store, privacy: .public) event=\(eventID, privacy: .public) error_domain=\(failure.domain, privacy: .public) error_code=\(failure.code)"
+                "icloud_transfer action=\(action, privacy: .public) state=failed duration_seconds=\(elapsed, privacy: .public) store=\(store, privacy: .private) event=\(eventID, privacy: .private) error_domain=\(domain, privacy: .public) error_code=\(code)"
             )
-            // Development console output is intentionally minimal so
-            // testers can identify failed transfers without OSLog filters.
-            NSLog("yaHerd iCloud %@ failed (error %@/%ld)",
-                  action, failure.domain, failure.code)
+            #if DEBUG
+            NSLog("yaHerd iCloud %@ failed (error %@/%ld)", action, domain, code)
+            #endif
         } else {
             ReliabilityLog.persistence.notice(
-                "icloud_transfer action=\(action, privacy: .public) state=\(state, privacy: .public) store=\(store, privacy: .public) event=\(eventID, privacy: .public)"
+                "icloud_transfer action=\(action, privacy: .public) state=\(state, privacy: .public) duration_seconds=\(elapsed, privacy: .public) store=\(store, privacy: .private) event=\(eventID, privacy: .private)"
             )
+            #if DEBUG
             NSLog("yaHerd iCloud %@ %@", action, state)
+            #endif
         }
     }
 }
-#endif
 
 
 /// An immutable native delivery envelope. Metadata is supplied by UIKit and

@@ -197,7 +197,7 @@ private struct StorageActivityView: View {
             } header: {
                 Text("iCloud")
             } footer: {
-                Text("These are the latest observed operations this session, not confirmation that every change has reached iCloud or another device. Offline edits use locally known access; the server may reject changes if sharing access has been removed. Before signing out or disabling iCloud, verify recent changes on another authorized device. The system may remove cached records, including changes not yet uploaded.")
+                Text("These are the latest observed operations and failure counts this session, not confirmation that every change has reached iCloud or another device. An ongoing transfer has no app-imposed timeout; its elapsed time alone does not prove a stall. Offline edits use locally known access; the server may reject changes if sharing access has been removed. Before signing out or disabling iCloud, verify recent changes on another authorized device. The system may remove cached records, including changes not yet uploaded.")
             }
 
             if !cloud.accessState.blocksHerdAccess {
@@ -277,6 +277,25 @@ private struct StorageActivityView: View {
                     Text(date, format: .dateTime.month().day().hour().minute().second())
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if outcome.endDate == nil {
+                        Text(date, style: .relative)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Elapsed since operation started")
+                    }
+                    if outcome.consecutiveFailures > 0 {
+                        Text("Consecutive observed failures: \(outcome.consecutiveFailures)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if outcome.state != .complete, let success = outcome.lastSuccessfulCompletion {
+                        Text("Previous success")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(success, format: .dateTime.month().day().hour().minute().second())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

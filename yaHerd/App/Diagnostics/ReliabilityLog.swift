@@ -18,7 +18,7 @@ enum ReliabilityLog {
 
     nonisolated static func persistenceFailure(_ operation: String, error: Error) {
         persistence.error(
-            "operation=\(operation, privacy: .public) failed error=\(String(describing: error), privacy: .public)"
+            "operation=\(operation, privacy: .public) failed error=\(String(describing: error), privacy: .private)"
         )
     }
 
@@ -42,7 +42,7 @@ enum ReliabilityLog {
 
     nonisolated static func userVisibleFailure(_ message: String, error: Error) {
         userVisibleError.error(
-            "message=\(message, privacy: .public) error=\(String(describing: error), privacy: .public)"
+            "message=\(message, privacy: .private) error=\(String(describing: error), privacy: .private)"
         )
     }
 }
