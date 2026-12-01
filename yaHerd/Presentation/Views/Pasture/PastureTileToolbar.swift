@@ -43,8 +43,6 @@ struct PastureTileToolbar: View {
 
                 Divider()
 
-                HerdDirectoryButton()
-
                 Button(action: onOpenSettings) {
                     Label("Settings", systemImage: "gearshape")
                 }

@@ -75,8 +75,6 @@ struct AnimalListToolbarContent: ToolbarContent {
 
                 Divider()
 
-                HerdDirectoryButton()
-
                 Button(action: onOpenSettings) {
                     Label("Settings", systemImage: "gearshape")
                 }

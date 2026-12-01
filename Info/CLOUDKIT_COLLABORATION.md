@@ -193,7 +193,7 @@ The stages below form an implementation order, not a status matrix. Maintain a s
 
 **Purpose:** Usable and supportable sharing, safe account transitions, and a verified production CloudKit configuration.
 
-1. Add a native Herd picker, Create/Join affordances, Share/Manage Sharing controls, participant detail/leave controls, permission indications and navigation consistent with current iOS 26 design. Keep the feature accessible from existing Settings and Herd entry points.
+1. Add a native Herd picker, Create/Join affordances, Share/Manage Sharing controls, participant detail/leave controls, permission indications and navigation consistent with current iOS 26 design. Keep Herd selection and sharing management in Settings > Herds while a Herd is open. When no Herd is selected, retain the required startup chooser. Do not add duplicate toolbar shortcuts or standalone management sheets.
 2. Surface meaningful iCloud availability/activity/error information. Distinguish local persistence, upload activity, pending import and permission errors. Do not label a Herd completely synchronized just because one device exported a transaction.
 3. Handle iCloud sign-out, account switch, unavailable account, share revocation, restored device and reinstall without exposing previous account content or uploading it under a different account. Inspect Apple's actual persistent-store/account behavior and choose an explicit safe protection strategy rather than assuming a store is automatically cleared.
 4. Preserve current read-only recovery and useful diagnostic export without unintentionally exporting private shared records or silently replacing the working database.
