@@ -113,23 +113,22 @@ struct yaHerdApp: App {
     }
 
     /// iOS cannot relaunch the process. Rebuild the entire application runtime
-    /// after all references to the previous store stack have been released.
+    /// after existing storage operations finish and the old stores detach.
     @MainActor
     private func restartStorage() {
         guard case .ready(let runtime) = bootstrapState,
               !runtime.dataAccessMode.isRecoveryMode,
               runtime.activePreference != applicationSettings.iCloudStoragePreference,
               let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly else { return }
-        let closed = persistence.prepareForRuntimeReload()
+        persistence.beginRuntimeReload()
         invitations.suspendForStorageReload()
         runtime.remoteHistory?.stop()
         bootstrapState = .restarting
 
-        // Do not capture runtime or persistence in the task: old views and
-        // pending repository operations must be able to release their owners.
+        // Explicitly retire this stack. Retained SwiftUI views cannot start
+        // new storage work and do not prevent detaching an idle coordinator.
         Task { @MainActor in
-            var completion = closed.makeAsyncIterator()
-            guard await completion.next() == true else {
+            guard await persistence.finishRuntimeReload() else {
                 // Never attach another coordinator while the old one might
                 // still own stores. The saved preference survives a cold launch.
                 bootstrapState = .restartRequired

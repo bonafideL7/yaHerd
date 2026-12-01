@@ -560,27 +560,56 @@ final class CoreDataPersistentContainer {
     private let pausedAccountResults: HerdImportResults?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
-    private var reloadCompletion: AsyncStream<Bool>.Continuation?
+    // Accessed only through the context factory's existing persistence mutex.
+    // A runtime may still be retained by SwiftUI after it has ceased using
+    // storage. Wait for actual contexts and explicit CloudKit operations, not
+    // for that entire runtime to deinitialize.
+    private final class ContextReference {
+        weak var context: NSManagedObjectContext?
+        init(_ context: NSManagedObjectContext) { self.context = context }
+    }
 
-    /// A replacement runtime may open stores only after this owner has been
-    /// released by its factory, all feature dependencies and pending operations.
-    func prepareForRuntimeReload() -> AsyncStream<Bool> {
-        // The first result wins: successful store detachment, an error,
-        // or a timeout. The timer retains only the continuation, not this stack.
-        let pair = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let completion = pair.continuation
-        let timeout = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .seconds(15))
-            } catch {
-                return
-            }
-            completion.yield(false)
-            completion.finish()
+    private var contexts: [ContextReference] = []
+    private var activeCloudOperations = 0
+    private(set) var isRetiring = false
+    private var isDetached = false
+
+    func beginRuntimeReload() {
+        isRetiring = true
+    }
+
+    func beginCloudOperation() throws {
+        guard !isRetiring else { throw CancellationError() }
+        activeCloudOperations += 1
+    }
+
+    func endCloudOperation() {
+        activeCloudOperations -= 1
+    }
+
+    /// nil means an existing application transaction/read or explicit
+    /// CloudKit operation is still using the stack. New work is not admitted.
+    func closeForRuntimeReloadIfIdle() -> Bool? {
+        guard isRetiring else { return false }
+        contexts.removeAll { $0.context == nil }
+        guard contexts.isEmpty, activeCloudOperations == 0 else { return nil }
+        if isDetached { return true }
+        removeStoreObservers()
+        do {
+            try Self.detachStores(from: container)
+            isDetached = true
+            return true
+        } catch {
+            ReliabilityLog.persistenceSaveFailure("runtime-store-detach", error: error)
+            return false
         }
-        completion.onTermination = { @Sendable _ in timeout.cancel() }
-        reloadCompletion = completion
-        return pair.stream
+    }
+
+    func logRuntimeReloadTimeout() {
+        contexts.removeAll { $0.context == nil }
+        ReliabilityLog.persistence.error(
+            "operation=runtime-store-close-timeout contexts=\(self.contexts.count) cloud_operations=\(self.activeCloudOperations)"
+        )
     }
 
     var cloudStoreActivity: [String: CloudStoreActivity] {
@@ -610,6 +639,7 @@ final class CoreDataPersistentContainer {
     }
 
     var herdImportState: HerdImportState {
+        if isDetached { return .accountUnavailable }
         if pausedAccountResults?.importState(for: []) == .accountChanged { return .accountChanged }
         guard let importResults else { return .localOnly }
         return importResults.importState(for: container.persistentStoreCoordinator.persistentStores.map(\.identifier))
@@ -637,7 +667,9 @@ final class CoreDataPersistentContainer {
         self.historyObserver = historyObserver
     }
 
-    deinit {
+    deinit { removeStoreObservers() }
+
+    private func removeStoreObservers() {
         if let historyObserver {
             NotificationCenter.default.removeObserver(historyObserver)
         }
@@ -647,16 +679,6 @@ final class CoreDataPersistentContainer {
         }
         if let cloudKitEventObserver {
             NotificationCenter.default.removeObserver(cloudKitEventObserver)
-        }
-        if let reloadCompletion {
-            do {
-                try Self.detachStores(from: container)
-                reloadCompletion.yield(true)
-            } catch {
-                ReliabilityLog.persistenceSaveFailure("runtime-store-detach", error: error)
-                reloadCompletion.yield(false)
-            }
-            reloadCompletion.finish()
         }
     }
 
@@ -1192,8 +1214,12 @@ final class CoreDataPersistentContainer {
         container.persistentStoreCoordinator
     }
 
-    func makeBackgroundContext() -> NSManagedObjectContext {
-        container.newBackgroundContext()
+    func makeBackgroundContext() throws -> NSManagedObjectContext {
+        guard !isRetiring else { throw CancellationError() }
+        let context = container.newBackgroundContext()
+        contexts.removeAll { $0.context == nil }
+        contexts.append(ContextReference(context))
+        return context
     }
 
     /// Sharing uses the actual configured private store, not the filename or
@@ -1327,7 +1353,7 @@ final class CoreDataPersistentContainer {
         guard let privateURL = storeURL else {
             throw CoreDataHerdSharingError.notOwned
         }
-        let context = mirrored.newBackgroundContext()
+        let context = try makeBackgroundContext()
         try context.performAndWait {
             context.userInfo[CoreDataLookup.expectedHerdRootKey] = rootIdentity
             let lookup = CoreDataLookup()

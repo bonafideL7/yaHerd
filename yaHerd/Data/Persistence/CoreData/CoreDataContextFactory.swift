@@ -24,8 +24,35 @@ final class CoreDataContextFactory: Sendable {
         persistence.withLock { $0.historyWakeups }
     }
 
-    func prepareForRuntimeReload() -> AsyncStream<Bool> {
-        persistence.withLock { $0.prepareForRuntimeReload() }
+    func beginRuntimeReload() {
+        persistence.withLock { $0.beginRuntimeReload() }
+    }
+
+    @concurrent
+    func finishRuntimeReload() async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(15))
+        while !Task.isCancelled {
+            if let result = persistence.withLock({ $0.closeForRuntimeReloadIfIdle() }) {
+                return result
+            }
+            guard clock.now < deadline else {
+                persistence.withLock { $0.logRuntimeReloadTimeout() }
+                return false
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch { return false }
+        }
+        return false
+    }
+
+    private func beginCloudOperation() throws {
+        try persistence.withLock { try $0.beginCloudOperation() }
+    }
+
+    private func endCloudOperation() {
+        persistence.withLock { $0.endCloudOperation() }
     }
 
     func historyStores() throws -> [CoreDataHistoryStore] {
@@ -57,8 +84,8 @@ final class CoreDataContextFactory: Sendable {
 
     func authorization(for selection: HerdSelectionSnapshot, recordIdentity: URL? = nil) -> HerdAuthorization {
         guard !recoveryWritesDisabled.withLock({ $0 }), let herdID = selection.id, let rootIdentity = selection.rootIdentity else { return .denied() }
-        let context = makeReadContext(expectedHerdRoot: rootIdentity)
         do {
+            let context = try makeReadContext(expectedHerdRoot: rootIdentity)
             let ids = try context.performAndWait {
                 guard let root = try CoreDataLookup().herd(id: herdID, in: context) else {
                     throw HerdRepositoryError.missingHerd
@@ -88,7 +115,7 @@ final class CoreDataContextFactory: Sendable {
         guard let id = selection.id, let identity = selection.rootIdentity,
               !CoreDataPersistentContainer.isDeparted(identity) else { return .unavailable }
         try validateSelectedHerdAccess(rootIdentity: identity)
-        let context = makeReadContext(expectedHerdRoot: identity)
+        let context = try makeReadContext(expectedHerdRoot: identity)
         let graph = try await context.perform {
             let lookup = CoreDataLookup()
             guard let root = try lookup.herd(id: id, in: context) else {
@@ -111,7 +138,7 @@ final class CoreDataContextFactory: Sendable {
         guard let id = selection.id, let identity = selection.rootIdentity else {
             throw HerdRepositoryError.missingHerd
         }
-        let context = makeReadContext(expectedHerdRoot: identity)
+        let context = try makeReadContext(expectedHerdRoot: identity)
         let graph = try await context.perform {
             let lookup = CoreDataLookup()
             guard let root = try lookup.herd(id: id, in: context) else {
@@ -129,6 +156,8 @@ final class CoreDataContextFactory: Sendable {
     }
 
     func prepareOwnedShare(for selection: HerdSelectionSnapshot) async throws -> HerdShareDiscovery {
+        try beginCloudOperation()
+        defer { endCloudOperation() }
         try Task.checkCancellation()
         try validateHerdAccess()
         guard let id = selection.id, let identity = selection.rootIdentity else {
@@ -168,6 +197,8 @@ final class CoreDataContextFactory: Sendable {
     }
 
     func acceptHerdInvitation(_ invitation: HerdInvitation) async throws {
+        try beginCloudOperation()
+        defer { endCloudOperation() }
         try validateHerdAccess()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             do {
@@ -191,6 +222,8 @@ final class CoreDataContextFactory: Sendable {
     }
 
     func leaveJoinedHerd(rootIdentity: URL) async throws {
+        try beginCloudOperation()
+        defer { endCloudOperation() }
         try validateHerdAccess()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             do {
@@ -207,6 +240,8 @@ final class CoreDataContextFactory: Sendable {
     func manageOwnedSharing(
         rootIdentity: URL, action: HerdSharingAction
     ) async throws -> HerdSharingRoster {
+        try beginCloudOperation()
+        defer { endCloudOperation() }
         try Task.checkCancellation()
         try validateHerdAccess()
         let reserved = sharePreparationInProgress.withLock { active in
@@ -282,9 +317,9 @@ final class CoreDataContextFactory: Sendable {
         persistence.withLock { $0.herdImportState }
     }
 
-    func makeReadContext(expectedHerdRoot: URL? = nil) -> NSManagedObjectContext {
-        let context = persistence.withLock { container in
-            Self.makePrivateContext(
+    func makeReadContext(expectedHerdRoot: URL? = nil) throws -> NSManagedObjectContext {
+        let context = try persistence.withLock { container in
+            try Self.makePrivateContext(
                 name: "CoreDataReadContext",
                 using: container
             )
@@ -354,7 +389,7 @@ final class CoreDataContextFactory: Sendable {
             guard !container.herdImportState.blocksHerdAccess else {
                 throw HerdRepositoryError.accountUnavailable
             }
-            return Self.makePrivateContext(
+            return try Self.makePrivateContext(
                 name: "CoreDataWriteContext",
                 using: container
             )
@@ -379,8 +414,8 @@ final class CoreDataContextFactory: Sendable {
     private static func makePrivateContext(
         name: String,
         using container: CoreDataPersistentContainer
-    ) -> NSManagedObjectContext {
-        let context = container.makeBackgroundContext()
+    ) throws -> NSManagedObjectContext {
+        let context = try container.makeBackgroundContext()
         context.name = name
         context.mergePolicy = NSErrorMergePolicy
         context.undoManager = nil

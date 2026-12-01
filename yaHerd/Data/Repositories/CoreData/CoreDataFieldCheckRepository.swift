@@ -938,7 +938,7 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
             throw HerdRepositoryError.missingHerd
         }
         try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
-        return (contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
+        return (try contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
     }
 
     private func performWrite<Result: Sendable>(

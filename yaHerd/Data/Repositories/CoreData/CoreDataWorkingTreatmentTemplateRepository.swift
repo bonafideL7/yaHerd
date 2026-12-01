@@ -58,7 +58,7 @@ final class CoreDataWorkingTreatmentTemplateRepository:
             throw HerdRepositoryError.missingHerd
         }
         try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
-        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
+        let context = try contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd
@@ -190,7 +190,7 @@ final class CoreDataWorkingTreatmentTemplateRepository:
             throw HerdRepositoryError.missingHerd
         }
         try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
-        return (contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
+        return (try contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity), herdID)
     }
 
     private func performWrite<Result: Sendable>(

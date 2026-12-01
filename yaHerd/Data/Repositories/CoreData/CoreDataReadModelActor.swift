@@ -1251,7 +1251,7 @@ actor CoreDataReadModelActor:
         let origin = await currentSelection()
         guard let herdID = origin.id else { throw HerdRepositoryError.missingHerd }
         try contextFactory.validateSelectedHerdAccess(rootIdentity: origin.rootIdentity)
-        let context = contextFactory.makeReadContext(expectedHerdRoot: origin.rootIdentity)
+        let context = try contextFactory.makeReadContext(expectedHerdRoot: origin.rootIdentity)
         let lookup = self.lookup
         let result = try await context.perform {
             try operation(context, herdID, lookup)
