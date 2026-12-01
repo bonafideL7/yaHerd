@@ -347,9 +347,7 @@ private final class HerdImportResults: Sendable {
         } else if event.succeeded {
             outcome = .complete
         } else {
-            let error = event.error as NSError?
-            outcome = error?.domain == CKError.errorDomain &&
-                error?.code == CKError.Code.notAuthenticated.rawValue
+            outcome = event.error.map { Self.isAuthenticationFailure($0 as NSError) } == true
                 ? .accountUnavailable : .failed
         }
         let issue = outcome == .failed
@@ -387,6 +385,21 @@ private final class HerdImportResults: Sendable {
             }
             return true
         }
+    }
+
+    /// An account-wide authentication failure can arrive wrapped by Core Data.
+    /// Follow only the causal error chain; per-record partial errors do not
+    /// establish loss of account access.
+    private static func isAuthenticationFailure(_ error: NSError, depth: Int = 0) -> Bool {
+        guard depth < 8 else { return false }
+        if error.domain == CKError.errorDomain {
+            if error.code == CKError.Code.notAuthenticated.rawValue { return true }
+            if error.code == CKError.Code.partialFailure.rawValue { return false }
+        }
+        guard let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError else {
+            return false
+        }
+        return isAuthenticationFailure(underlying, depth: depth + 1)
     }
 
     /// Core Data and CloudKit may wrap transfer failures. Classify nested
