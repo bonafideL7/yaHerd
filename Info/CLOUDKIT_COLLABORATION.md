@@ -346,7 +346,7 @@ ChatGPT, not Codex, implements production changes, performs available verificati
 
 Example request to ChatGPT (not Codex):
 
-"Continue the current CloudKit stage on its retained feature/cloudkit-stageN branch, using a focused workstream PR into that branch. Follow AGENTS.md. Inspect the actual stage code and relevant tests first. Add focused tests for new behavior, make only necessary production changes, verify available builds and execution paths, review the diff, and request Codex review. Do not integrate the entire stage into feature/cloudkit-collaboration until all stage acceptance gates are satisfied, and do not merge to main. Do not add unrelated documentation or infrastructure."
+"Continue the current CloudKit stage on its retained feature/cloudkit-stageN branch, using a focused workstream PR into that branch. Follow AGENTS.md. Inspect the actual stage code first. Follow the production verification policy in AGENTS.md, make only necessary production changes, verify available builds and execution paths, review the diff, and request Codex review. Do not integrate the entire stage into feature/cloudkit-collaboration until all stage acceptance gates are satisfied, and do not merge to main. Do not add unrelated documentation or infrastructure."
 
 ## 8. Codex code-review agent instructions (review only)
 
