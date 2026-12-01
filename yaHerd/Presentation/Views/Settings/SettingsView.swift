@@ -210,7 +210,9 @@ private struct StorageActivityView: View {
             .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild)
             LabeledContent("Current synchronization", value: isMirroring ? "On" : "Off")
             if preference.isEnabled != isMirroring {
-                Text("Tap the checkmark to save your choice. Close and reopen yaHerd to apply it.")
+                Text(draftPreference == nil
+                     ? "Close and reopen yaHerd to apply your saved synchronization setting."
+                     : "Tap the checkmark to save your choice. Close and reopen yaHerd to apply it.")
                     .foregroundStyle(.secondary)
             }
         } header: {
