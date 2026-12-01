@@ -134,13 +134,11 @@ private struct StorageActivityLink: View {
 }
 
 private struct StorageActivityView: View {
-    @Environment(AppNavigationState.self) private var navigation
     @Environment(ApplicationSettings.self) private var applicationSettings
     @State private var showsEnableICloud = false
     @State private var showsDisableICloud = false
     @State private var showsRestartNotice = false
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.restartStorage) private var restartStorage
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
     @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
@@ -180,18 +178,8 @@ private struct StorageActivityView: View {
                     .labelStyle(.iconOnly)
                 }
             }
-            ToolbarItem(placement: .confirmationAction) {
-                ToolbarDoneButton(accessibilityLabel: restartRequired ? "Restart yaHerd" : "Close Settings") {
-                    if restartRequired, let restartStorage {
-                        restartStorage()
-                    } else if restartRequired {
-                        showsRestartNotice = true
-                    } else {
-                        navigation.dismissSheet()
-                    }
-                }
-            }
         }
+        .settingsSaveAndCloseToolbar()
         .alert("Restart Required", isPresented: $showsRestartNotice) {
             Button("OK") { dismiss() }
         } message: {
@@ -672,18 +660,47 @@ private struct AboutYaHerdView: View {
 
 private struct SettingsSaveAndCloseToolbarModifier: ViewModifier {
     @Environment(AppNavigationState.self) private var navigation
+    @Environment(ApplicationSettings.self) private var applicationSettings
+    @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(\.appDataAccessMode) private var dataAccessMode
+
+    private var restartRequired: Bool {
+        !dataAccessMode.isRecoveryMode &&
+            storageActivity.map { $0.activePreference != applicationSettings.iCloudStoragePreference } == true
+    }
 
     func body(content: Content) -> some View {
         content
             .toolbar {
                 if navigation.presentedSheet == .settings {
                     ToolbarItem(placement: .confirmationAction) {
-                        ToolbarDoneButton(accessibilityLabel: "Save and Close Settings") {
-                            navigation.dismissSheet()
+                        ToolbarDoneButton(accessibilityLabel: restartRequired ? "Restart yaHerd" : "Save and Close Settings") {
+                            navigation.confirmSettings(
+                                storageActivity: storageActivity,
+                                preference: applicationSettings.iCloudStoragePreference,
+                                dataAccessMode: dataAccessMode
+                            )
                         }
                     }
                 }
             }
+    }
+}
+
+extension AppNavigationState {
+    /// Shared completion path for Settings pages, including those that must
+    /// commit their own records before closing the Settings presentation.
+    @MainActor
+    func confirmSettings(
+        storageActivity: StorageActivityController?,
+        preference: ICloudStoragePreference,
+        dataAccessMode: AppDataAccessMode
+    ) {
+        if !dataAccessMode.isRecoveryMode,
+           storageActivity?.requestRestartIfNeeded(for: preference) == true {
+            return
+        }
+        dismissSheet()
     }
 }
 
@@ -697,6 +714,7 @@ extension View {
 struct HerdDirectoryView: View {
     @Environment(HerdDirectoryController.self) private var directory
     @Environment(AppNavigationState.self) private var navigation
+    @Environment(ApplicationSettings.self) private var applicationSettings
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(\.scenePhase) private var scenePhase
     @Environment(HerdSharingController.self) private var sharing: HerdSharingController?
@@ -1206,10 +1224,18 @@ struct HerdDirectoryView: View {
     private func commitSettings() {
         guard canCommitSettings else { return }
         guard hasSelectionChange, let herd = draftHerd else {
-            navigation.dismissSheet()
+            finishSettings()
             return
         }
         beginOpeningHerd(herd: herd)
+    }
+
+    private func finishSettings() {
+        navigation.confirmSettings(
+            storageActivity: storageActivity,
+            preference: applicationSettings.iCloudStoragePreference,
+            dataAccessMode: dataAccessMode
+        )
     }
 
     /// Claim the opening attempt before scheduling its task, so a rapid
@@ -1237,7 +1263,7 @@ struct HerdDirectoryView: View {
             pendingHerd = nil
             draftHerd = nil
             // RootAppView owns selection-driven navigation reset/restoration.
-            navigation.dismissSheet()
+            finishSettings()
         } catch {
             // A canceled or superseded validation cannot publish old state.
             if Task.isCancelled || error is CancellationError ||

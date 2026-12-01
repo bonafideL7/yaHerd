@@ -68,6 +68,7 @@ final class SelectedHerdAuthorizationController {
 final class StorageActivityController {
     private(set) var snapshot: StorageActivitySnapshot
     let activePreference: ICloudStoragePreference
+    private(set) var restartRequested = false
 
     @ObservationIgnored private let assembly: any PersistenceAssembly
 
@@ -75,6 +76,14 @@ final class StorageActivityController {
         self.assembly = assembly
         self.activePreference = activePreference
         snapshot = assembly.storageActivity
+    }
+
+    /// The existing runtime owns storage changes; confirmation requests a
+    /// restart only if the persisted route differs from the attached route.
+    func requestRestartIfNeeded(for preference: ICloudStoragePreference) -> Bool {
+        guard activePreference != preference else { return false }
+        restartRequested = true
+        return true
     }
 
     func refresh() {

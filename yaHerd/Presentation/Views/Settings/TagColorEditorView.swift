@@ -8,6 +8,9 @@ import SwiftUI
 struct TagColorEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppNavigationState.self) private var navigation
+    @Environment(ApplicationSettings.self) private var applicationSettings
+    @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
@@ -163,7 +166,11 @@ struct TagColorEditorView: View {
                         }
 
                         if navigation.presentedSheet == .settings {
-                            navigation.dismissSheet()
+                            navigation.confirmSettings(
+                                storageActivity: storageActivity,
+                                preference: applicationSettings.iCloudStoragePreference,
+                                dataAccessMode: dataAccessMode
+                            )
                         } else {
                             dismiss()
                         }
