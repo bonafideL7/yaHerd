@@ -17,8 +17,12 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
     var herdImportState: HerdImportState { assembly.contextFactory.herdImportState }
     var storageActivity: StorageActivitySnapshot { assembly.contextFactory.storageActivity }
 
-    func prepareForRuntimeReload() -> AsyncStream<Bool> {
-        assembly.contextFactory.prepareForRuntimeReload()
+    func beginRuntimeReload() {
+        assembly.contextFactory.beginRuntimeReload()
+    }
+
+    func closeForRuntimeReload() async -> Bool {
+        await assembly.contextFactory.closeForRuntimeReload()
     }
 
     private init(

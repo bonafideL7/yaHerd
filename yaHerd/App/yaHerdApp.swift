@@ -113,28 +113,29 @@ struct yaHerdApp: App {
     }
 
     /// iOS cannot relaunch the process. Rebuild the entire application runtime
-    /// after all references to the previous store stack have been released.
+    /// after the old stack stops accepting work and detaches its stores.
     @MainActor
     private func restartStorage() {
         guard case .ready(let runtime) = bootstrapState,
               !runtime.dataAccessMode.isRecoveryMode,
               runtime.activePreference != applicationSettings.iCloudStoragePreference,
               let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly else { return }
-        let closed = persistence.prepareForRuntimeReload()
+        persistence.beginRuntimeReload()
         invitations.suspendForStorageReload()
-        runtime.remoteHistory?.stop()
+        let history = runtime.remoteHistory
+        history?.stop()
         bootstrapState = .restarting
 
-        // Do not capture runtime or persistence in the task: old views and
-        // pending repository operations must be able to release their owners.
+        // Retire the stores explicitly. SwiftUI may retain old repositories
+        // or view state after removal; those references cannot reopen a context.
         Task { @MainActor in
-            var completion = closed.makeAsyncIterator()
-            guard await completion.next() == true else {
+            guard await persistence.closeForRuntimeReload() else {
                 // Never attach another coordinator while the old one might
                 // still own stores. The saved preference survives a cold launch.
                 bootstrapState = .restartRequired
                 return
             }
+            await history?.waitForStop()
             await openApplication(allowLocalAdoption: false)
         }
     }
@@ -244,12 +245,17 @@ struct yaHerdApp: App {
                 // Explicit schema commands remain independent of user consent;
                 // ordinary development startup stays local until iCloud is enabled.
                 let environment = ProcessInfo.processInfo.environment
+                #if YAHERD_ICLOUD_DEVELOPMENT
+                if !CloudKitDevelopmentLaunch.hasSchemaCommand(environment),
+                   environment["YAHERD_ICLOUD_SCHEMA_VALIDATED"] == "1" {
+                    try CloudKitDevelopmentLaunch.recordValidation()
+                }
+                #endif
                 switch try CloudKitDevelopmentLaunch.resolve(
                     enabled: developmentMirroringRequested &&
                         (iCloudPreference.isEnabled ||
                          CloudKitDevelopmentLaunch.hasSchemaCommand(environment)),
-                    environment: environment,
-                    resumingBoundStore: CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL)
+                    environment: environment
                 ) {
                 case .disabled:
                     persistence = try await CoreDataAppPersistenceAssembly.load(
@@ -261,6 +267,7 @@ struct yaHerdApp: App {
                         try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(
                             initialize: initialize
                         )
+                        try CloudKitDevelopmentLaunch.recordValidation()
                         let message = initialize
                             ? "Development schema initialized. Inspect the record types, fields and indexes in the iCloud developer console before deployment. No application Herd store was opened."
                             : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
@@ -278,6 +285,17 @@ struct yaHerdApp: App {
                         return .developmentMirroringBlocked(message, storeURL)
                     }
                 case .mirrored(let selectedHerdID):
+                    if !CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL) {
+                        do {
+                            try await CloudKitDevelopmentLaunch.ensureValidated()
+                        } catch {
+                            let message = "iCloud development schema validation failed. Check the signed iCloud account and development container. " + error.localizedDescription
+                            AppLaunchDiagnostics.record(
+                                actualStorageMode: .cloudKitDevelopmentBlocked, startupError: message
+                            )
+                            return .developmentMirroringBlocked(message, storeURL)
+                        }
+                    }
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
                         requestedHerdID: selectedHerdID
@@ -1049,18 +1067,12 @@ enum CloudKitDevelopmentLaunch: Equatable {
     }
 
     static func resolve(
-        enabled: Bool, environment: [String: String], resumingBoundStore: Bool = false
+        enabled: Bool, environment: [String: String]
     ) throws -> Self {
         guard enabled else { return .disabled }
         let initialize = environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1"
         if initialize || environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1" {
             return .schemaValidation(initialize: initialize)
-        }
-        // A previous binding is written only after the initial development
-        // launch gate. Relaunches need not inherit Xcode's environment.
-        // The normal account/environment verification still applies.
-        guard resumingBoundStore || environment["YAHERD_ICLOUD_SCHEMA_VALIDATED"] == "1" else {
-            throw CloudKitDevelopmentLaunchError.schemaValidationRequired
         }
         if let rawHerdID = environment["YAHERD_SELECTED_ICLOUD_HERD_ID"] {
             guard let selectedHerdID = UUID(uuidString: rawHerdID) else {
@@ -1069,6 +1081,26 @@ enum CloudKitDevelopmentLaunch: Equatable {
             return .mirrored(selectedHerdID: selectedHerdID)
         }
         return .mirrored(selectedHerdID: nil)
+    }
+
+    // A development attestation belongs to the exact model and container,
+    // not to a particular storage route or transient Xcode launch environment.
+    private static let validationKey = "development.cloudKit.schemaValidation.v1"
+
+    static func recordValidation() throws {
+        UserDefaults.standard.set(
+            try CoreDataPersistentContainer.developmentSchemaFingerprint(),
+            forKey: validationKey
+        )
+    }
+
+    static func ensureValidated() async throws {
+        let fingerprint = try CoreDataPersistentContainer.developmentSchemaFingerprint()
+        guard UserDefaults.standard.string(forKey: validationKey) != fingerprint else { return }
+        // This is a signed disposable-store dry run after explicit activation.
+        // Never initialize or deploy a schema automatically.
+        try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(initialize: false)
+        try recordValidation()
     }
 
     static func nonStorageStartupMessage(for error: Error) -> String? {
@@ -1118,15 +1150,9 @@ enum CloudKitDevelopmentLaunch: Equatable {
 
 enum CloudKitDevelopmentLaunchError: LocalizedError, Equatable {
     case invalidSelectedHerdID
-    case schemaValidationRequired
 
     var errorDescription: String? {
         switch self {
-        case .schemaValidationRequired:
-            return "Run signed development schema validation using YAHERD_VALIDATE_ICLOUD_SCHEMA=1 " +
-                "and initialize the development schema if needed. After successful validation, " +
-                "enable YAHERD_ICLOUD_SCHEMA_VALIDATED=1 in the iCloud Development Run scheme. " +
-                "No Herd stores were opened."
         case .invalidSelectedHerdID:
             return "YAHERD_SELECTED_ICLOUD_HERD_ID must be an existing Herd UUID. " +
                 "Use it only with the signed development mirroring scheme to select a " +

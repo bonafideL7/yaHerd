@@ -53,5 +53,7 @@ final class AppRemoteHistoryCoordinator {
         wakeups.finish()
     }
 
+    func waitForStop() async { await task.value }
+
     func requestProcessing() { wakeups.requestProcessing() }
 }
