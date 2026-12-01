@@ -45,7 +45,7 @@ final class CoreDataHerdRepository: HerdRepository {
             throw HerdRepositoryError.accountUnavailable
         }
         let contextFactory = self.contextFactory
-        let context = contextFactory.makeReadContext()
+        let context = try contextFactory.makeReadContext()
         let inventory = try context.performAndWait {
             let request = NSFetchRequest<CDHerd>(entityName: CDHerd.coreDataEntityName)
             request.sortDescriptors = [
@@ -253,7 +253,7 @@ final class CoreDataHerdRepository: HerdRepository {
         }
 
         try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
-        let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
+        let context = try contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
                 throw HerdRepositoryError.missingHerd

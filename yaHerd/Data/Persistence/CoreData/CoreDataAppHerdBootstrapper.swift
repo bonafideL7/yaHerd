@@ -45,7 +45,7 @@ enum CoreDataAppHerdBootstrapper {
         assembly: CoreDataPersistenceAssembly,
         privateStoreURL: URL
     ) throws -> UUID {
-        let context = assembly.contextFactory.makeReadContext()
+        let context = try assembly.contextFactory.makeReadContext()
         return try context.performAndWait {
             let targetURL = privateStoreURL.standardizedFileURL.resolvingSymlinksInPath()
             guard let privateStore = context.persistentStoreCoordinator?
@@ -81,7 +81,7 @@ enum CoreDataAppHerdBootstrapper {
     static func fetchHerdIDs(
         using contextFactory: CoreDataContextFactory
     ) throws -> [UUID] {
-        let context = contextFactory.makeReadContext()
+        let context = try contextFactory.makeReadContext()
         return try context.performAndWait {
             guard context.persistentStoreCoordinator?.persistentStores.count == 1 else {
                 throw CoreDataPersistenceError.unscopedMultiStoreWrite

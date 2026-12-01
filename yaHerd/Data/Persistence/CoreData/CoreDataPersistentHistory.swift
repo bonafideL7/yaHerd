@@ -288,7 +288,7 @@ actor CoreDataPersistentHistoryConsumer {
     /// Counts describe the current local graph, not a global consistency guarantee.
     private func inspectImportedIntegrity(_ store: CoreDataHistoryStore) async throws -> ImportedIntegritySummary {
         try contextFactory.validateHerdAccess()
-        let context = contextFactory.makeReadContext()
+        let context = try contextFactory.makeReadContext()
         let counts = try await context.perform {
             guard let coordinator = context.persistentStoreCoordinator,
                   let persistentStore = coordinator.persistentStores.first(where: {
@@ -600,7 +600,7 @@ actor CoreDataPersistentHistoryConsumer {
         checkpoint: HistoryCheckpoint?,
         needsFullRefresh: Bool
     ) async throws -> HistoryPage {
-        let context = contextFactory.makeReadContext()
+        let context = try contextFactory.makeReadContext()
         let localAuthor = contextFactory.localTransactionAuthor
         return try await context.perform {
             let loaded = context.persistentStoreCoordinator?.persistentStores.filter {
