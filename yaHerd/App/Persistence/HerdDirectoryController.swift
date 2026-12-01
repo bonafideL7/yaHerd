@@ -256,6 +256,10 @@ final class HerdDirectoryController {
         errorMessage = nil
     }
 
+    var hasPendingStartupRestoration: Bool {
+        initialRestorationPending && selection.currentHerdID == nil
+    }
+
     /// Retry startup when imports deliver a usable Herd. Explicit selection or
     /// creation takes precedence, and a live selection is never replaced here.
     func restoreStartupHerdIfReady() async {
@@ -265,6 +269,7 @@ final class HerdDirectoryController {
         defer { isRestoring = false }
         do {
             let accessible = try readAccessibleHerds()
+            herds = accessible
             let allowAutomaticChoice: Bool
             switch inventoryState {
             case .available, .waitingForImport, .importUnavailable, .incomplete:

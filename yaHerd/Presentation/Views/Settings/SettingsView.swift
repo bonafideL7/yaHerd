@@ -72,6 +72,7 @@ struct SettingsView: View {
                         systemImage: "tag"
                     )
                 }
+                .disabled(herdDirectory?.selectedHerdID == nil && !dataAccessMode.isRecoveryMode)
 
                 NavigationLink {
                     PastureDefaultsView()
@@ -727,8 +728,6 @@ struct HerdDirectoryView: View {
                     // Do not await an uncooperative canceled validation here:
                     // the retry loop must remain free to open another Herd.
                     beginOpeningHerd(herd: pendingHerd)
-                } else if !isOpeningHerd && !isCreating {
-                    await directory.restoreStartupHerdIfReady()
                 }
                 do {
                     try await Task.sleep(for: .seconds(5))

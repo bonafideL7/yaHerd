@@ -562,6 +562,20 @@ private struct RunningAppView: View {
                 guard !runtime.dataAccessMode.isRecoveryMode else { return }
                 herdDirectory.refresh(reportErrors: false)
             }
+            .task(id: scenePhase) {
+                guard scenePhase == .active, !runtime.dataAccessMode.isRecoveryMode else { return }
+                // Startup restoration belongs to the running application,
+                // not to a management screen the user must visit.
+                while herdDirectory.hasPendingStartupRestoration && !Task.isCancelled {
+                    await herdDirectory.restoreStartupHerdIfReady()
+                    guard herdDirectory.hasPendingStartupRestoration else { break }
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        break
+                    }
+                }
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     storageActivity.refresh()
@@ -609,7 +623,7 @@ enum AppNavigationSceneStorageAccess {
         )
     }
 
-    /// The chooser may be shown before a remembered CloudKit Herd imports.
+    /// Home may be visible before a remembered CloudKit Herd imports.
     /// On its first activation, validate the original scene payload against
     /// that Herd instead of replacing it with empty navigation.
     static func restoreForSelectedHerd(
@@ -683,11 +697,7 @@ private struct RootAppView: View {
 
     var body: some View {
         Group {
-            if herdSelection.currentHerdID == nil && !dataAccessMode.isRecoveryMode {
-                NavigationStack {
-                    HerdDirectoryView()
-                }
-            } else if !dataAccessMode.isRecoveryMode && (
+            if !dataAccessMode.isRecoveryMode && herdSelection.currentHerdID != nil && (
                 !hasRestoredNavigation || navigation.selectedHerdID != herdSelection.currentHerdID ||
                 navigation.selectedHerdRootIdentity != herdSelection.selectedRootIdentity
             ) {
@@ -702,8 +712,8 @@ private struct RootAppView: View {
             .task {
                 guard !hasRestoredNavigation else { return }
                 guard dataAccessMode.isRecoveryMode || herdSelection.currentHerdID != nil else {
-                    // The original scene payload must survive the chooser until
-                    // a Herd is selected and its records can be validated.
+                    // Preserve the original scene payload until an accessible
+                    // Herd has been selected and its records can be validated.
                     return
                 }
                 restoreInitialNavigation(for: herdSelection.currentHerdID)
@@ -711,8 +721,8 @@ private struct RootAppView: View {
             .onChange(of: herdSelection.selectionRevision) { _, _ in
                 if !hasRestoredNavigation, !dataAccessMode.isRecoveryMode {
                     guard let selectedHerdID = herdSelection.currentHerdID else { return }
-                    // The first selection after an import-pending chooser is
-                    // the delayed startup, not a switch away from an open Herd.
+                    // The first selection after pending import is delayed
+                    // startup, not a switch away from an open Herd.
                     restoreInitialNavigation(for: selectedHerdID)
                     return
                 }
