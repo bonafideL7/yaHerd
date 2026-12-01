@@ -70,14 +70,14 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
                     requestedHerdID, from: inventory.herds, remember: rememberRequestedHerd
                 )
             } else {
-                // Never auto-pick the first imported root just because other
-                // owned/shared roots have not arrived yet.
+                // Local availability and the selected Herd's readiness, not
+                // completion of both cloud stores' imports, govern startup.
                 let importState = assembly.contextFactory.herdImportState
                 selection.restoreAccessibleHerd(
                     from: inventory.herds,
-                    allowAutomaticChoice: !inventory.hasIncompleteRoots &&
-                        inventory.ambiguousHerdIDs.isEmpty &&
-                        (importState == .localOnly || importState == .complete)
+                    allowAutomaticChoice: inventory.ambiguousHerdIDs.isEmpty &&
+                        !importState.blocksHerdAccess &&
+                        (importState != .localOnly || !inventory.hasIncompleteRoots)
                 )
             }
         } catch {

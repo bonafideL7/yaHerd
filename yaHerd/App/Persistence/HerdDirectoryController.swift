@@ -144,7 +144,7 @@ final class HerdDirectoryController {
         self.selection = selection
         self.validateReadiness = validateReadiness
         self.readImportState = readImportState
-        self.initialRestorationPending = selection.currentHerdID == nil && selection.hasRememberedHerd
+        self.initialRestorationPending = selection.currentHerdID == nil
     }
 
     @discardableResult
@@ -256,19 +256,29 @@ final class HerdDirectoryController {
         errorMessage = nil
     }
 
-    /// Restore only the exact remembered root, after its records are ready.
-    /// User selection or creation takes precedence over any pending startup retry.
-    func restoreRememberedHerdIfReady() async {
+    /// Retry startup when imports deliver a usable Herd. Explicit selection or
+    /// creation takes precedence, and a live selection is never replaced here.
+    func restoreStartupHerdIfReady() async {
         guard initialRestorationPending, !isRestoring,
-              selection.currentHerdID == nil,
-              let herd = selection.rememberedAccessibleHerd(from: herds) else { return }
+              selection.currentHerdID == nil else { return }
         isRestoring = true
         defer { isRestoring = false }
         do {
+            let accessible = try readAccessibleHerds()
+            let allowAutomaticChoice: Bool
+            switch inventoryState {
+            case .available, .waitingForImport, .importUnavailable, .incomplete:
+                allowAutomaticChoice = true
+            default:
+                allowAutomaticChoice = false
+            }
+            guard let herd = selection.startupCandidate(
+                from: accessible, allowAutomaticChoice: allowAutomaticChoice
+            ) else { return }
             try await selectHerdWhenReady(id: herd.id, expectedRoot: herd, restoring: true)
         } catch {
-            // Retain the preference and let import/inventory refresh retry.
-            // Manual choice remains available at every point.
+            // Keep the stores and preference intact; later inventory refreshes
+            // can retry without creating a replacement Herd.
         }
     }
 
