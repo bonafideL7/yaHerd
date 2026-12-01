@@ -1325,7 +1325,7 @@ private struct HerdSharingSettingsView: View {
                 Section {
                     Text("Invitation saved. The link is not available yet.")
                     Button("Check Invitation Link") {
-                        Task { await sharing.update(.load, onChange: onChange) }
+                        Task { @MainActor in await sharing.update(.load, onChange: onChange) }
                     }
                 }
             }
@@ -1348,7 +1348,7 @@ private struct HerdSharingSettingsView: View {
             Button("Remove Access", role: .destructive) {
                 guard let participant = removal else { return }
                 removal = nil
-                Task { await sharing.update(.remove(participantID: participant.id), onChange: onChange) }
+                Task { @MainActor in await sharing.update(.remove(participantID: participant.id), onChange: onChange) }
             }
             Button("Cancel", role: .cancel) { removal = nil }
         } message: {
