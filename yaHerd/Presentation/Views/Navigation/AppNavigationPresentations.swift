@@ -54,15 +54,6 @@ private struct AppNavigationPresentationModifier: ViewModifier {
             NavigationStack {
                 SettingsView()
             }
-        case .herdDirectory:
-            NavigationStack {
-                HerdDirectoryView()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { navigation.dismissSheet() }
-                        }
-                    }
-            }
         case .addAnimal:
             AddAnimalView()
         case .addPasture:
@@ -101,31 +92,6 @@ extension View {
     func yaherdInlineLargeNavigationTitle(_ title: String) -> some View {
         navigationTitle(title)
             .toolbarTitleDisplayMode(.inlineLarge)
-    }
-}
-
-/// Reuses the existing directory and selection lifecycle from app entry points.
-struct HerdDirectoryButton: View {
-    @Environment(AppNavigationState.self) private var navigation
-    @Environment(HerdDirectoryController.self) private var directory: HerdDirectoryController?
-    @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
-    @Environment(\.appDataAccessMode) private var dataAccessMode
-
-    private var herdName: String? {
-        guard !dataAccessMode.isRecoveryMode,
-              storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess != true else { return nil }
-        return directory?.selectedHerd?.name
-    }
-
-    var body: some View {
-        Button {
-            navigation.present(.herdDirectory)
-        } label: {
-            Label(herdName ?? "Herds", systemImage: "square.stack.3d.up")
-        }
-        .accessibilityLabel(herdName.map { "Herds, current Herd: \($0)" } ?? "Herds")
-        .accessibilityHint("Choose or manage a Herd")
-        .disabled(dataAccessMode.isRecoveryMode)
     }
 }
 
