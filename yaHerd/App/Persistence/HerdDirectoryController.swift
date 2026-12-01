@@ -300,30 +300,14 @@ final class HerdDirectoryController {
         // database contains no Herds. Never create a new root in that state.
         _ = try readAccessibleHerds()
         guard canCreateHerd else { throw HerdRepositoryError.incompleteOwnedHerdImport }
-        let originatingSelection = selection.currentHerdID
-        let originatingSelectionRevision = selection.selectionRevision
-        let originatingGeneration = selectionGeneration
         let created = try await repository.createOwnedHerd(named: name)
 
-        // Creation may have committed before the chooser was dismissed or
-        // another Herd was selected. Keep the new root without changing the
-        // active Herd for an obsolete request.
-        guard !Task.isCancelled,
-              selection.currentHerdID == originatingSelection,
-              selection.selectionRevision == originatingSelectionRevision,
-              selectionGeneration == originatingGeneration else {
-            refresh(reportErrors: false)
-            return created
-        }
-
-        // The repository has committed the new root. Failure to reload the
-        // inventory must not be reported as failed creation: retrying Create
-        // would persist an unintended second Herd.
-        do {
-            try selectHerd(id: created.id)
-        } catch {
-            errorMessage = "\"\(created.name)\" was created, but could not be opened. " +
-                "Refresh Herds and select it. \(error.localizedDescription)"
+        // Creating a root is not selecting it. Settings owns a draft selection
+        // and commits it only through the confirmation action. A refresh failure
+        // after creation must not be reported as failed creation.
+        if !refresh(reportErrors: false), !Task.isCancelled {
+            errorMessage = "\"\(created.name)\" was created, but the Herd list could not be reloaded. " +
+                "Retry loading Herds before selecting it."
         }
         return created
     }

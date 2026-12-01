@@ -629,6 +629,7 @@ struct HerdDirectoryView: View {
 
     @State private var isCreating = false
     @State private var openingState = HerdDirectoryOpeningState()
+    @State private var draftHerd: AccessibleHerd?
     @State private var pendingHerd: AccessibleHerd?
     @State private var validationTask: Task<Void, Never>?
     @State private var creationTask: Task<Void, Never>?
@@ -636,6 +637,21 @@ struct HerdDirectoryView: View {
     @State private var newHerdName = ""
 
     private var isOpeningHerd: Bool { openingState.isOpening }
+    private var isCommittingSelection: Bool { isOpeningHerd || pendingHerd != nil }
+    private var displayedSelectionRoot: URL? {
+        draftHerd?.rootIdentity ?? directory.selectedHerd?.rootIdentity
+    }
+    private var hasSelectionChange: Bool {
+        draftHerd != nil && displayedSelectionRoot != directory.selectedHerd?.rootIdentity
+    }
+    private var canCommitSettings: Bool {
+        guard !isCreating, !isCommittingSelection, sharingTask == nil,
+              sharing?.isPreparing != true, sharing?.isStopping != true,
+              sharing?.isLeaving != true else { return false }
+        if !hasSelectionChange { return true }
+        return !dataAccessMode.isRecoveryMode &&
+            storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess != true
+    }
 
     var body: some View {
         List {
@@ -713,9 +729,10 @@ struct HerdDirectoryView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    directory.refresh()
+                ToolbarDoneButton(accessibilityLabel: "Save and Close Settings") {
+                    commitSettings()
                 }
+                .disabled(!canCommitSettings)
             }
         }
         .task {
@@ -752,7 +769,7 @@ struct HerdDirectoryView: View {
         .alert("Create Herd", isPresented: $showsCreatePrompt) {
             TextField("Herd name", text: $newHerdName)
             Button("Create") {
-                guard !isCreating, !isOpeningHerd, directory.canCreateHerd else { return }
+                guard !isCreating, !isCommittingSelection, directory.canCreateHerd else { return }
                 validationTask?.cancel()
                 pendingHerd = nil
                 isCreating = true
@@ -764,11 +781,12 @@ struct HerdDirectoryView: View {
                     do {
                         try Task.checkCancellation()
                         let created = try await directory.createOwnedHerd(named: newHerdName)
-                        guard !Task.isCancelled, directory.selectedHerdID == created.id else {
-                            return
+                        guard !Task.isCancelled else { return }
+                        // Creation is an explicit record operation; activation
+                        // is still a draft until the Settings checkmark.
+                        if let herd = directory.herds.first(where: { $0.id == created.id }) {
+                            draftHerd = herd
                         }
-                        // RootAppView owns selection-driven navigation reset/restoration.
-                        navigation.dismissSheet()
                     } catch is CancellationError {
                         // A committed root is still available, but a dismissed
                         // chooser must not reactivate it.
@@ -818,7 +836,7 @@ struct HerdDirectoryView: View {
         Section("Available Herds") {
             ForEach(directory.herds) { herd in
                 Button {
-                    beginOpeningHerd(herd: herd)
+                    draftHerd = herd.rootIdentity == directory.selectedHerd?.rootIdentity ? nil : herd
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
@@ -834,15 +852,16 @@ struct HerdDirectoryView: View {
                             }
                         }
                         Spacer()
-                        if directory.selectedHerd?.rootIdentity == herd.rootIdentity {
+                        if displayedSelectionRoot == herd.rootIdentity {
                             Image(systemName: "checkmark")
                                 .accessibilityLabel("Selected Herd")
                         }
                     }
                     .contentShape(Rectangle())
                 }
-                .accessibilityAddTraits(directory.selectedHerd?.rootIdentity == herd.rootIdentity ? .isSelected : [])
-                .disabled(dataAccessMode.isRecoveryMode || isCreating || isOpeningHerd ||
+                .accessibilityAddTraits(displayedSelectionRoot == herd.rootIdentity ? .isSelected : [])
+                .disabled(dataAccessMode.isRecoveryMode || isCreating || isCommittingSelection ||
+                          sharingTask != nil || sharing?.isStopping == true || sharing?.isLeaving == true ||
                           storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess == true)
             }
 
@@ -850,10 +869,14 @@ struct HerdDirectoryView: View {
                 ProgressView("Loading available Herds")
             } else if directory.inventoryState == .unavailable {
                 Label(
-                    "The Herd list could not be read. Existing Herds may still be present. Refresh before creating a Herd.",
+                    "The Herd list could not be read. Existing Herds may still be present.",
                     systemImage: "exclamationmark.triangle"
                 )
                 .foregroundStyle(.secondary)
+                Button("Retry Loading Herds") {
+                    directory.refresh()
+                }
+                .disabled(isCreating || isCommittingSelection)
             } else if directory.inventoryState == .ambiguous {
                 Label("Some Herds have duplicate identities and cannot be opened. Other available Herds can still be selected.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
@@ -871,7 +894,7 @@ struct HerdDirectoryView: View {
                     .foregroundStyle(.secondary)
             } else if directory.inventoryState == .incomplete {
                 Label(
-                    "Some Herd records are incomplete and may still be importing. Refresh to check for newly available Herds.",
+                    "Some Herd records are incomplete and may still be importing. Available Herds update automatically.",
                     systemImage: "icloud.and.arrow.down"
                 )
                 .foregroundStyle(.secondary)
@@ -894,6 +917,10 @@ struct HerdDirectoryView: View {
                     }
                 }
             }
+        } footer: {
+            if hasSelectionChange {
+                Text("Tap the checkmark in the toolbar to apply your Herd selection. Sharing and permissions below refer to the current Herd until then.")
+            }
         }
     }
 
@@ -910,7 +937,7 @@ struct HerdDirectoryView: View {
                         systemImage: "plus"
                     )
                 }
-                .disabled(isCreating || isOpeningHerd || !directory.canCreateHerd)
+                .disabled(isCreating || isCommittingSelection || sharingTask != nil || !directory.canCreateHerd)
             } footer: {
                 Text("Creating a Herd adds a separate owned Herd. It does not join an invitation or replace incomplete imported records.")
             }
@@ -995,14 +1022,14 @@ struct HerdDirectoryView: View {
                         )
                     }
                 }
-                .disabled(isCreating || isOpeningHerd || sharing.isPreparing || sharing.isStopping ||
+                .disabled(hasSelectionChange || isCreating || isCommittingSelection || sharing.isPreparing || sharing.isStopping ||
                           sharing.isLeaving || sharingTask != nil || herdAuthorization?.authorization.canManageSharing != true)
                 if herd.sharingMetadata.access == .owner {
                     Button("Stop Sharing", role: .destructive) {
                         stopRoot = herd.rootIdentity
                         showsStopConfirmation = true
                     }
-                    .disabled(sharing.isPreparing || sharing.isStopping || sharing.isLeaving || isCreating || isOpeningHerd ||
+                    .disabled(hasSelectionChange || sharing.isPreparing || sharing.isStopping || sharing.isLeaving || isCreating || isCommittingSelection ||
                               herdAuthorization?.authorization.canManageSharing != true)
                     if sharing.isStopping { ProgressView("Removing participant access") }
                 }
@@ -1032,7 +1059,7 @@ struct HerdDirectoryView: View {
                 Button("Leave Shared Herd", role: .destructive) {
                     showsLeaveConfirmation = true
                 }
-                .disabled(sharing.isLeaving || isOpeningHerd || isCreating)
+                .disabled(hasSelectionChange || sharing.isLeaving || isCommittingSelection || isCreating)
                 if sharing.isLeaving { ProgressView("Leaving shared Herd") }
             } header: {
                 Text("Shared Herd — \(herd.name)")
@@ -1103,6 +1130,15 @@ struct HerdDirectoryView: View {
         }
     }
 
+    private func commitSettings() {
+        guard canCommitSettings else { return }
+        guard hasSelectionChange, let herd = draftHerd else {
+            navigation.dismissSheet()
+            return
+        }
+        beginOpeningHerd(herd: herd)
+    }
+
     /// Claim the opening attempt before scheduling its task, so a rapid
     /// second tap cannot cancel the first and lose the newer selection.
     @discardableResult
@@ -1126,6 +1162,7 @@ struct HerdDirectoryView: View {
             try await directory.selectHerdWhenReady(id: herd.id, expectedRoot: herd)
             guard !Task.isCancelled, openingState.isCurrent(attemptID) else { return }
             pendingHerd = nil
+            draftHerd = nil
             // RootAppView owns selection-driven navigation reset/restoration.
             navigation.dismissSheet()
         } catch {
