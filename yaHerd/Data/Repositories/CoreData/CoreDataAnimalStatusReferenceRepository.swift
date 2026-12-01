@@ -47,7 +47,7 @@ final class CoreDataAnimalStatusReferenceRepository: AnimalStatusReferenceReadin
             throw HerdRepositoryError.missingHerd
         }
 
-        try contextFactory.validateHerdAccess()
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: selection.selectedRootIdentity)
         let context = contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
