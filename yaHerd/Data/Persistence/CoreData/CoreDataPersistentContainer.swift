@@ -56,9 +56,15 @@ enum CloudKitStoreAccountBinding {
         }
     }
 
+    /// Indicates a previous binding attempt, not current account authorization.
+    /// Opening the stores still requires verifyAndBind to validate the binding.
+    static func hasAccountBinding(at privateURL: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: bindingURL(for: privateURL).path)
+    }
+
     /// Used by local-only startup and recovery; the sidecar is never exported.
     static func mayContainCloudRecords(at privateURL: URL, fileManager: FileManager = .default) -> Bool {
-        fileManager.fileExists(atPath: bindingURL(for: privateURL).path) ||
+        hasAccountBinding(at: privateURL, fileManager: fileManager) ||
             hasStoreArtifacts(
                 at: privateURL.deletingLastPathComponent()
                     .appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName),
@@ -627,23 +633,26 @@ final class CoreDataPersistentContainer {
 
     static func defaultStoreURL(
         fileManager: FileManager = .default,
-        separateCloudStore: Bool = false
+        separateCloudStore: Bool = false,
+        createDirectory: Bool = true
     ) throws -> URL {
         let applicationSupport = try fileManager.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
-            create: true
+            create: createDirectory
         )
         // Connecting to existing cloud Herds must not upload the local
         // default Herd or discard the local-only database.
         let directory = applicationSupport.appendingPathComponent(
             separateCloudStore ? "yaHerd-iCloud" : "yaHerd", isDirectory: true
         )
-        try fileManager.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true
-        )
+        if createDirectory {
+            try fileManager.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+        }
         return directory.appendingPathComponent(storeFileName)
     }
 

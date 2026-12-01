@@ -109,7 +109,35 @@ struct yaHerdApp: App {
     }
 
     @MainActor
+    private func restoreBoundStoragePreferenceIfNeeded() {
+        guard ICloudStoragePreference.isSupportedByBuild,
+              applicationSettings.iCloudStoragePreference == .localOnly else { return }
+        #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
+        // Schema commands must not change the user's storage preference.
+        guard !CloudKitDevelopmentLaunch.hasSchemaCommand(ProcessInfo.processInfo.environment)
+        else { return }
+        #endif
+
+        // Earlier development builds bound stores before recording consent.
+        // A binding can restore the storage route, but never grants access.
+        // Do not infer activation from shared SQLite files alone.
+        guard let original = try? CoreDataPersistentContainer.defaultStoreURL(createDirectory: false),
+              let separate = try? CoreDataPersistentContainer.defaultStoreURL(
+                separateCloudStore: true, createDirectory: false
+              ) else { return }
+        let originalBound = CloudKitStoreAccountBinding.hasAccountBinding(at: original)
+        let separateBound = CloudKitStoreAccountBinding.hasAccountBinding(at: separate)
+        if originalBound && !separateBound {
+            applicationSettings.iCloudStoragePreference = .syncLocalData
+        } else if separateBound && !CloudKitStoreAccountBinding.mayContainCloudRecords(at: original) {
+            applicationSettings.iCloudStoragePreference = .connectToExisting
+        }
+        // Ambiguous or unbound caches remain protected; do not guess a route.
+    }
+
+    @MainActor
     private func openApplication(allowLocalAdoption: Bool) async {
+        restoreBoundStoragePreferenceIfNeeded()
         bootstrapState = await Self.bootstrap(
             iCloudPreference: applicationSettings.iCloudStoragePreference,
             allowLocalAdoption: allowLocalAdoption
@@ -170,7 +198,8 @@ struct yaHerdApp: App {
                 enabled: developmentMirroringRequested &&
                     (iCloudPreference.isEnabled ||
                      CloudKitDevelopmentLaunch.hasSchemaCommand(environment)),
-                environment: environment
+                environment: environment,
+                resumingBoundStore: CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL)
             ) {
             case .disabled:
                 persistence = try await CoreDataAppPersistenceAssembly.load(
@@ -920,13 +949,18 @@ enum CloudKitDevelopmentLaunch: Equatable {
             environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1"
     }
 
-    static func resolve(enabled: Bool, environment: [String: String]) throws -> Self {
+    static func resolve(
+        enabled: Bool, environment: [String: String], resumingBoundStore: Bool = false
+    ) throws -> Self {
         guard enabled else { return .disabled }
         let initialize = environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1"
         if initialize || environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1" {
             return .schemaValidation(initialize: initialize)
         }
-        guard environment["YAHERD_ICLOUD_SCHEMA_VALIDATED"] == "1" else {
+        // A previous binding is written only after the initial development
+        // launch gate. Relaunches need not inherit Xcode's environment.
+        // The normal account/environment verification still applies.
+        guard resumingBoundStore || environment["YAHERD_ICLOUD_SCHEMA_VALIDATED"] == "1" else {
             throw CloudKitDevelopmentLaunchError.schemaValidationRequired
         }
         if let rawHerdID = environment["YAHERD_SELECTED_ICLOUD_HERD_ID"] {
