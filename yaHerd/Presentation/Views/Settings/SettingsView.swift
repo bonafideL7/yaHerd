@@ -1288,13 +1288,17 @@ private struct HerdSharingSettingsView: View {
                     }
                 }
                 .disabled(recipient.isEmpty || !recipient.contains("@") ||
-                          roster.participants.contains(where: \.hasRestrictedRole))
+                          roster.participants.contains(where: \.requiresReview))
             } header: {
                 Text("Invite People")
             } footer: {
                 Text("Only the specified Apple Account can accept. Invitees can edit records, but cannot invite others.")
             }
             Section("Participants") {
+                if roster.participants.contains(where: \.requiresReview) {
+                    Label("Remove unidentified or delegated access before inviting anyone else.", systemImage: "exclamationmark.shield")
+                        .foregroundStyle(.secondary)
+                }
                 if roster.participants.isEmpty {
                     Text("No participants or pending invitations.")
                         .foregroundStyle(.secondary)
@@ -1316,7 +1320,8 @@ private struct HerdSharingSettingsView: View {
                 } footer: {
                     Text("Send this link directly to the person you invited. It does not grant public access.")
                 }
-            } else if roster.participants.contains(where: { $0.status == "Invitation pending" }) {
+            } else if !roster.participants.contains(where: \.requiresReview),
+                      roster.participants.contains(where: \.isPending) {
                 Section {
                     Text("Invitation saved. The link is not available yet.")
                     Button("Check Invitation Link") {
