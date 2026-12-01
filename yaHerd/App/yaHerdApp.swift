@@ -129,11 +129,11 @@ struct yaHerdApp: App {
         // pending repository operations must be able to release their owners.
         Task { @MainActor in
             let didClose = await withTaskGroup(of: Bool.self) { group in
-                group.addTask {
+                group.addTask { @MainActor in
                     for await result in closed { return result }
                     return false
                 }
-                group.addTask {
+                group.addTask { @MainActor in
                     do { try await Task.sleep(for: .seconds(15)) } catch {}
                     return false
                 }
