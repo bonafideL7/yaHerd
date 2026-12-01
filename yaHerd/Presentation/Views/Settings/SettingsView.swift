@@ -728,7 +728,7 @@ struct HerdDirectoryView: View {
                     // the retry loop must remain free to open another Herd.
                     beginOpeningHerd(herd: pendingHerd)
                 } else if !isOpeningHerd && !isCreating {
-                    await directory.restoreRememberedHerdIfReady()
+                    await directory.restoreStartupHerdIfReady()
                 }
                 do {
                     try await Task.sleep(for: .seconds(5))

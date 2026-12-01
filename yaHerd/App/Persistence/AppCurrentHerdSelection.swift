@@ -51,11 +51,23 @@ final class AppCurrentHerdSelection: CurrentHerdSelectionReading {
         return herd
     }
 
+    /// Prefer the exact previous selection. A single accessible Herd can
+    /// otherwise be the startup choice, even during unrelated cloud imports.
+    /// Never substitute a different store-qualified root for a remembered UUID.
+    func startupCandidate(
+        from accessibleHerds: [AccessibleHerd], allowAutomaticChoice: Bool
+    ) -> AccessibleHerd? {
+        if let remembered = rememberedAccessibleHerd(from: accessibleHerds) {
+            return remembered
+        }
+        guard allowAutomaticChoice, accessibleHerds.count == 1,
+              let herd = accessibleHerds.first,
+              herd.id != rememberedHerdID else { return nil }
+        return herd
+    }
+
     func restoreAccessibleHerd(from accessibleHerds: [AccessibleHerd], allowAutomaticChoice: Bool = true) {
-        if let herd = rememberedAccessibleHerd(from: accessibleHerds) {
-            activate(herd, remember: true)
-        } else if !hasRememberedHerd, allowAutomaticChoice, accessibleHerds.count == 1,
-                  let herd = accessibleHerds.first {
+        if let herd = startupCandidate(from: accessibleHerds, allowAutomaticChoice: allowAutomaticChoice) {
             activate(herd, remember: true)
         }
     }
