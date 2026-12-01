@@ -24,6 +24,10 @@ final class CoreDataContextFactory: Sendable {
         persistence.withLock { $0.historyWakeups }
     }
 
+    func prepareForRuntimeReload() -> AsyncStream<Bool> {
+        persistence.withLock { $0.prepareForRuntimeReload() }
+    }
+
     func historyStores() throws -> [CoreDataHistoryStore] {
         try persistence.withLock { container in
             // Store identity enumeration is independent of notification registration.

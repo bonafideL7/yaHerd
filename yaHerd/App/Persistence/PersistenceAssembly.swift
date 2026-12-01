@@ -67,11 +67,13 @@ final class SelectedHerdAuthorizationController {
 @Observable
 final class StorageActivityController {
     private(set) var snapshot: StorageActivitySnapshot
+    let activePreference: ICloudStoragePreference
 
     @ObservationIgnored private let assembly: any PersistenceAssembly
 
-    init(assembly: any PersistenceAssembly) {
+    init(assembly: any PersistenceAssembly, activePreference: ICloudStoragePreference) {
         self.assembly = assembly
+        self.activePreference = activePreference
         snapshot = assembly.storageActivity
     }
 

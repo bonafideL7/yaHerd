@@ -31,6 +31,18 @@ struct yaHerdApp: App {
                         runtime: runtime,
                         applicationSettings: applicationSettings
                     )
+                    .id(runtime.id)
+                    .environment(\.restartStorage, { restartStorage() })
+
+                case .restarting:
+                    ProgressView("Restarting yaHerd…")
+
+                case .restartRequired:
+                    ContentUnavailableView {
+                        Label("Restart yaHerd", systemImage: "arrow.clockwise")
+                    } description: {
+                        Text("Your synchronization setting is saved. Close and reopen yaHerd to apply it safely.")
+                    }
 
                 case .storageUnavailable(let message):
                     StartupStorageFailureView(message: message)
@@ -97,6 +109,45 @@ struct yaHerdApp: App {
         bootstrapState = .loading
         Task { @MainActor in
             await openApplication(allowLocalAdoption: allowLocalAdoption)
+        }
+    }
+
+    /// iOS cannot relaunch the process. Rebuild the entire application runtime
+    /// after all references to the previous store stack have been released.
+    @MainActor
+    private func restartStorage() {
+        guard case .ready(let runtime) = bootstrapState,
+              !runtime.dataAccessMode.isRecoveryMode,
+              runtime.activePreference != applicationSettings.iCloudStoragePreference,
+              let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly else { return }
+        let closed = persistence.prepareForRuntimeReload()
+        invitations.suspendForStorageReload()
+        runtime.remoteHistory?.stop()
+        bootstrapState = .restarting
+
+        // Do not capture runtime or persistence in the task: old views and
+        // pending repository operations must be able to release their owners.
+        Task { @MainActor in
+            let didClose = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    for await result in closed { return result }
+                    return false
+                }
+                group.addTask {
+                    do { try await Task.sleep(for: .seconds(15)) } catch {}
+                    return false
+                }
+                let result = await group.next() ?? false
+                group.cancelAll()
+                return result
+            }
+            guard didClose else {
+                // Never attach another coordinator while the old one might
+                // still own stores. The saved preference survives a cold launch.
+                bootstrapState = .restartRequired
+                return
+            }
+            await openApplication(allowLocalAdoption: false)
         }
     }
 
@@ -254,7 +305,8 @@ struct yaHerdApp: App {
             }
             return .ready(Self.makeRuntime(
                 persistence: persistence,
-                storageMode: storageMode
+                storageMode: storageMode,
+                activePreference: iCloudPreference
             ))
         } catch {
             if let protectionError = error as? CloudKitStoreAccessError {
@@ -302,7 +354,8 @@ struct yaHerdApp: App {
                             repository: dependencies.herdRepository,
                             selection: persistence.currentHerdSelection
                         ),
-                        remoteHistory: nil
+                        remoteHistory: nil,
+                        activePreference: iCloudPreference
                     )
                 )
             } catch {
@@ -354,7 +407,8 @@ struct yaHerdApp: App {
     @MainActor
     private static func makeRuntime(
         persistence: CoreDataAppPersistenceAssembly,
-        storageMode: AppLaunchStorageMode
+        storageMode: AppLaunchStorageMode,
+        activePreference: ICloudStoragePreference
     ) -> AppRuntime {
         if persistence.herdImportState.blocksHerdAccess {
             persistence.currentHerdSelection.deferCurrentHerdUntilImportReady()
@@ -394,14 +448,28 @@ struct yaHerdApp: App {
             storageError: nil,
             herdSelection: persistence.currentHerdSelection,
             herdDirectory: herdDirectory,
-            remoteHistory: remoteHistory
+            remoteHistory: remoteHistory,
+            activePreference: activePreference
         )
     }
 
 }
 
+private struct RestartStorageKey: EnvironmentKey {
+    static let defaultValue: (@MainActor @Sendable () -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var restartStorage: (@MainActor @Sendable () -> Void)? {
+        get { self[RestartStorageKey.self] }
+        set { self[RestartStorageKey.self] = newValue }
+    }
+}
+
 private enum AppBootstrapState {
     case loading
+    case restarting
+    case restartRequired
     case ready(AppRuntime)
     case storageUnavailable(String)
     case accountProtectionBlocked(CloudKitStoreAccessError, URL?)
@@ -412,7 +480,8 @@ private enum AppBootstrapState {
 }
 
 private struct AppRuntime {
-    // Retain the one Core Data assembly for the app lifetime. Presentation sees
+    let id = UUID()
+    // Retain the one Core Data assembly for the runtime lifetime. Presentation sees
     // only the persistence-neutral feature dependencies and access mode.
     let persistenceLifetime: any PersistenceAssembly
     let dependencies: AppDependencies
@@ -422,6 +491,7 @@ private struct AppRuntime {
     let herdSelection: AppCurrentHerdSelection
     let herdDirectory: HerdDirectoryController
     let remoteHistory: AppRemoteHistoryCoordinator?
+    let activePreference: ICloudStoragePreference
 }
 
 private struct GraphVerificationTrigger: Equatable {
@@ -450,7 +520,9 @@ private struct RunningAppView: View {
     ) {
         self.runtime = runtime
         self.applicationSettings = applicationSettings
-        self._storageActivity = State(initialValue: StorageActivityController(assembly: runtime.persistenceLifetime))
+        self._storageActivity = State(initialValue: StorageActivityController(
+            assembly: runtime.persistenceLifetime, activePreference: runtime.activePreference
+        ))
         self._herdSharing = State(initialValue: HerdSharingController(assembly: runtime.persistenceLifetime))
         self._herdAuthorization = State(initialValue: SelectedHerdAuthorizationController(
             assembly: runtime.persistenceLifetime, dataAccessMode: runtime.dataAccessMode
@@ -672,6 +744,7 @@ enum AppNavigationSceneStorageAccess {
 
 private struct RootAppView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.restartStorage) private var restartStorage
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @Environment(HerdDirectoryController.self) private var herdDirectory
 
@@ -716,6 +789,13 @@ private struct RootAppView: View {
             }
         }
             .environment(navigation)
+            .environment(\.restartStorage, restartStorage.map { restart in
+                { @MainActor @Sendable in
+                    navigation.dismissSheet()
+                    navigationRestorationPayload = ""
+                    restart()
+                }
+            })
             .task(id: scenePhase == .active && navigation.presentedSheet != .settings) {
                 guard scenePhase == .active, navigation.presentedSheet != .settings,
                       !dataAccessMode.isRecoveryMode else { return }
