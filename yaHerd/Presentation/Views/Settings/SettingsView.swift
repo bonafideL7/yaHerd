@@ -108,12 +108,16 @@ struct SettingsView: View {
 
 private struct StorageActivityLink: View {
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(ApplicationSettings.self) private var applicationSettings
     @Environment(\.appDataAccessMode) private var dataAccessMode
 
     private var subtitle: String {
         if dataAccessMode.isRecoveryMode { return "Read-only recovery" }
-        guard let snapshot = storageActivity?.snapshot else { return "Storage information unavailable" }
-        return snapshot.cloud?.activityDescription ?? "Local storage only"
+        guard let storageActivity else { return "Storage information unavailable" }
+        if storageActivity.activePreference != applicationSettings.iCloudStoragePreference {
+            return "Change saved — restart required"
+        }
+        return storageActivity.snapshot.cloud?.activityDescription ?? "Local storage only"
     }
 
     var body: some View {
@@ -134,13 +138,19 @@ private struct StorageActivityView: View {
     @Environment(ApplicationSettings.self) private var applicationSettings
     @State private var showsEnableICloud = false
     @State private var showsDisableICloud = false
-    @State private var draftPreference: ICloudStoragePreference?
+    @State private var showsRestartNotice = false
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.restartStorage) private var restartStorage
     @Environment(\.appDataAccessMode) private var dataAccessMode
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
     @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
 
     private var preference: ICloudStoragePreference {
-        draftPreference ?? applicationSettings.iCloudStoragePreference
+        applicationSettings.iCloudStoragePreference
+    }
+    private var restartRequired: Bool {
+        !dataAccessMode.isRecoveryMode &&
+            storageActivity.map { $0.activePreference != preference } == true
     }
     private var isMirroring: Bool {
         let mode = AppLaunchDiagnostics.snapshot().actualStorageMode
@@ -160,29 +170,46 @@ private struct StorageActivityView: View {
             }
         }
         .navigationTitle("Storage & iCloud")
+        .navigationBarBackButtonHidden(restartRequired)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                ToolbarDoneButton(accessibilityLabel: "Save and Close Settings") {
-                    if let draftPreference {
-                        applicationSettings.iCloudStoragePreference = draftPreference
+            if restartRequired {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Back", systemImage: "chevron.left") {
+                        showsRestartNotice = true
                     }
-                    navigation.dismissSheet()
+                    .labelStyle(.iconOnly)
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                ToolbarDoneButton(accessibilityLabel: restartRequired ? "Restart yaHerd" : "Close Settings") {
+                    if restartRequired, let restartStorage {
+                        restartStorage()
+                    } else if restartRequired {
+                        showsRestartNotice = true
+                    } else {
+                        navigation.dismissSheet()
+                    }
                 }
             }
         }
+        .alert("Restart Required", isPresented: $showsRestartNotice) {
+            Button("OK") { dismiss() }
+        } message: {
+            Text("Your synchronization setting is saved. It will not take effect until yaHerd is restarted.")
+        }
         .confirmationDialog("Enable iCloud", isPresented: $showsEnableICloud, titleVisibility: .visible) {
             Button("Sync This Device’s Herds") {
-                draftPreference = .syncLocalData
+                applicationSettings.iCloudStoragePreference = .syncLocalData
             }
             Button("Connect to Existing iCloud Herds") {
-                draftPreference = .connectToExisting
+                applicationSettings.iCloudStoragePreference = .connectToExisting
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Sync this device’s Herds to upload your local records after account confirmation. Connect to existing iCloud Herds to use the cloud records instead. Your local database is retained separately, not uploaded or merged.")
+            Text("Sync This Device’s Herds: Upload this device’s Herds and download existing iCloud Herds. Independently created Herds remain separate.\n\nConnect to Existing iCloud Herds: Download the existing iCloud Herds. This device’s local records are kept separately and are not uploaded or merged.")
         }
         .confirmationDialog("Turn Off iCloud Sync?", isPresented: $showsDisableICloud, titleVisibility: .visible) {
-            Button("Turn Off Sync") { draftPreference = preference.paused }
+            Button("Turn Off Sync") { applicationSettings.iCloudStoragePreference = preference.paused }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("On the next launch, owned records remain on this device. Shared Herds from other owners will not be available. Verify recent changes on another device first; local changes may not have reached iCloud. The original Apple Account is still required to protect previously synchronized records. Turning sync back on resumes the same stores.")
@@ -196,23 +223,21 @@ private struct StorageActivityView: View {
                 set: { enabled in
                     if enabled {
                         if preference.isPaused {
-                            draftPreference = preference.resumed
+                            applicationSettings.iCloudStoragePreference = preference.resumed
                         } else {
                             showsEnableICloud = true
                         }
                     } else if isMirroring {
                         showsDisableICloud = true
                     } else {
-                        draftPreference = isPaused ? preference.paused : .localOnly
+                        applicationSettings.iCloudStoragePreference = isPaused ? preference.paused : .localOnly
                     }
                 }
             ))
             .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild)
             LabeledContent("Current synchronization", value: isMirroring ? "On" : "Off")
-            if preference.isEnabled != isMirroring {
-                Text(draftPreference == nil
-                     ? "Close and reopen yaHerd to apply your saved synchronization setting."
-                     : "Tap the checkmark to save your choice. Close and reopen yaHerd to apply it.")
+            if restartRequired {
+                Text("Your change is saved. Tap the checkmark to restart yaHerd and apply it. If you go back, the change will take effect the next time you restart the app.")
                     .foregroundStyle(.secondary)
             }
         } header: {
@@ -223,7 +248,7 @@ private struct StorageActivityView: View {
             } else if isPaused {
                 Text("Owned records remain protected by their original account. Sync is off; shared Herds are not loaded.")
             } else {
-                Text("iCloud is optional. Changes take effect on the next app launch.")
+                Text("iCloud is optional. Synchronization changes are saved immediately and take effect after restart.")
             }
         }
     }

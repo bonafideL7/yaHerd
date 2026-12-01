@@ -560,6 +560,15 @@ final class CoreDataPersistentContainer {
     private let pausedAccountResults: HerdImportResults?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
+    private var reloadCompletion: AsyncStream<Bool>.Continuation?
+
+    /// A replacement runtime may open stores only after this owner has been
+    /// released by its factory, all feature dependencies and pending operations.
+    func prepareForRuntimeReload() -> AsyncStream<Bool> {
+        let pair = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        reloadCompletion = pair.continuation
+        return pair.stream
+    }
 
     var cloudStoreActivity: [String: CloudStoreActivity] {
         let identifiers = container.persistentStoreCoordinator.persistentStores.compactMap { store -> String? in
@@ -625,6 +634,16 @@ final class CoreDataPersistentContainer {
         }
         if let cloudKitEventObserver {
             NotificationCenter.default.removeObserver(cloudKitEventObserver)
+        }
+        if let reloadCompletion {
+            do {
+                try Self.detachStores(from: container)
+                reloadCompletion.yield(true)
+            } catch {
+                ReliabilityLog.persistenceSaveFailure("runtime-store-detach", error: error)
+                reloadCompletion.yield(false)
+            }
+            reloadCompletion.finish()
         }
     }
 
@@ -2032,6 +2051,12 @@ final class HerdInvitationInbox: ObservableObject {
     func install(_ handler: @escaping @MainActor (HerdInvitation) async throws -> Void) {
         self.handler = handler
         drain()
+    }
+
+    /// Release the runtime captured by the handler. An active acceptance
+    /// keeps its own lifetime until it returns; new invitations stay queued.
+    func suspendForStorageReload() {
+        handler = nil
     }
 
     func reconcileImported(_ identities: Set<String>) {

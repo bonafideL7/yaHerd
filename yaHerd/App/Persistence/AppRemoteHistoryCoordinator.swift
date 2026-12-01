@@ -48,5 +48,10 @@ final class AppRemoteHistoryCoordinator {
 
     deinit { task.cancel() }
 
+    func stop() {
+        task.cancel()
+        wakeups.finish()
+    }
+
     func requestProcessing() { wakeups.requestProcessing() }
 }
