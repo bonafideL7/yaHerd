@@ -194,7 +194,7 @@ private struct StorageActivityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Sync This Device’s Herds: Upload this device’s Herds and download existing iCloud Herds. Independently created Herds remain separate.\n\nConnect to Existing iCloud Herds: Download the existing iCloud Herds. This device’s local records are kept separately and are not uploaded or merged.")
+            Text("Sync This Device’s Herds: Authorize yaHerd to upload your local Herds to the Apple Account signed in to iCloud and download its existing Herds. Choose this only for your own local data. Independently created Herds remain separate.\n\nConnect to Existing iCloud Herds: Download the existing iCloud Herds. This device’s local records are kept separately and are not uploaded or merged.")
         }
         .confirmationDialog("Turn Off iCloud Sync?", isPresented: $showsDisableICloud, titleVisibility: .visible) {
             Button("Turn Off Sync") { applicationSettings.iCloudStoragePreference = preference.paused }

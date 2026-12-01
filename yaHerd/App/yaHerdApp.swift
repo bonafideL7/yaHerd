@@ -60,7 +60,7 @@ struct yaHerdApp: App {
                             applicationSettings.iCloudStoragePreference = .localOnly
                             retryStartup()
                         } : nil,
-                        retry: { retryStartup(allowLocalAdoption: $0) }
+                        retry: { retryStartup() }
                     )
 
                 case .developmentMirroringBlocked(let message, let storeURL):
@@ -91,7 +91,7 @@ struct yaHerdApp: App {
             .task {
                 guard !bootstrapStarted else { return }
                 bootstrapStarted = true
-                await openApplication(allowLocalAdoption: false)
+                await openApplication()
             }
             .alert("Herd Invitation", isPresented: Binding(
                 get: { invitations.message != nil },
@@ -105,10 +105,10 @@ struct yaHerdApp: App {
     }
 
     @MainActor
-    private func retryStartup(allowLocalAdoption: Bool = false) {
+    private func retryStartup() {
         bootstrapState = .loading
         Task { @MainActor in
-            await openApplication(allowLocalAdoption: allowLocalAdoption)
+            await openApplication()
         }
     }
 
@@ -136,7 +136,7 @@ struct yaHerdApp: App {
                 return
             }
             await history?.waitForStop()
-            await openApplication(allowLocalAdoption: false)
+            await openApplication()
         }
     }
 
@@ -176,11 +176,10 @@ struct yaHerdApp: App {
     }
 
     @MainActor
-    private func openApplication(allowLocalAdoption: Bool) async {
+    private func openApplication() async {
         restoreBoundStoragePreferenceIfNeeded()
         bootstrapState = await Self.bootstrap(
-            iCloudPreference: applicationSettings.iCloudStoragePreference,
-            allowLocalAdoption: allowLocalAdoption
+            iCloudPreference: applicationSettings.iCloudStoragePreference
         )
         // Install acceptance only after both verified stores are available.
         if case .ready(let runtime) = bootstrapState,
@@ -198,8 +197,11 @@ struct yaHerdApp: App {
 
     @MainActor
     private static func bootstrap(
-        iCloudPreference: ICloudStoragePreference, allowLocalAdoption: Bool
+        iCloudPreference: ICloudStoragePreference
     ) async -> AppBootstrapState {
+        // The saved Settings choice is the authorization to adopt the original
+        // local-only store. Connecting to iCloud must never adopt a cache.
+        let allowLocalAdoption = iCloudPreference == .syncLocalData
         #if DEBUG
         // The Debug development configuration permits developer commands,
         // but normal mirroring still requires explicit device-local consent.
@@ -951,15 +953,14 @@ private struct AccountProtectionView: View {
     let error: CloudKitStoreAccessError
     let enableCloud: (() -> Void)?
     let cancelActivation: (() -> Void)?
-    let retry: (Bool) -> Void
-    @State private var confirmAdoption = false
+    let retry: () -> Void
     @State private var showDiagnostics = false
     @StateObject private var recovery: RecoveryModeController
 
     init(
         error: CloudKitStoreAccessError, storeURL: URL?,
         enableCloud: (() -> Void)?, cancelActivation: (() -> Void)?,
-        retry: @escaping (Bool) -> Void
+        retry: @escaping () -> Void
     ) {
         self.error = error
         self.enableCloud = enableCloud
@@ -978,20 +979,21 @@ private struct AccountProtectionView: View {
             ContentUnavailableView {
                 Label("Herd Storage Protected", systemImage: "lock.icloud")
             } description: {
-                Text(error.localizedDescription)
+                if error == .adoptionRequired {
+                    Text("yaHerd cannot connect to existing iCloud Herds because an unverified local iCloud cache already exists. Its files and your original local Herds have been left untouched. Return to local storage to continue without syncing.")
+                } else {
+                    Text(error.localizedDescription)
+                }
             } actions: {
                 if let enableCloud {
-                    Button("Enable iCloud for These Stores", action: enableCloud)
-                        .buttonStyle(.borderedProminent)
-                } else if error == .adoptionRequired {
-                    Button("Use My Local Herd Data") { confirmAdoption = true }
-                        .buttonStyle(.borderedProminent)
-                } else {
-                    Button("Try Again") { retry(false) }
-                        .buttonStyle(.borderedProminent)
+                    Button("Resume iCloud Sync", action: enableCloud)
+                        .buttonStyle(.bordered)
+                } else if error != .adoptionRequired {
+                    Button("Try Again", action: retry)
+                        .buttonStyle(.bordered)
                 }
                 if let cancelActivation {
-                    Button("Use Local Storage", action: cancelActivation)
+                    Button("Return to Local Storage", action: cancelActivation)
                         .buttonStyle(.bordered)
                 }
                 Button("Storage Diagnostics") {
@@ -1000,12 +1002,7 @@ private struct AccountProtectionView: View {
                 }
                 .buttonStyle(.bordered)
             }
-            .confirmationDialog("Synchronize existing local data?", isPresented: $confirmAdoption, titleVisibility: .visible) {
-                Button("Use Current Apple Account") { retry(true) }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Only continue for your own known local-only data. The stores will be bound to the current account. This does not adopt another account's mirrored caches.")
-            }
+            .tint(.primary)
             .sheet(isPresented: $showDiagnostics) {
                 NavigationStack {
                     RecoveryModeView(controller: recovery)
