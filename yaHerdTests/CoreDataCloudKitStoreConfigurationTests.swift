@@ -8,24 +8,24 @@ final class CoreDataCloudKitStoreConfigurationTests: XCTestCase {
     #if DEBUG
     func testDevelopmentICloudTransferDiagnosticsLabelsOperationsAndCompletion() {
         XCTAssertEqual(
-            CloudKitDevelopmentEventLog.operationName(for: .setup), "setup"
+            CloudKitTransferLog.operationName(for: .setup), "setup"
         )
         XCTAssertEqual(
-            CloudKitDevelopmentEventLog.operationName(for: .export), "upload"
+            CloudKitTransferLog.operationName(for: .export), "upload"
         )
         XCTAssertEqual(
-            CloudKitDevelopmentEventLog.operationName(for: .import), "download"
+            CloudKitTransferLog.operationName(for: .import), "download"
         )
         XCTAssertEqual(
-            CloudKitDevelopmentEventLog.status(endDate: nil, succeeded: false),
+            CloudKitTransferLog.status(endDate: nil, succeeded: false),
             "started"
         )
         XCTAssertEqual(
-            CloudKitDevelopmentEventLog.status(endDate: Date(), succeeded: true),
+            CloudKitTransferLog.status(endDate: Date(), succeeded: true),
             "succeeded"
         )
         XCTAssertEqual(
-            CloudKitDevelopmentEventLog.status(endDate: Date(), succeeded: false),
+            CloudKitTransferLog.status(endDate: Date(), succeeded: false),
             "failed"
         )
     }

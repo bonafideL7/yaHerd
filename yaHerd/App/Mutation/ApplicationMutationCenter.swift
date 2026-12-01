@@ -90,6 +90,9 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
             : reasons.reduce(into: Set<ApplicationFeatureArea>()) { areas, reason in
                 areas.formUnion(affectedAreas(for: reason))
             }
+        ReliabilityLog.persistence.debug(
+            "operation=remote-feature-refresh full_refresh=\(fullRefresh) affected_areas=\(areas.count)"
+        )
         publish(
             source: .remote(
                 storeID: storeID,
