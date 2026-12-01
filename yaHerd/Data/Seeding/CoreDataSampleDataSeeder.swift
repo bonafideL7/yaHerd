@@ -27,7 +27,7 @@ final class CoreDataSampleDataSeeder: SampleDataSeeding {
             throw HerdRepositoryError.missingHerd
         }
         try assembly.contextFactory.validateHerdAccess()
-        let context = assembly.contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
+        let context = try assembly.contextFactory.makeReadContext(expectedHerdRoot: selection.selectedRootIdentity)
         let lookup = assembly.lookup
         return try context.performAndWait {
             guard let herd = try lookup.herd(id: herdID, in: context) else {
