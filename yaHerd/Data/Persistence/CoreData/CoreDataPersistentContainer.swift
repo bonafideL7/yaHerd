@@ -99,6 +99,17 @@ enum CloudKitStoreAccountBinding {
         return Data(SHA256.hash(data: token))
     }
 
+    /// Local evidence is only sufficient for a previously verified binding.
+    /// It never establishes a new CloudKit identity or authorizes a remote operation.
+    static func matchesPreviouslyVerifiedLocalIdentity(at privateURL: URL) -> Bool {
+        guard let data = try? Data(contentsOf: bindingURL(for: privateURL)),
+              let binding = try? JSONDecoder().decode(Binding.self, from: data),
+              binding.accountDigest.count == 32,
+              (binding.environment ?? "Development") == environment,
+              let identity = localIdentityDigest() else { return false }
+        return binding.localIdentityDigest == identity
+    }
+
     private static func isTransientTransportFailure(_ error: Error) -> Bool {
         let failure = error as NSError
         guard failure.domain == CKError.errorDomain,
@@ -167,8 +178,11 @@ enum CloudKitStoreAccountBinding {
             if isTemporaryAccountFailure(error) {
                 throw CloudKitStoreAccessError.accountTemporarilyUnavailable
             }
-            guard allowOfflineFallback, isTransientTransportFailure(error) else {
+            guard isTransientTransportFailure(error) else {
                 throw CloudKitStoreAccessError.accountUnavailable
+            }
+            guard allowOfflineFallback else {
+                throw CloudKitStoreAccessError.accountTemporarilyUnavailable
             }
             // A transport failure is inconclusive. Try the user record ID
             // independently; CloudKit may still have it in its local cache.
@@ -192,6 +206,9 @@ enum CloudKitStoreAccountBinding {
                 // by CloudKit. Keep native offline caching and existing share
                 // authorization; no new store/account binding is created.
                 return
+            }
+            if isTransientTransportFailure(error) {
+                throw CloudKitStoreAccessError.accountTemporarilyUnavailable
             }
             throw CloudKitStoreAccessError.accountUnavailable
         }
@@ -363,6 +380,7 @@ struct CloudStorageActivity: Equatable, Sendable {
     let accessState: HerdImportState
     let owned: CloudStoreActivity?
     let shared: CloudStoreActivity?
+    var accountVerificationDeferred = false
 }
 
 struct StorageActivitySnapshot: Equatable, Sendable {
@@ -380,6 +398,8 @@ private final class HerdImportResults: Sendable {
         var exports: [String: Outcome] = [:]
         var accountChanged = false
         var accountCheckPending = false
+        var accountCheckAllowsLocalAccess = false
+        var accountVerificationDeferred = false
         var accountCheckGeneration: UInt64 = 0
         var accountMonitoringEnabled = false
         var accountMonitoringStopped = false
@@ -466,7 +486,7 @@ private final class HerdImportResults: Sendable {
             case CKError.Code.quotaExceeded.rawValue:
                 return .storageQuota
             case CKError.Code.serviceUnavailable.rawValue, CKError.Code.requestRateLimited.rawValue,
-                 CKError.Code.zoneBusy.rawValue:
+                 CKError.Code.zoneBusy.rawValue, CKError.Code.accountTemporarilyUnavailable.rawValue:
                 return .service
             default:
                 break
@@ -499,15 +519,25 @@ private final class HerdImportResults: Sendable {
         }
     }
 
-    /// A status notification is not proof that the account identity changed.
-    /// Gate application access immediately, then verify the existing binding.
-    func requestAccountCheck() -> UInt64? {
+    /// A notification alone is not proof of a different account. Keep local
+    /// access only when the original, previously verified device identity matches.
+    func requestAccountCheck(preserveLocalAccess: Bool, onlyIfDeferred: Bool = false) -> UInt64? {
         state.withLock {
             guard !$0.accountChanged, !$0.accountMonitoringStopped else { return nil }
+            if onlyIfDeferred {
+                guard $0.accountMonitoringEnabled, !$0.accountCheckPending,
+                      $0.accountVerificationDeferred else { return nil }
+            }
+            let wasBlocked = $0.accountCheckPending && !$0.accountCheckAllowsLocalAccess
             $0.accountCheckPending = true
+            $0.accountCheckAllowsLocalAccess = preserveLocalAccess && !wasBlocked
             $0.accountCheckGeneration &+= 1
             return $0.accountMonitoringEnabled ? $0.accountCheckGeneration : nil
         }
+    }
+
+    var accountVerificationDeferred: Bool {
+        state.withLock { $0.accountVerificationDeferred || $0.accountCheckPending }
     }
 
     var accountCheckGeneration: UInt64 {
@@ -517,22 +547,30 @@ private final class HerdImportResults: Sendable {
     /// Enable runtime monitoring only after one uninterrupted startup check.
     /// Notifications during startup invalidate the candidate, but cannot start
     /// a competing verification or cause a stale result to authorize a store.
-    func finishInitialAccountCheck(generation: UInt64) -> Bool {
+    func finishInitialAccountCheck(generation: UInt64, locallyVerified: Bool = false) -> Bool {
         state.withLock {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation else { return false }
             $0.accountCheckPending = false
+            $0.accountCheckAllowsLocalAccess = locallyVerified
+            $0.accountVerificationDeferred = locallyVerified
             $0.accountMonitoringEnabled = true
             return true
         }
     }
 
-    func completeAccountCheck(generation: UInt64, outcome: HerdImportState) -> Bool {
+    func completeAccountCheck(
+        generation: UInt64, outcome: HerdImportState, temporaryFailure: Bool,
+        matchingLocalIdentity: Bool
+    ) -> Bool {
         state.withLock {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation, $0.accountCheckPending else { return false }
             $0.accountChanged = outcome == .accountChanged
-            $0.accountCheckPending = outcome != .complete
+            let retainLocalAccess = temporaryFailure && matchingLocalIdentity && $0.accountCheckAllowsLocalAccess
+            $0.accountCheckPending = outcome != .complete && !retainLocalAccess
+            $0.accountCheckAllowsLocalAccess = retainLocalAccess
+            $0.accountVerificationDeferred = retainLocalAccess
             return true
         }
     }
@@ -544,7 +582,7 @@ private final class HerdImportResults: Sendable {
     func importState(for identifiers: [String?]) -> HerdImportState {
         state.withLock { state in
             if state.accountChanged { return .accountChanged }
-            if state.accountCheckPending { return .accountUnavailable }
+            if state.accountCheckPending && !state.accountCheckAllowsLocalAccess { return .accountUnavailable }
             if identifiers.compactMap({ $0 }).contains(where: {
                 state.authenticationOutcomes[$0]?.state == .accountUnavailable
             }) {
@@ -663,7 +701,8 @@ final class CoreDataPersistentContainer {
         return CloudStorageActivity(
             accessState: herdImportState,
             owned: activity(for: Self.storeFileName),
-            shared: activity(for: Self.sharedStoreFileName)
+            shared: activity(for: Self.sharedStoreFileName),
+            accountVerificationDeferred: importResults?.accountVerificationDeferred == true
         )
     }
 
@@ -1049,6 +1088,15 @@ final class CoreDataPersistentContainer {
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let generation = results.accountCheckGeneration
+            // Previously authorized stores open from local identity evidence.
+            // Do not put an account-status or user-record network call on startup.
+            if CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL) {
+                if results.finishInitialAccountCheck(generation: generation, locallyVerified: true) {
+                    ReliabilityLog.persistenceEvent("icloud-account-local-authorized")
+                    return
+                }
+                continue
+            }
             try await CloudKitStoreAccountBinding.verifyAndBind(
                 privateURL: privateURL, sharedURL: sharedURL,
                 allowLocalAdoption: attempt == 0 && allowLocalAdoption,
@@ -1079,6 +1127,7 @@ final class CoreDataPersistentContainer {
         historyWakeups: CoreDataHistoryWakeups?
     ) async {
         let outcome: HerdImportState
+        var temporaryFailure = false
         do {
             try await CloudKitStoreAccountBinding.verifyAndBind(
                 privateURL: privateURL,
@@ -1088,10 +1137,16 @@ final class CoreDataPersistentContainer {
             outcome = .complete
         } catch CloudKitStoreAccessError.differentAccount {
             outcome = .accountChanged
+        } catch CloudKitStoreAccessError.accountTemporarilyUnavailable {
+            outcome = .accountUnavailable
+            temporaryFailure = true
         } catch {
             outcome = .accountUnavailable
         }
-        guard results.completeAccountCheck(generation: generation, outcome: outcome) else { return }
+        guard results.completeAccountCheck(
+            generation: generation, outcome: outcome, temporaryFailure: temporaryFailure,
+            matchingLocalIdentity: CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL)
+        ) else { return }
         switch outcome {
         case .complete:
             ReliabilityLog.persistenceEvent("icloud-account-reverified")
@@ -1106,18 +1161,37 @@ final class CoreDataPersistentContainer {
         publishAccountStatus(historyWakeups: historyWakeups)
     }
 
+    private static func scheduleAccountCheck(
+        privateURL: URL, results: HerdImportResults, historyWakeups: CoreDataHistoryWakeups?,
+        onlyIfDeferred: Bool = false
+    ) {
+        guard let generation = results.requestAccountCheck(
+            preserveLocalAccess: CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL),
+            onlyIfDeferred: onlyIfDeferred
+        ) else { return }
+        ReliabilityLog.persistenceEvent("icloud-account-verification-started")
+        publishAccountStatus(historyWakeups: historyWakeups)
+        Task { @concurrent in
+            await verifyAccountChange(privateURL: privateURL, results: results,
+                                      generation: generation, historyWakeups: historyWakeups)
+        }
+    }
+
+    /// Called after the UI is available, and on foreground return. Account
+    /// notifications also recheck, including while temporarily unavailable.
+    func reverifyDeferredAccount() {
+        guard !isRetiring, let storeURL,
+              let results = importResults ?? pausedAccountResults else { return }
+        Self.scheduleAccountCheck(privateURL: storeURL, results: results,
+                                  historyWakeups: historyWakeups, onlyIfDeferred: true)
+    }
+
     private static func observeAccountChanges(
         privateURL: URL, results: HerdImportResults,
         historyWakeups: CoreDataHistoryWakeups? = nil
     ) -> [any NSObjectProtocol] {
         let recheck: @Sendable (Notification) -> Void = { _ in
-            guard let generation = results.requestAccountCheck() else { return }
-            ReliabilityLog.persistenceEvent("icloud-account-verification-started")
-            publishAccountStatus(historyWakeups: historyWakeups)
-            Task { @concurrent in
-                await verifyAccountChange(privateURL: privateURL, results: results,
-                                          generation: generation, historyWakeups: historyWakeups)
-            }
+            scheduleAccountCheck(privateURL: privateURL, results: results, historyWakeups: historyWakeups)
         }
         let accountObserver = NotificationCenter.default.addObserver(
             forName: accountStatusChangedNotification, object: nil, queue: nil, using: recheck
@@ -1446,6 +1520,9 @@ final class CoreDataPersistentContainer {
         rootIdentity: URL,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) throws {
+        guard importResults?.accountVerificationDeferred != true else {
+            throw CoreDataHerdSharingError.sharingNetworkUnavailable
+        }
         // Create and use the context inside the persistence boundary. No
         // queue-confined managed objects are imported into the mutex region.
         guard !isRetiring, !herdImportState.blocksHerdAccess else {
@@ -1497,6 +1574,9 @@ final class CoreDataPersistentContainer {
             guard !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess else {
                 throw HerdRepositoryError.accountUnavailable
             }
+            guard !importResults.accountVerificationDeferred else {
+                throw CoreDataHerdSharingError.sharingNetworkUnavailable
+            }
             let expectedIDs = Set(objects.map(\.objectID))
             // A nil share creates a zone without invited participants.
             // The presentation adapter requires invitation-only permission before opening it.
@@ -1526,7 +1606,8 @@ final class CoreDataPersistentContainer {
         guard accessMode == .readWrite, importResults != nil,
               let mirrored = container as? NSPersistentCloudKitContainer,
               let privateURL = storeURL else { throw HerdInvitationError.unavailable }
-        guard !herdImportState.blocksHerdAccess else { throw HerdInvitationError.accountUnavailable }
+        guard !herdImportState.blocksHerdAccess,
+              importResults?.accountVerificationDeferred != true else { throw HerdInvitationError.accountUnavailable }
         let sharedURL = privateURL.deletingLastPathComponent().appendingPathComponent(Self.sharedStoreFileName)
         guard let description = mirrored.persistentStoreDescriptions.first(where: {
             $0.url == sharedURL && $0.cloudKitContainerOptions?.databaseScope == .shared &&
@@ -1604,6 +1685,9 @@ final class CoreDataPersistentContainer {
         rootIdentity: URL,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) throws {
+        guard importResults?.accountVerificationDeferred != true else {
+            throw CoreDataHerdSharingError.sharingNetworkUnavailable
+        }
         guard accessMode == .readWrite, importResults != nil,
               let mirrored = container as? NSPersistentCloudKitContainer,
               !herdImportState.blocksHerdAccess,
@@ -1653,6 +1737,9 @@ final class CoreDataPersistentContainer {
               let store = id.persistentStore else { throw HerdRepositoryError.missingHerd }
         let mirrored = try ownedSharingContainer(for: id)
         guard let importResults else { throw CoreDataHerdSharingError.notConfigured }
+        guard !importResults.accountVerificationDeferred else {
+            throw CoreDataHerdSharingError.sharingNetworkUnavailable
+        }
         guard let share = try mirrored.fetchShares(matching: [id])[id] else {
             if case .load = action {
                 // The cached absence of a share is conclusive only after the
@@ -1676,7 +1763,8 @@ final class CoreDataPersistentContainer {
         let cloud = CKContainer(identifier: Self.cloudKitContainerIdentifier)
         let database = cloud.privateCloudDatabase
         let isAuthorized: @Sendable () -> Bool = {
-            !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess &&
+            !importResults.accountVerificationDeferred &&
+                !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess &&
                 mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store })
         }
         let fail: @Sendable (Error) -> Void = { error in
