@@ -20,6 +20,10 @@ final class AppCurrentHerdSelection: CurrentHerdSelectionReading {
     var hasRememberedHerd: Bool {
         rememberedHerdID != nil
     }
+    var isRememberedSelection: Bool {
+        guard let activeHerd else { return false }
+        return rememberedAccessibleHerd(from: [activeHerd]) != nil
+    }
 
     private var rememberedHerdID: UUID? {
         UUID(uuidString: defaults?.string(forKey: preferenceKey) ?? "")

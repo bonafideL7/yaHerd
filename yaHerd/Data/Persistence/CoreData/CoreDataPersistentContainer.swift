@@ -23,6 +23,7 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
     case adoptionRequired
     case bindingUnavailable
     case mirroredStoreRequiresCloudKit
+    case storeRetirementFailed
 
     var errorDescription: String? {
         switch self {
@@ -42,6 +43,8 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
             "The local account binding could not be read or saved. Existing files have not been replaced."
         case .mirroredStoreRequiresCloudKit:
             "These files may contain iCloud data. Open them in the iCloud-enabled build using their original account. Local-only mode cannot safely expose them."
+        case .storeRetirementFailed:
+            "Storage could not be safely closed. Reopen yaHerd before attempting another storage connection. Existing records have not been replaced."
         }
     }
 }
@@ -1147,11 +1150,12 @@ final class CoreDataPersistentContainer {
             }
         } catch {
             // All load callbacks have finished. A partially opened topology
-            // must not remain attached while read-only recovery inspects disk.
+            // must be detached before another coordinator opens its files.
             do {
                 try detachStores(from: container)
             } catch {
                 ReliabilityLog.persistenceSaveFailure("partial-store-detach", error: error)
+                throw CloudKitStoreAccessError.storeRetirementFailed
             }
             throw error
         }
@@ -1198,7 +1202,8 @@ final class CoreDataPersistentContainer {
             do {
                 _ = try await CloudKitStoreAccountBinding.verifyAndBind(
                     privateURL: privateURL, sharedURL: sharedURL,
-                    allowLocalAdoption: attempt == 0 && allowLocalAdoption
+                    allowLocalAdoption: attempt == 0 && allowLocalAdoption && !requireRemoteAccountVerification,
+                    requiresExistingBinding: requireRemoteAccountVerification
                 )
             } catch CloudKitStoreAccessError.accountTemporarilyUnavailable
                 where results.accountCheckGeneration != generation {
