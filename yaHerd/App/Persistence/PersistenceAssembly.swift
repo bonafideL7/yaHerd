@@ -65,12 +65,15 @@ final class SelectedHerdAuthorizationController {
 /// substitute for a successfully opened account-bound database.
 struct StorageStartupStatus: Equatable {
     let attemptedPreference: ICloudStoragePreference
-    let title: String
-    let message: String
-    let isChecking: Bool
+    var title: String
+    var message: String
+    var isChecking: Bool
     let canCancelActivation: Bool
     let storeURL: URL?
     var showingLocalHerds = false
+    var ownedStoreOffline = false
+    var canResumeMirroring = false
+    var verifyOnAppearance = false
 }
 
 /// One observable application service supplies storage status to Settings and

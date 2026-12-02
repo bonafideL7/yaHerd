@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 @main
 struct yaHerdApp: App {
@@ -15,6 +16,7 @@ struct yaHerdApp: App {
     @State private var bootstrapStarted = false
     @State private var unopenedRuntime: AppRuntime?
     @State private var isOpeningStorage = false
+    @Environment(\.scenePhase) private var scenePhase
     private let applicationSettings: ApplicationSettings
 
     init() {
@@ -47,6 +49,11 @@ struct yaHerdApp: App {
                         restartStorage: { restartStorage() }
                     )
                     .id(runtime.id)
+                    .task(id: runtime.id) {
+                        if runtime.cloudStartupStatus?.verifyOnAppearance == true {
+                            await checkOwnedStoreConnection()
+                        }
+                    }
 
                 case .restarting:
                     ProgressView("Restarting yaHerd…")
@@ -110,6 +117,14 @@ struct yaHerdApp: App {
                 if case .accountProtectionBlocked(let error, _) = bootstrapState,
                    error == .accountTemporarilyUnavailable || error == .accountUnavailable || error == .differentAccount {
                     retryStartup()
+                } else if case .ready(let runtime) = bootstrapState,
+                          runtime.cloudStartupStatus?.ownedStoreOffline == true {
+                    Task { @MainActor in await checkOwnedStoreConnection() }
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    Task { @MainActor in await checkOwnedStoreConnection() }
                 }
             }
             .alert("Herd Invitation", isPresented: Binding(
@@ -164,6 +179,39 @@ struct yaHerdApp: App {
         }
     }
 
+    /// Check remote authorization while the original owned store is open.
+    /// A failed check changes status only; it never retires local storage.
+    @MainActor
+    private func checkOwnedStoreConnection() async {
+        guard !isOpeningStorage, case .ready(var runtime) = bootstrapState,
+              var status = runtime.cloudStartupStatus, status.ownedStoreOffline,
+              !status.isChecking, let url = status.storeURL,
+              status.attemptedPreference == applicationSettings.iCloudStoragePreference,
+              status.attemptedPreference.isEnabled else { return }
+        status.isChecking = true
+        status.canResumeMirroring = false
+        status.verifyOnAppearance = false
+        status.title = "Checking iCloud"
+        status.message = "Your owned Herds remain available while yaHerd checks synchronization access."
+        runtime.cloudStartupStatus = status
+        bootstrapState = .ready(runtime)
+        do {
+            try await CloudKitStoreAccountBinding.verifyExistingAccountForMirroring(at: url)
+            status.canResumeMirroring = true
+            status.title = "iCloud ready"
+            status.message = "Your owned Herds are saved locally. Synchronization can resume when it is safe to reopen storage."
+        } catch {
+            status.title = (error as? CloudKitStoreAccessError) == .differentAccount
+                ? "Original iCloud account required for sync" : "iCloud synchronization waiting"
+            status.message = "Your owned Herds remain available and changes are saved on this device. Shared Herds and synchronization require the original verified account."
+            ReliabilityLog.persistenceFailure("icloud-offline-preflight", error: error)
+        }
+        status.isChecking = false
+        guard case .ready(var current) = bootstrapState, current.id == runtime.id else { return }
+        current.cloudStartupStatus = status
+        bootstrapState = .ready(current)
+    }
+
     /// iOS cannot relaunch the process. Rebuild the entire application runtime
     /// after the old stack stops accepting work and detaches its stores.
     @MainActor
@@ -179,7 +227,15 @@ struct yaHerdApp: App {
               !runtime.dataAccessMode.isRecoveryMode,
               let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
               runtime.activePreference != applicationSettings.iCloudStoragePreference ||
-                  runtime.cloudStartupStatus != nil || persistence.herdImportState == .accountChanged else { return }
+                  runtime.cloudStartupStatus != nil || persistence.herdImportState.blocksHerdAccess else { return }
+        let preference = applicationSettings.iCloudStoragePreference
+        let resumeMirroring = runtime.cloudStartupStatus?.ownedStoreOffline == true &&
+            runtime.cloudStartupStatus?.attemptedPreference == preference && preference.isEnabled
+        if resumeMirroring && runtime.cloudStartupStatus?.canResumeMirroring != true {
+            Task { @MainActor in await checkOwnedStoreConnection() }
+            return
+        }
+        let forceOwnedOffline = preference.isEnabled && persistence.herdImportState.blocksHerdAccess
         persistence.beginRuntimeReload()
         invitations.suspendForStorageReload()
         let history = runtime.remoteHistory
@@ -196,7 +252,10 @@ struct yaHerdApp: App {
                 return
             }
             await history?.waitForStop()
-            await openApplication()
+            await openApplication(
+                resumeMirroring: resumeMirroring,
+                forceOwnedOffline: forceOwnedOffline
+            )
         }
     }
 
@@ -236,7 +295,9 @@ struct yaHerdApp: App {
     }
 
     @MainActor
-    private func openApplication() async {
+    private func openApplication(
+        resumeMirroring: Bool = false, forceOwnedOffline: Bool = false
+    ) async {
         guard !isOpeningStorage else { return }
         isOpeningStorage = true
         defer { isOpeningStorage = false }
@@ -248,7 +309,10 @@ struct yaHerdApp: App {
             }
             if unopenedRuntime != nil { bootstrapState = .loading }
         }
-        let result = await Self.bootstrap(iCloudPreference: preference)
+        let result = await Self.bootstrap(
+            iCloudPreference: preference, resumeMirroring: resumeMirroring,
+            forceOwnedOffline: forceOwnedOffline
+        )
         switch result {
         case .accountProtectionBlocked(let error, let url):
             let status = startupStatus(for: error, storeURL: url)
@@ -333,9 +397,33 @@ struct yaHerdApp: App {
         )
     }
 
+    /// Open existing owned records, with the same SQLite identity and
+    /// history, but without attaching a mirroring delegate or shared store.
+    @MainActor
+    private static func openOwnedStoreOffline(
+        at storeURL: URL, preference: ICloudStoragePreference,
+        verifyOnAppearance: Bool
+    ) async throws -> AppRuntime {
+        let assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
+        let persistence = await resolveReadyHerd(using: assembly, rememberAutomaticChoice: false)
+        let status = StorageStartupStatus(
+            attemptedPreference: preference,
+            title: "Working offline",
+            message: "Owned Herds are saved on this device. Shared Herds and synchronization will resume after the original account is verified.",
+            isChecking: false, canCancelActivation: false, storeURL: storeURL,
+            showingLocalHerds: true, ownedStoreOffline: true,
+            verifyOnAppearance: verifyOnAppearance
+        )
+        return makeRuntime(
+            persistence: persistence, storageMode: .cloudKitPaused,
+            activePreference: preference.paused, cloudStartupStatus: status
+        )
+    }
+
     @MainActor
     private static func bootstrap(
-        iCloudPreference: ICloudStoragePreference
+        iCloudPreference: ICloudStoragePreference,
+        resumeMirroring: Bool, forceOwnedOffline: Bool
     ) async -> AppBootstrapState {
         // The saved Settings choice is the authorization to adopt the original
         // local-only store. Connecting to iCloud must never adopt a cache.
@@ -366,6 +454,13 @@ struct yaHerdApp: App {
             #else
             let isSchemaCommand = false
             #endif
+            if iCloudPreference.isEnabled && !isSchemaCommand && !resumeMirroring,
+               CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL),
+               forceOwnedOffline || !CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: storeURL) {
+                return .ready(try await openOwnedStoreOffline(
+                    at: storeURL, preference: iCloudPreference, verifyOnAppearance: true
+                ))
+            }
             if iCloudPreference.isPaused && !isSchemaCommand {
                 let assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
                 persistence = await resolveReadyHerd(using: assembly)
@@ -374,7 +469,8 @@ struct yaHerdApp: App {
                 #if YAHERD_ICLOUD_PRODUCTION
                 if iCloudPreference.isEnabled {
                     persistence = try await openMirroredStores(
-                        at: storeURL, allowLocalAdoption: allowLocalAdoption
+                        at: storeURL, allowLocalAdoption: allowLocalAdoption,
+                        requireRemoteAccountVerification: resumeMirroring
                     )
                     storageMode = .cloudKitProduction
                 } else {
@@ -432,7 +528,8 @@ struct yaHerdApp: App {
                     }
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
-                        requestedHerdID: selectedHerdID
+                        requestedHerdID: selectedHerdID,
+                        requireRemoteAccountVerification: resumeMirroring
                     )
                     storageMode = .cloudKitDevelopment
                 }
@@ -449,6 +546,18 @@ struct yaHerdApp: App {
                 activePreference: iCloudPreference
             ))
         } catch {
+            // If an attempted mirror could not be authorized, do not discard
+            // the owned local runtime. A corrupt or unbound cache is not adopted.
+            if iCloudPreference.isEnabled,
+               let url = attemptedStoreURL,
+               (error as? CloudKitStoreAccessError).map({
+                   $0 == .accountUnavailable || $0 == .accountTemporarilyUnavailable || $0 == .differentAccount
+               }) == true,
+               let offline = try? await openOwnedStoreOffline(
+                   at: url, preference: iCloudPreference, verifyOnAppearance: false
+               ) {
+                return .ready(offline)
+            }
             if let protectionError = error as? CloudKitStoreAccessError {
                 AppLaunchDiagnostics.record(actualStorageMode: .unavailable)
                 return .accountProtectionBlocked(protectionError, attemptedStoreURL)
@@ -517,21 +626,25 @@ struct yaHerdApp: App {
 
     @MainActor
     private static func openMirroredStores(
-        at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil
+        at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil,
+        requireRemoteAccountVerification: Bool = false
     ) async throws -> CoreDataAppPersistenceAssembly {
         let assembly = try await CoreDataPersistenceAssembly.loadCloudKit(
             storeURL: storeURL, mirroringEnabled: true,
-            allowLocalAdoption: allowLocalAdoption
+            allowLocalAdoption: allowLocalAdoption,
+            requireRemoteAccountVerification: requireRemoteAccountVerification
         )
         return await resolveReadyHerd(using: assembly, requestedHerdID: requestedHerdID)
     }
 
     @MainActor
     private static func resolveReadyHerd(
-        using assembly: CoreDataPersistenceAssembly, requestedHerdID: UUID? = nil
+        using assembly: CoreDataPersistenceAssembly, requestedHerdID: UUID? = nil,
+        rememberAutomaticChoice: Bool = true
     ) async -> CoreDataAppPersistenceAssembly {
         let candidate = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
-            using: assembly, requestedHerdID: requestedHerdID
+            using: assembly, requestedHerdID: requestedHerdID,
+            rememberAutomaticChoice: rememberAutomaticChoice
         )
         // Previously mirrored stores must withhold incomplete graphs from feature views.
         if candidate.currentHerdSelection.currentHerdID != nil {
@@ -744,8 +857,8 @@ private struct RunningAppView: View {
                 herdAuthorization.refresh()
                 reconcileInvitations()
             }
-            .onChange(of: herdDirectory.inventoryState, initial: true) { _, state in
-                if state == .accountChanged { restartStorage() }
+            .onChange(of: storageActivity.snapshot.cloud?.requiresOwnedStoreFallback, initial: true) { _, required in
+                if required == true { restartStorage() }
             }
             .onChange(of: storageActivity.snapshot.cloud?.accessState) { _, state in
                 herdAuthorization.refresh()
@@ -912,7 +1025,18 @@ private struct RootAppView: View {
     // An independent local fallback must not overwrite the cloud Herd's
     // remembered navigation. Its current session still navigates normally.
     private var preservesCloudNavigation: Bool {
-        storageActivity.startupStatus?.attemptedPreference.usesSeparateStore == true
+        storageActivity.startupStatus?.attemptedPreference.usesSeparateStore == true &&
+            storageActivity.startupStatus?.ownedStoreOffline != true
+    }
+
+    // Reattachment retires the current coordinator, so never perform it while
+    // an editor, workflow, Settings sheet or another window may be active.
+    private var canAutomaticallyResumeMirroring: Bool {
+        storageActivity.startupStatus?.canResumeMirroring == true &&
+            scenePhase == .active && navigation.selectedTab == .home &&
+            navigation.presentedSheet == nil && navigation.fullScreenWorkflow == nil &&
+            (hasRestoredNavigation || herdSelection.currentHerdID == nil) &&
+            UIApplication.shared.connectedScenes.count <= 1
     }
 
     init(
@@ -946,6 +1070,9 @@ private struct RootAppView: View {
             }
         }
             .environment(navigation)
+            .task(id: canAutomaticallyResumeMirroring) {
+                if canAutomaticallyResumeMirroring { restartStorage() }
+            }
             .onChange(of: storageActivity.restartRequested) { _, requested in
                 guard requested else { return }
                 navigation.resetForHerdChange(
