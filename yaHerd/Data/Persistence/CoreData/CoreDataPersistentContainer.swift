@@ -26,7 +26,7 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .accountUnavailable:
-            "The current iCloud account could not be verified. Check iCloud access and try again. Existing store files have not been replaced."
+            "yaHerd could not verify your iCloud account. Check that you are signed in to the original Apple Account in Settings and have an internet connection, then tap Try Again. Your existing records have not been replaced."
         case .differentAccount:
             "These local stores belong to another Apple Account. Return to the original account to open them. yaHerd will not reassign, delete or upload them to a different account."
         case .differentEnvironment:
@@ -142,10 +142,13 @@ enum CloudKitStoreAccountBinding {
         // unavailability, unknown errors, or an absent/mismatched local token.
         // Native mirroring still performs its own account/record authorization.
         do {
-            guard try await cloud.accountStatus() == .available else {
+            let status = try await cloud.accountStatus()
+            ReliabilityLog.persistenceEvent("icloud-account-status", detail: String(describing: status))
+            guard status == .available else {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
         } catch {
+            ReliabilityLog.persistenceFailure("icloud-account-status", error: error)
             guard allowOfflineFallback, isTransientTransportFailure(error) else {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
@@ -159,6 +162,7 @@ enum CloudKitStoreAccountBinding {
             digest = Data(SHA256.hash(data: Data(user.recordName.utf8)))
         } catch {
             try Task.checkCancellation()
+            ReliabilityLog.persistenceFailure("icloud-account-identity", error: error)
             if allowOfflineFallback, isTransientTransportFailure(error),
                let existing, let localIdentity,
                existing.localIdentityDigest == localIdentity,
@@ -175,6 +179,7 @@ enum CloudKitStoreAccountBinding {
         // An account transition during the asynchronous CloudKit identity
         // lookup must not authorize a cached store, even before notifications arrive.
         guard localIdentityDigest() == localIdentity else {
+            ReliabilityLog.persistenceEvent("icloud-account-verification-invalidated", detail: "local identity changed during verification")
             throw CloudKitStoreAccessError.accountUnavailable
         }
         if let existing {
@@ -484,12 +489,20 @@ private final class HerdImportResults: Sendable {
         }
     }
 
-    /// Notifications received during initial binding are checked before load.
-    func enableAccountMonitoring() -> UInt64? {
+    var accountCheckGeneration: UInt64 {
+        state.withLock { $0.accountCheckGeneration }
+    }
+
+    /// Enable runtime monitoring only after one uninterrupted startup check.
+    /// Notifications during startup invalidate the candidate, but cannot start
+    /// a competing verification or cause a stale result to authorize a store.
+    func finishInitialAccountCheck(generation: UInt64) -> Bool {
         state.withLock {
-            guard !$0.accountMonitoringStopped else { return nil }
+            guard !$0.accountMonitoringStopped, !$0.accountChanged,
+                  $0.accountCheckGeneration == generation else { return false }
+            $0.accountCheckPending = false
             $0.accountMonitoringEnabled = true
-            return $0.accountCheckPending ? $0.accountCheckGeneration : nil
+            return true
         }
     }
 
@@ -937,15 +950,10 @@ final class CoreDataPersistentContainer {
 
         do {
             if let importResults {
-                try await CloudKitStoreAccountBinding.verifyAndBind(
-                    privateURL: privateURL, sharedURL: sharedURL,
+                try await verifyAccountBeforeAttachment(
+                    privateURL: privateURL, sharedURL: sharedURL, results: importResults,
                     allowLocalAdoption: allowLocalAdoption
                 )
-                if let generation = importResults.enableAccountMonitoring() {
-                    await verifyAccountChange(privateURL: privateURL, results: importResults,
-                                              generation: generation, historyWakeups: historyWakeups)
-                }
-                try validateAccountBeforeAttachment(importResults)
             }
             try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<Void, Error>) in
@@ -1009,12 +1017,30 @@ final class CoreDataPersistentContainer {
         )
     }
 
-    private static func validateAccountBeforeAttachment(_ results: HerdImportResults) throws {
-        switch results.importState(for: []) {
-        case .accountChanged: throw CloudKitStoreAccessError.differentAccount
-        case .accountUnavailable: throw CloudKitStoreAccessError.accountUnavailable
-        default: break
+    private static func verifyAccountBeforeAttachment(
+        privateURL: URL, sharedURL: URL, results: HerdImportResults,
+        allowLocalAdoption: Bool, requiresExistingBinding: Bool = false
+    ) async throws {
+        // A notification can arrive during the account lookup. Keep startup
+        // verification serial until a result covers the latest notification.
+        // Retry only superseded successful checks, not authentication denials.
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            let generation = results.accountCheckGeneration
+            try await CloudKitStoreAccountBinding.verifyAndBind(
+                privateURL: privateURL, sharedURL: sharedURL,
+                allowLocalAdoption: attempt == 0 && allowLocalAdoption,
+                requiresExistingBinding: requiresExistingBinding || attempt > 0,
+                allowOfflineFallback: attempt == 0 && generation == 0
+            )
+            if results.finishInitialAccountCheck(generation: generation) {
+                ReliabilityLog.persistenceEvent("icloud-account-verified")
+                return
+            }
+            ReliabilityLog.persistenceEvent("icloud-account-startup-recheck", detail: "account notification superseded verification")
         }
+        ReliabilityLog.persistenceEvent("icloud-account-verification-unavailable", detail: "account status did not stabilize during startup")
+        throw CloudKitStoreAccessError.accountUnavailable
     }
 
     private static func publishAccountStatus(historyWakeups: CoreDataHistoryWakeups?) {
@@ -1225,16 +1251,11 @@ final class CoreDataPersistentContainer {
                 guard let storeURL, FileManager.default.fileExists(atPath: storeURL.path) else {
                     throw CloudKitStoreAccessError.bindingUnavailable
                 }
-                try await CloudKitStoreAccountBinding.verifyAndBind(
+                try await verifyAccountBeforeAttachment(
                     privateURL: storeURL,
                     sharedURL: storeURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
-                    allowLocalAdoption: false, requiresExistingBinding: true
+                    results: pausedResults, allowLocalAdoption: false, requiresExistingBinding: true
                 )
-                if let generation = pausedResults.enableAccountMonitoring() {
-                    await verifyAccountChange(privateURL: storeURL, results: pausedResults,
-                                              generation: generation, historyWakeups: nil)
-                }
-                try validateAccountBeforeAttachment(pausedResults)
             }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 container.loadPersistentStores { _, error in
