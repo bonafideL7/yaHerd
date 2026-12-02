@@ -13,7 +13,7 @@ extension HomeView {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Setup Suggestions")
-                                .font(.title2.weight(.bold))
+                                .font(.headline.weight(.bold))
                                 .foregroundStyle(.primary)
 
                             Text(setupSuggestionsSummaryText)
@@ -30,7 +30,7 @@ extension HomeView {
                             .modifier(HomeGlassControlBackground(cornerRadius: 17, tint: .accentColor))
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+                    .padding(.vertical, 10)
                     .contentShape(RoundedRectangle(cornerRadius: HomeSuggestionLayout.sectionCornerRadius, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -40,11 +40,10 @@ extension HomeView {
 
                 if applicationSettings.isHomeSetupSuggestionsExpanded {
                     setupSuggestionsCarousel
-                        .padding(.top, 2)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
-            .padding(.bottom, applicationSettings.isHomeSetupSuggestionsExpanded ? 8 : 0)
+            .padding(.bottom, applicationSettings.isHomeSetupSuggestionsExpanded ? 12 : 0)
             .modifier(HomeGlassCardBackground(cornerRadius: HomeSuggestionLayout.sectionCornerRadius, tint: .accentColor))
             .clipShape(RoundedRectangle(cornerRadius: HomeSuggestionLayout.sectionCornerRadius, style: .continuous))
         }
@@ -58,17 +57,18 @@ extension HomeView {
 
     var setupSuggestionsPeekCarousel: some View {
         ScrollView(.horizontal) {
-            LazyHStack(alignment: .top, spacing: HomeSuggestionLayout.cardSpacing) {
+            HStack(alignment: .top, spacing: HomeSuggestionLayout.cardSpacing) {
                 ForEach(visibleSetupSuggestionIDs, id: \.self) { id in
                     setupSuggestionRow(for: id)
                 }
             }
+            .padding(.vertical, HomeSuggestionLayout.carouselVerticalPadding)
             .scrollTargetLayout()
         }
         .scrollIndicators(.hidden)
         .scrollTargetBehavior(.viewAligned)
         .contentMargins(.horizontal, HomeSuggestionLayout.carouselHorizontalPadding, for: .scrollContent)
-        .contentMargins(.vertical, HomeSuggestionLayout.carouselVerticalPadding, for: .scrollContent)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityHint(Text(visibleSetupSuggestionIDs.count > 1 ? "Swipe left or right for more setup suggestions." : ""))
     }
 
@@ -82,8 +82,8 @@ extension HomeView {
         switch id {
         case .addFirstPasture:
             HomeSuggestionButtonRow(
-                title: "Add your first pasture",
-                subtitle: "Pasture checks, stocking status, and rotation work need at least one pasture.",
+                title: "Add first pasture",
+                subtitle: "Set up pasture checks and rotation.",
                 systemImage: "leaf.fill",
                 tint: .green,
                 actionTitle: "Add",
@@ -92,8 +92,8 @@ extension HomeView {
             )
         case .addFirstAnimal:
             HomeSuggestionButtonRow(
-                title: "Add your first animal",
-                subtitle: "Create the first herd record so field checks and working sessions have something to use.",
+                title: "Add first animal",
+                subtitle: "Create a herd record for fieldwork.",
                 systemImage: "tag.fill",
                 tint: .blue,
                 actionTitle: "Add",
@@ -102,8 +102,8 @@ extension HomeView {
             )
         case .startFirstPastureCheck:
             HomeSuggestionButtonRow(
-                title: "Start your first pasture check",
-                subtitle: "Build check history for pasture rosters, missing animals, and field findings.",
+                title: "Start a pasture check",
+                subtitle: "Track rosters and missing animals.",
                 systemImage: "checklist",
                 tint: .purple,
                 actionTitle: "Start",
@@ -113,7 +113,7 @@ extension HomeView {
         case .createWorkingTreatmentTemplate:
             HomeSuggestionNavigationRow(
                 title: "Save common treatments",
-                subtitle: "Create reusable treatment sets you can apply during working sessions.",
+                subtitle: "Reuse treatment sets during working sessions.",
                 systemImage: "syringe.fill",
                 tint: .orange,
                 actionTitle: "Open",
@@ -122,8 +122,8 @@ extension HomeView {
             )
         case .enableDashboard:
             HomeSuggestionNavigationRow(
-                title: "Enable the Dashboard tab",
-                subtitle: "Turn on herd-level summaries when you want a status screen separate from Home.",
+                title: "Enable Dashboard",
+                subtitle: "View herd summaries in a dedicated tab.",
                 systemImage: "rectangle.3.group.fill",
                 tint: .blue,
                 actionTitle: "Open",
@@ -133,7 +133,7 @@ extension HomeView {
         case .customizeTagColors:
             HomeSuggestionNavigationRow(
                 title: "Customize tag colors",
-                subtitle: "Add ranch-specific colors or prefixes for faster field identification.",
+                subtitle: "Add colors or prefixes for field identification.",
                 systemImage: "tag.fill",
                 tint: .yellow,
                 actionTitle: "Open",
@@ -142,8 +142,8 @@ extension HomeView {
             )
         case .completePastureStockingData:
             HomeSuggestionButtonRow(
-                title: "Complete pasture stocking data",
-                subtitle: "Add acreage and target acres/head so capacity and rotation guidance is useful.",
+                title: "Complete stocking data",
+                subtitle: "Set acreage and target acres per head.",
                 systemImage: "ruler.fill",
                 tint: .brown,
                 actionTitle: "Open",
