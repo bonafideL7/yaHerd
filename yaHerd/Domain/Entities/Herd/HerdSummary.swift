@@ -80,17 +80,25 @@ struct AccessibleHerd: Identifiable, Equatable, Sendable {
     /// Local store-qualified identity of the actual root, not its application UUID.
     let rootIdentity: URL
     let sharingMetadata: HerdSharingMetadata
+    /// Counts of records currently downloaded for this exact Herd root.
+    /// Nil means the count could not be read, not that the Herd is empty.
+    let animalRecordCount: Int?
+    let pastureCount: Int?
 
     init(
         summary: HerdSummary,
         category: Category,
         rootIdentity: URL,
-        sharingMetadata: HerdSharingMetadata = .notConfigured
+        sharingMetadata: HerdSharingMetadata = .notConfigured,
+        animalRecordCount: Int? = nil,
+        pastureCount: Int? = nil
     ) {
         self.summary = summary
         self.category = category
         self.rootIdentity = rootIdentity
         self.sharingMetadata = sharingMetadata
+        self.animalRecordCount = animalRecordCount
+        self.pastureCount = pastureCount
     }
 
     var id: UUID { summary.id }

@@ -114,11 +114,22 @@ final class CoreDataHerdRepository: HerdRepository {
                             continue
                         }
                     }
+                    let summary = try root.toSummary()
+                    // Count only records in this root's own persistent store.
+                    // A failed count must not prevent opening an available Herd.
+                    let animals = NSFetchRequest<CDAnimal>(entityName: CDAnimal.coreDataEntityName)
+                    animals.affectedStores = [store]
+                    animals.predicate = NSPredicate(format: "herd == %@", root)
+                    let pastures = NSFetchRequest<CDPasture>(entityName: CDPasture.coreDataEntityName)
+                    pastures.affectedStores = [store]
+                    pastures.predicate = NSPredicate(format: "herd == %@", root)
                     available.append(AccessibleHerd(
-                        summary: try root.toSummary(),
+                        summary: summary,
                         category: category,
                         rootIdentity: root.objectID.uriRepresentation(),
-                        sharingMetadata: metadata
+                        sharingMetadata: metadata,
+                        animalRecordCount: try? context.count(for: animals),
+                        pastureCount: try? context.count(for: pastures)
                     ))
                 } catch let error as CoreDataHerdMappingError {
                     switch error {
