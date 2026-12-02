@@ -636,14 +636,14 @@ private final class HerdImportResults: Sendable {
     /// Enable runtime monitoring only after one uninterrupted startup check.
     /// Notifications during startup invalidate the candidate, but cannot start
     /// a competing verification or cause a stale result to authorize a store.
-    func finishInitialAccountCheck(generation: UInt64, locallyVerified: Bool = false) -> Bool {
+    func finishInitialAccountCheck(generation: UInt64) -> Bool {
         state.withLock {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation else { return false }
             $0.accountCheckPending = false
             $0.accountCheckRunning = false
-            $0.accountCheckAllowsLocalAccess = locallyVerified
-            $0.accountVerificationDeferred = locallyVerified
+            $0.accountCheckAllowsLocalAccess = false
+            $0.accountVerificationDeferred = false
             $0.accountMonitoringEnabled = true
             return true
         }
@@ -949,7 +949,7 @@ final class CoreDataPersistentContainer {
         storeURL: URL,
         mirroringEnabled: Bool,
         allowLocalAdoption: Bool = false,
-        requireRemoteAccountVerification: Bool = false
+        requiresExistingBinding: Bool = false
     ) async throws -> CoreDataPersistentContainer {
         let descriptions = cloudKitStoreDescriptions(privateStoreURL: storeURL)
         if !mirroringEnabled {
@@ -957,7 +957,7 @@ final class CoreDataPersistentContainer {
         }
         return try await loadCloudKit(
             storeDescriptions: descriptions, allowLocalAdoption: allowLocalAdoption,
-            requireRemoteAccountVerification: requireRemoteAccountVerification
+            requiresExistingBinding: requiresExistingBinding
         )
     }
 
@@ -966,7 +966,7 @@ final class CoreDataPersistentContainer {
     static func loadCloudKit(
         storeDescriptions: [NSPersistentStoreDescription],
         allowLocalAdoption: Bool = false,
-        requireRemoteAccountVerification: Bool = false
+        requiresExistingBinding: Bool = false
     ) async throws -> CoreDataPersistentContainer {
         guard storeDescriptions.count == 2 else {
             throw CoreDataPersistenceError.storeLoadFailed(
@@ -1113,7 +1113,7 @@ final class CoreDataPersistentContainer {
                 try await verifyAccountBeforeAttachment(
                     privateURL: privateURL, sharedURL: sharedURL, results: importResults,
                     allowLocalAdoption: allowLocalAdoption,
-                    requireRemoteAccountVerification: requireRemoteAccountVerification
+                    requiresExistingBinding: requiresExistingBinding
                 )
             }
             try await withCheckedThrowingContinuation {
@@ -1181,7 +1181,7 @@ final class CoreDataPersistentContainer {
 
     private static func verifyAccountBeforeAttachment(
         privateURL: URL, sharedURL: URL, results: HerdImportResults,
-        allowLocalAdoption: Bool, requireRemoteAccountVerification: Bool
+        allowLocalAdoption: Bool, requiresExistingBinding: Bool
     ) async throws {
         // A notification can arrive during the account lookup. Keep startup
         // verification serial until a result covers the latest notification.
@@ -1189,21 +1189,14 @@ final class CoreDataPersistentContainer {
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let generation = results.accountCheckGeneration
-            // Previously authorized stores open from local identity evidence.
-            // Do not put an account-status or user-record network call on startup.
-            if !requireRemoteAccountVerification,
-               CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL) {
-                if results.finishInitialAccountCheck(generation: generation, locallyVerified: true) {
-                    ReliabilityLog.persistenceEvent("icloud-account-local-authorized")
-                    return
-                }
-                continue
-            }
+            // A cached device token is only local evidence. It must not
+            // authorize attaching a native mirroring delegate. The app opens
+            // owned data independently and reaches this path to start sync.
             do {
                 _ = try await CloudKitStoreAccountBinding.verifyAndBind(
                     privateURL: privateURL, sharedURL: sharedURL,
-                    allowLocalAdoption: attempt == 0 && allowLocalAdoption && !requireRemoteAccountVerification,
-                    requiresExistingBinding: requireRemoteAccountVerification
+                    allowLocalAdoption: attempt == 0 && allowLocalAdoption && !requiresExistingBinding,
+                    requiresExistingBinding: requiresExistingBinding
                 )
             } catch CloudKitStoreAccessError.accountTemporarilyUnavailable
                 where results.accountCheckGeneration != generation {
