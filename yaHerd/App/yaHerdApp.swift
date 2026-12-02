@@ -321,7 +321,10 @@ struct yaHerdApp: App {
               let assembly = try? await CoreDataPersistenceAssembly.load(storeURL: original) else { return nil }
         // Keep the local dataset independent. Do not bootstrap a new Herd,
         // overwrite the requested iCloud route or expose an account-bound cache.
-        let persistence = CoreDataAppPersistenceAssembly.resolveHerdForChoice(using: assembly)
+        let persistence = CoreDataAppPersistenceAssembly.resolveHerdForChoice(
+            using: assembly,
+            selectionPreferences: status.attemptedPreference.usesSeparateStore ? nil : .standard
+        )
         var pending = status
         pending.showingLocalHerds = true
         return makeRuntime(
@@ -906,6 +909,12 @@ private struct RootAppView: View {
     @State private var deferredNavigationBaseline: AppNavigationSnapshot?
     @SceneStorage("navigation.restoration.v1") private var navigationRestorationPayload = ""
 
+    // An independent local fallback must not overwrite the cloud Herd's
+    // remembered navigation. Its current session still navigates normally.
+    private var preservesCloudNavigation: Bool {
+        storageActivity.startupStatus?.attemptedPreference.usesSeparateStore == true
+    }
+
     init(
         storageError: String?,
         dataAccessMode: AppDataAccessMode,
@@ -944,12 +953,14 @@ private struct RootAppView: View {
                     rootIdentity: herdSelection.selectedRootIdentity,
                     force: true
                 )
-                navigationRestorationPayload = ""
+                if !preservesCloudNavigation { navigationRestorationPayload = "" }
                 restartStorage()
             }
             .task(id: scenePhase == .active && navigation.presentedSheet != .settings &&
+                      storageActivity.startupStatus?.showingLocalHerds != false &&
                       herdDirectory.hasPendingStartupRestoration) {
                 guard scenePhase == .active, navigation.presentedSheet != .settings,
+                      storageActivity.startupStatus?.showingLocalHerds != false,
                       !dataAccessMode.isRecoveryMode, herdDirectory.hasPendingStartupRestoration else { return }
                 // Let an explicit Settings draft take precedence over automatic
                 // startup selection. Resume restoration when Settings closes.
@@ -988,7 +999,8 @@ private struct RootAppView: View {
                 hasRestoredNavigation = true
                 navigationRestorationDeferred = false
                 deferredNavigationBaseline = nil
-                if let payload = AppNavigationSceneStorageAccess.payload(
+                if !preservesCloudNavigation,
+                   let payload = AppNavigationSceneStorageAccess.payload(
                     for: navigation,
                     dataAccessMode: dataAccessMode
                 ) {
@@ -996,7 +1008,8 @@ private struct RootAppView: View {
                 }
             }
             .onChange(of: navigation.snapshot) { _, newSnapshot in
-                guard hasRestoredNavigation, !dataAccessMode.isRecoveryMode else { return }
+                guard hasRestoredNavigation, !dataAccessMode.isRecoveryMode,
+                      !preservesCloudNavigation else { return }
 
                 guard AppNavigationSceneStorageAccess.shouldPersistNavigation(
                     snapshot: newSnapshot,
@@ -1022,7 +1035,8 @@ private struct RootAppView: View {
                     return
                 }
                 navigation.revalidateIdentityBoundState(using: navigationRestorationValidator)
-                if let payload = AppNavigationSceneStorageAccess.payload(
+                if !preservesCloudNavigation,
+                   let payload = AppNavigationSceneStorageAccess.payload(
                     for: navigation,
                     dataAccessMode: dataAccessMode
                 ) {
@@ -1055,6 +1069,13 @@ private struct RootAppView: View {
 
     @MainActor
     private func restoreInitialNavigation(for selectedHerdID: UUID?) {
+        if preservesCloudNavigation {
+            navigation.resetForHerdChange(
+                to: selectedHerdID, rootIdentity: herdSelection.selectedRootIdentity, force: true
+            )
+            hasRestoredNavigation = true
+            return
+        }
         let outcome = AppNavigationSceneStorageAccess.restoreForSelectedHerd(
             navigation: navigation,
             selectedHerdID: selectedHerdID,
