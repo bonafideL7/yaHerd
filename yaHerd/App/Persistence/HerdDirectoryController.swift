@@ -38,7 +38,8 @@ final class HerdDirectoryController {
     @ObservationIgnored private let readImportState: @MainActor () -> HerdImportState
     @ObservationIgnored private var selectionGeneration: UInt64 = 0
     @ObservationIgnored private var isCreatingHerd = false
-    @ObservationIgnored private var initialRestorationPending: Bool
+    private var initialRestorationPending: Bool
+    @ObservationIgnored private var accountRecoverySelection: HerdSelectionSnapshot?
     @ObservationIgnored private var isRestoring = false
     private var hasIncompleteOwnedRoots = false
 
@@ -190,6 +191,7 @@ final class HerdDirectoryController {
     }
 
     func selectHerd(id: UUID) throws {
+        accountRecoverySelection = nil
         initialRestorationPending = false
         let accessible = try readAccessibleHerds()
         try selection.selectAccessibleHerd(id, from: accessible)
@@ -205,6 +207,7 @@ final class HerdDirectoryController {
         restoring: Bool = false
     ) async throws {
         if !restoring {
+            accountRecoverySelection = nil
             initialRestorationPending = false
             selectionGeneration &+= 1
         }
@@ -250,6 +253,7 @@ final class HerdDirectoryController {
             throw HerdDirectoryError.pendingHerdUnavailable
         }
         try selection.selectAccessibleHerd(id, from: current)
+        accountRecoverySelection = nil
         initialRestorationPending = false
         selectionGeneration &+= 1
         herds = current
@@ -277,9 +281,19 @@ final class HerdDirectoryController {
             default:
                 allowAutomaticChoice = false
             }
-            guard let herd = selection.startupCandidate(
-                from: accessible, allowAutomaticChoice: allowAutomaticChoice
-            ) else { return }
+            let candidate: AccessibleHerd?
+            if let suspended = accountRecoverySelection {
+                // Account recovery must never substitute a different root,
+                // including when only one other Herd remains accessible.
+                candidate = accessible.first {
+                    $0.id == suspended.id && $0.rootIdentity == suspended.rootIdentity
+                }
+            } else {
+                candidate = selection.startupCandidate(
+                    from: accessible, allowAutomaticChoice: allowAutomaticChoice
+                )
+            }
+            guard let herd = candidate else { return }
             try await selectHerdWhenReady(id: herd.id, expectedRoot: herd, restoring: true)
         } catch {
             // Keep the stores and preference intact; later inventory refreshes
@@ -290,6 +304,7 @@ final class HerdDirectoryController {
     @discardableResult
     func createOwnedHerd(named name: String) async throws -> HerdSummary {
         guard !isCreatingHerd else { throw HerdDirectoryError.creationInProgress }
+        accountRecoverySelection = nil
         initialRestorationPending = false
         selectionGeneration &+= 1
         isCreatingHerd = true
@@ -357,10 +372,11 @@ final class HerdDirectoryController {
                 let state = readImportState()
                 inventoryState = state == .accountChanged ? .accountChanged : .accountUnavailable
                 if state == .accountChanged {
+                    accountRecoverySelection = nil
                     initialRestorationPending = false
                 } else if selection.currentHerdID != nil {
-                    // Restore the same remembered root once account access is
-                    // verified again; do not create or substitute another Herd.
+                    // Restore the exact suspended root after reauthorization.
+                    accountRecoverySelection = selection.snapshot
                     initialRestorationPending = true
                 }
                 selection.deferCurrentHerdUntilImportReady()
