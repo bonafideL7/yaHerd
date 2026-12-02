@@ -129,7 +129,7 @@ private struct StorageActivityLink: View {
 
     private var subtitle: String {
         if status.requiresAttention { return status.title }
-        if storageActivity.map({ $0.activePreference != applicationSettings.iCloudStoragePreference }) == true {
+        if storageActivity?.requiresRestart(for: applicationSettings.iCloudStoragePreference) == true {
             return "Change saved — restart required"
         }
         if hasRecordIssues { return "Records need attention" }
@@ -264,7 +264,7 @@ private struct StorageActivityView: View {
                       storageActivity?.startupStatus?.isChecking == true)
             if restartRequired {
                 Label("Restart required", systemImage: "arrow.clockwise")
-                Text("Tap the checkmark to apply your saved setting. Until then, \(isMirroring ? "sync remains on" : "sync remains off"). If you go back, the change will apply the next time you restart yaHerd.")
+                Text("Tap the checkmark to apply your saved setting. If you go back, the change will apply the next time you restart yaHerd.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -1227,8 +1227,8 @@ struct HerdDirectoryView: View {
             Section {
                 DisclosureGroup {
                     if let cloud = storageActivity?.snapshot.cloud {
-                        if cloud.accessState.blocksHerdAccess {
-                            Text("Restore iCloud account access before opening an invitation.")
+                        if cloud.accessState.blocksHerdAccess || cloud.accountVerificationDeferred {
+                            Text("iCloud must be available before accepting an invitation. You can continue working in accessible Herds.")
                         } else {
                             Text("Ask the Herd owner to send you an invitation with editing access. Open the invitation link on this device and accept it using your Apple Account.")
                             Text("After acceptance, the shared Herd appears in this list when its local records are ready. You do not need to create a Herd to join one.")

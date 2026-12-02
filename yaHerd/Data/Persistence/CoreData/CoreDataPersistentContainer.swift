@@ -60,7 +60,7 @@ enum CloudKitStoreAccountBinding {
     }
 
     /// Indicates a previous binding attempt, not current account authorization.
-    /// Opening the stores still requires verifyAndBind to validate the binding.
+    /// Opening the stores still requires verification of the existing binding.
     static func hasAccountBinding(at privateURL: URL, fileManager: FileManager = .default) -> Bool {
         fileManager.fileExists(atPath: bindingURL(for: privateURL).path)
     }
@@ -131,7 +131,7 @@ enum CloudKitStoreAccountBinding {
     static func verifyAndBind(
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
         requiresExistingBinding: Bool = false,
-        allowOfflineFallback: Bool = true
+        updateLocalIdentity: Bool = true
     ) async throws {
         let url = bindingURL(for: privateURL)
         let existing: Binding?
@@ -158,13 +158,13 @@ enum CloudKitStoreAccountBinding {
 
         let cloud = CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
         let localIdentity = localIdentityDigest()
-        // Never fall back for sign-out, restricted access, temporary account
-        // unavailability, unknown errors, or an absent/mismatched local token.
-        // Native mirroring still performs its own account/record authorization.
+        // This path always establishes the exact CloudKit identity. The local
+        // authorization path is separate; a failed remote check never binds
+        // or silently treats the account as remotely verified.
         do {
             let status = try await cloud.accountStatus()
             ReliabilityLog.persistenceEvent("icloud-account-status", detail: String(describing: status))
-            if status == .temporarilyUnavailable {
+            if status == .temporarilyUnavailable || status == .couldNotDetermine {
                 throw CloudKitStoreAccessError.accountTemporarilyUnavailable
             }
             guard status == .available else {
@@ -178,14 +178,10 @@ enum CloudKitStoreAccountBinding {
             if isTemporaryAccountFailure(error) {
                 throw CloudKitStoreAccessError.accountTemporarilyUnavailable
             }
-            guard isTransientTransportFailure(error) else {
-                throw CloudKitStoreAccessError.accountUnavailable
-            }
-            guard allowOfflineFallback else {
+            if isTransientTransportFailure(error) {
                 throw CloudKitStoreAccessError.accountTemporarilyUnavailable
             }
-            // A transport failure is inconclusive. Try the user record ID
-            // independently; CloudKit may still have it in its local cache.
+            throw CloudKitStoreAccessError.accountUnavailable
         }
 
         let digest: Data
@@ -197,15 +193,6 @@ enum CloudKitStoreAccountBinding {
             ReliabilityLog.persistenceFailure("icloud-account-identity", error: error)
             if isTemporaryAccountFailure(error) {
                 throw CloudKitStoreAccessError.accountTemporarilyUnavailable
-            }
-            if allowOfflineFallback, isTransientTransportFailure(error),
-               let existing, let localIdentity,
-               existing.localIdentityDigest == localIdentity,
-               localIdentityDigest() == localIdentity {
-                // The same locally identified account was previously verified
-                // by CloudKit. Keep native offline caching and existing share
-                // authorization; no new store/account binding is created.
-                return
             }
             if isTransientTransportFailure(error) {
                 throw CloudKitStoreAccessError.accountTemporarilyUnavailable
@@ -226,7 +213,7 @@ enum CloudKitStoreAccountBinding {
             }
             // Refresh corroborating evidence only after exact CloudKit
             // identity verification, never during an offline fallback.
-            if allowOfflineFallback, existing.localIdentityDigest != localIdentity,
+            if updateLocalIdentity, existing.localIdentityDigest != localIdentity,
                let localIdentity, localIdentityDigest() == localIdentity {
                 do {
                     try JSONEncoder().encode(Binding(
@@ -243,7 +230,7 @@ enum CloudKitStoreAccountBinding {
         if hasStoreArtifacts(at: privateURL), !allowLocalAdoption {
             throw CloudKitStoreAccessError.adoptionRequired
         }
-        // The verified identity is unchanged; never bind on transport fallback.
+        // The verified identity is unchanged; only remote verification binds a store.
         do {
             try JSONEncoder().encode(Binding(
                 accountDigest: digest, localIdentityDigest: localIdentity,
@@ -398,6 +385,7 @@ private final class HerdImportResults: Sendable {
         var exports: [String: Outcome] = [:]
         var accountChanged = false
         var accountCheckPending = false
+        var accountCheckRunning = false
         var accountCheckAllowsLocalAccess = false
         var accountVerificationDeferred = false
         var accountCheckGeneration: UInt64 = 0
@@ -525,11 +513,12 @@ private final class HerdImportResults: Sendable {
         state.withLock {
             guard !$0.accountChanged, !$0.accountMonitoringStopped else { return nil }
             if onlyIfDeferred {
-                guard $0.accountMonitoringEnabled, !$0.accountCheckPending,
-                      $0.accountVerificationDeferred else { return nil }
+                guard $0.accountMonitoringEnabled, !$0.accountCheckRunning,
+                      $0.accountVerificationDeferred || $0.accountCheckPending else { return nil }
             }
             let wasBlocked = $0.accountCheckPending && !$0.accountCheckAllowsLocalAccess
             $0.accountCheckPending = true
+            $0.accountCheckRunning = $0.accountMonitoringEnabled
             $0.accountCheckAllowsLocalAccess = preserveLocalAccess && !wasBlocked
             $0.accountCheckGeneration &+= 1
             return $0.accountMonitoringEnabled ? $0.accountCheckGeneration : nil
@@ -552,6 +541,7 @@ private final class HerdImportResults: Sendable {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation else { return false }
             $0.accountCheckPending = false
+            $0.accountCheckRunning = false
             $0.accountCheckAllowsLocalAccess = locallyVerified
             $0.accountVerificationDeferred = locallyVerified
             $0.accountMonitoringEnabled = true
@@ -567,6 +557,7 @@ private final class HerdImportResults: Sendable {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation, $0.accountCheckPending else { return false }
             $0.accountChanged = outcome == .accountChanged
+            $0.accountCheckRunning = false
             let retainLocalAccess = temporaryFailure && matchingLocalIdentity && $0.accountCheckAllowsLocalAccess
             $0.accountCheckPending = outcome != .complete && !retainLocalAccess
             $0.accountCheckAllowsLocalAccess = retainLocalAccess
@@ -1084,7 +1075,7 @@ final class CoreDataPersistentContainer {
     ) async throws {
         // A notification can arrive during the account lookup. Keep startup
         // verification serial until a result covers the latest notification.
-        // Retry only superseded successful checks, not authentication denials.
+        // Retry superseded successful or temporary results, not authentication denials.
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let generation = results.accountCheckGeneration
@@ -1097,12 +1088,18 @@ final class CoreDataPersistentContainer {
                 }
                 continue
             }
-            try await CloudKitStoreAccountBinding.verifyAndBind(
-                privateURL: privateURL, sharedURL: sharedURL,
-                allowLocalAdoption: attempt == 0 && allowLocalAdoption,
-                requiresExistingBinding: requiresExistingBinding || attempt > 0,
-                allowOfflineFallback: attempt == 0 && generation == 0
-            )
+            do {
+                try await CloudKitStoreAccountBinding.verifyAndBind(
+                    privateURL: privateURL, sharedURL: sharedURL,
+                    allowLocalAdoption: attempt == 0 && allowLocalAdoption,
+                    requiresExistingBinding: requiresExistingBinding
+                )
+            } catch CloudKitStoreAccessError.accountTemporarilyUnavailable
+                where results.accountCheckGeneration != generation {
+                // A new status arrived during the failed lookup. Recheck
+                // the current account rather than losing its recovery event.
+                continue
+            }
             if results.finishInitialAccountCheck(generation: generation) {
                 ReliabilityLog.persistenceEvent("icloud-account-verified")
                 return
@@ -1132,7 +1129,7 @@ final class CoreDataPersistentContainer {
             try await CloudKitStoreAccountBinding.verifyAndBind(
                 privateURL: privateURL,
                 sharedURL: privateURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
-                allowLocalAdoption: false, requiresExistingBinding: true, allowOfflineFallback: false
+                allowLocalAdoption: false, requiresExistingBinding: true, updateLocalIdentity: false
             )
             outcome = .complete
         } catch CloudKitStoreAccessError.differentAccount {

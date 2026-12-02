@@ -71,7 +71,7 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         using assembly: CoreDataPersistenceAssembly,
         requestedHerdID: UUID? = nil,
         rememberRequestedHerd: Bool = false,
-        selectionPreferences: UserDefaults = .standard
+        selectionPreferences: UserDefaults? = .standard
     ) -> CoreDataAppPersistenceAssembly {
         let selection = AppCurrentHerdSelection(defaults: selectionPreferences)
         let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
