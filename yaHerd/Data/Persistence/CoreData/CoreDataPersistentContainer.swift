@@ -16,6 +16,7 @@ enum CoreDataStoreAccessMode: Equatable, Sendable {
 /// survives process termination and ordinary restoration of the app directory.
 enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
     case accountUnavailable
+    case accountTemporarilyUnavailable
     case differentAccount
     case differentEnvironment
     case unboundMirroredStore
@@ -27,6 +28,8 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
         switch self {
         case .accountUnavailable:
             "yaHerd could not verify your iCloud account. Check that you are signed in to the original Apple Account in Settings and have an internet connection, then tap Try Again. Your existing records have not been replaced."
+        case .accountTemporarilyUnavailable:
+            "Your iCloud account is temporarily unavailable. yaHerd will retry when iCloud reports a change in account status. Your existing records are preserved."
         case .differentAccount:
             "These local stores belong to another Apple Account. Return to the original account to open them. yaHerd will not reassign, delete or upload them to a different account."
         case .differentEnvironment:
@@ -108,6 +111,12 @@ enum CloudKitStoreAccountBinding {
         }
     }
 
+    private static func isTemporaryAccountFailure(_ error: Error) -> Bool {
+        let failure = error as NSError
+        return failure.domain == CKError.errorDomain &&
+            failure.code == CKError.Code.accountTemporarilyUnavailable.rawValue
+    }
+
     static func verifyAndBind(
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
         requiresExistingBinding: Bool = false,
@@ -144,11 +153,20 @@ enum CloudKitStoreAccountBinding {
         do {
             let status = try await cloud.accountStatus()
             ReliabilityLog.persistenceEvent("icloud-account-status", detail: String(describing: status))
+            if status == .temporarilyUnavailable {
+                throw CloudKitStoreAccessError.accountTemporarilyUnavailable
+            }
             guard status == .available else {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
+        } catch CloudKitStoreAccessError.accountTemporarilyUnavailable {
+            ReliabilityLog.persistenceEvent("icloud-account-temporarily-unavailable")
+            throw CloudKitStoreAccessError.accountTemporarilyUnavailable
         } catch {
             ReliabilityLog.persistenceFailure("icloud-account-status", error: error)
+            if isTemporaryAccountFailure(error) {
+                throw CloudKitStoreAccessError.accountTemporarilyUnavailable
+            }
             guard allowOfflineFallback, isTransientTransportFailure(error) else {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
@@ -163,6 +181,9 @@ enum CloudKitStoreAccountBinding {
         } catch {
             try Task.checkCancellation()
             ReliabilityLog.persistenceFailure("icloud-account-identity", error: error)
+            if isTemporaryAccountFailure(error) {
+                throw CloudKitStoreAccessError.accountTemporarilyUnavailable
+            }
             if allowOfflineFallback, isTransientTransportFailure(error),
                let existing, let localIdentity,
                existing.localIdentityDigest == localIdentity,

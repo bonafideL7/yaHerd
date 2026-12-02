@@ -5,6 +5,7 @@
 //  Created by mm on 11/28/25.
 //
 
+import CloudKit
 import SwiftUI
 
 @main
@@ -93,6 +94,11 @@ struct yaHerdApp: App {
                 bootstrapStarted = true
                 await openApplication()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)
+                .receive(on: DispatchQueue.main)) { _ in
+                guard case .accountProtectionBlocked(.accountTemporarilyUnavailable, _) = bootstrapState else { return }
+                retryStartup()
+            }
             .alert("Herd Invitation", isPresented: Binding(
                 get: { invitations.message != nil },
                 set: { if !$0 { invitations.message = nil } }
@@ -106,6 +112,10 @@ struct yaHerdApp: App {
 
     @MainActor
     private func retryStartup() {
+        switch bootstrapState {
+        case .accountProtectionBlocked, .developmentMirroringBlocked: break
+        default: return
+        }
         bootstrapState = .loading
         Task { @MainActor in
             await openApplication()
@@ -982,7 +992,11 @@ private struct AccountProtectionView: View {
     var body: some View {
         NavigationStack {
             ContentUnavailableView {
-                Label("Herd Storage Protected", systemImage: "lock.icloud")
+                if error == .accountTemporarilyUnavailable {
+                    Label("iCloud Temporarily Unavailable", systemImage: "icloud.slash")
+                } else {
+                    Label("Herd Storage Protected", systemImage: "lock.icloud")
+                }
             } description: {
                 if error == .adoptionRequired {
                     Text("yaHerd cannot connect to existing iCloud Herds because an unverified local iCloud cache already exists. Its files and your original local Herds have been left untouched. Return to local storage to continue without syncing.")
