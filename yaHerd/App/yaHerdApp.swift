@@ -458,11 +458,14 @@ struct yaHerdApp: App {
             #else
             let isSchemaCommand = false
             #endif
+            // Always open the existing owned store first. A matching
+            // cached identity does not authorize native mirroring startup.
             if iCloudPreference.isEnabled && !isSchemaCommand && !resumeMirroring,
                CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL),
-               forceOwnedOffline || !CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: storeURL) {
+               FileManager.default.fileExists(atPath: storeURL.path) {
                 return .ready(try await openOwnedStoreOffline(
-                    at: storeURL, preference: iCloudPreference, verifyOnAppearance: true
+                    at: storeURL, preference: iCloudPreference,
+                    verifyOnAppearance: !forceOwnedOffline
                 ))
             }
             if iCloudPreference.isPaused && !isSchemaCommand {
@@ -475,7 +478,7 @@ struct yaHerdApp: App {
                     attemptedMirroring = true
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
-                        requireRemoteAccountVerification: resumeMirroring
+                        requiresExistingBinding: resumeMirroring
                     )
                     storageMode = .cloudKitProduction
                 } else {
@@ -535,7 +538,7 @@ struct yaHerdApp: App {
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
                         requestedHerdID: selectedHerdID,
-                        requireRemoteAccountVerification: resumeMirroring
+                        requiresExistingBinding: resumeMirroring
                     )
                     storageMode = .cloudKitDevelopment
                 }
@@ -631,12 +634,12 @@ struct yaHerdApp: App {
     @MainActor
     private static func openMirroredStores(
         at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil,
-        requireRemoteAccountVerification: Bool = false
+        requiresExistingBinding: Bool = false
     ) async throws -> CoreDataAppPersistenceAssembly {
         let assembly = try await CoreDataPersistenceAssembly.loadCloudKit(
             storeURL: storeURL, mirroringEnabled: true,
             allowLocalAdoption: allowLocalAdoption,
-            requireRemoteAccountVerification: requireRemoteAccountVerification
+            requiresExistingBinding: requiresExistingBinding
         )
         return await resolveReadyHerd(using: assembly, requestedHerdID: requestedHerdID)
     }
