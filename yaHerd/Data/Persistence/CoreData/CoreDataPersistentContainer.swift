@@ -78,6 +78,9 @@ enum CloudKitStoreAccountBinding {
     private struct Binding: Codable {
         let accountDigest: Data
         let localIdentityDigest: Data?
+        // The opaque system identity is compared as an object, not as an
+        // assumed Data representation or a hash of an archive.
+        var localIdentityArchive: Data? = nil
         // Existing prelaunch bindings were created only in development.
         let environment: String?
     }
@@ -90,13 +93,41 @@ enum CloudKitStoreAccountBinding {
         #endif
     }
 
-    // This is only corroborating evidence about a previously verified
-    // device account, not a CloudKit login or permission check. Do not
-    // assume an opaque identity object has a stable serialized form.
+    // This is corroborating evidence for local access, not proof of a
+    // CloudKit login. Apple's opaque token supports object equality; the
+    // archived bytes themselves are not a stable identity.
+    private static func archiveLocalIdentity() -> Data? {
+        guard let token = FileManager.default.ubiquityIdentityToken else { return nil }
+        guard let archive = try? NSKeyedArchiver.archivedData(
+            withRootObject: token, requiringSecureCoding: true
+        ), matchesLocalIdentity(archive) else { return nil }
+        return archive
+    }
+
+    private static func matchesLocalIdentity(_ archive: Data) -> Bool {
+        guard let token = FileManager.default.ubiquityIdentityToken as? NSObject,
+              let previous = try? NSKeyedUnarchiver.unarchivedObject(
+                  ofClasses: [type(of: token), NSData.self, NSString.self, NSNumber.self,
+                              NSArray.self, NSDictionary.self, NSDate.self, NSUUID.self],
+                  from: archive
+              ) else { return false }
+        return token.isEqual(previous)
+    }
+
+    // Existing pre-release bindings may contain a digest of a Data token.
+    // Keep exact matching evidence, but never synthesize it from a nil token.
     private static func localIdentityDigest() -> Data? {
         guard let token = FileManager.default.ubiquityIdentityToken as? Data,
               !token.isEmpty else { return nil }
         return Data(SHA256.hash(data: token))
+    }
+
+    private static func matchesLocalIdentity(_ binding: Binding) -> Bool {
+        if let archive = binding.localIdentityArchive {
+            return matchesLocalIdentity(archive)
+        }
+        guard let identity = localIdentityDigest() else { return false }
+        return binding.localIdentityDigest == identity
     }
 
     /// Local evidence is only sufficient for a previously verified binding.
@@ -105,9 +136,8 @@ enum CloudKitStoreAccountBinding {
         guard let data = try? Data(contentsOf: bindingURL(for: privateURL)),
               let binding = try? JSONDecoder().decode(Binding.self, from: data),
               binding.accountDigest.count == 32,
-              (binding.environment ?? "Development") == environment,
-              let identity = localIdentityDigest() else { return false }
-        return binding.localIdentityDigest == identity
+              (binding.environment ?? "Development") == environment else { return false }
+        return matchesLocalIdentity(binding)
     }
 
     private static func isTransientTransportFailure(_ error: Error) -> Bool {
@@ -132,7 +162,7 @@ enum CloudKitStoreAccountBinding {
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
         requiresExistingBinding: Bool = false,
         updateLocalIdentity: Bool = true
-    ) async throws {
+    ) async throws -> Data? {
         let url = bindingURL(for: privateURL)
         let existing: Binding?
         if FileManager.default.fileExists(atPath: url.path) {
@@ -158,6 +188,7 @@ enum CloudKitStoreAccountBinding {
 
         let cloud = CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
         let localIdentity = localIdentityDigest()
+        let localIdentityArchive = archiveLocalIdentity()
         // This path always establishes the exact CloudKit identity. The local
         // authorization path is separate; a failed remote check never binds
         // or silently treats the account as remotely verified.
@@ -203,7 +234,8 @@ enum CloudKitStoreAccountBinding {
 
         // An account transition during the asynchronous CloudKit identity
         // lookup must not authorize a cached store, even before notifications arrive.
-        guard localIdentityDigest() == localIdentity else {
+        guard localIdentityDigest() == localIdentity,
+              localIdentityArchive.map({ matchesLocalIdentity($0) }) ?? (archiveLocalIdentity() == nil) else {
             ReliabilityLog.persistenceEvent("icloud-account-verification-invalidated", detail: "local identity changed during verification")
             throw CloudKitStoreAccessError.accountUnavailable
         }
@@ -213,18 +245,23 @@ enum CloudKitStoreAccountBinding {
             }
             // Refresh corroborating evidence only after exact CloudKit
             // identity verification, never during an offline fallback.
-            if updateLocalIdentity, existing.localIdentityDigest != localIdentity,
-               let localIdentity, localIdentityDigest() == localIdentity {
+            if !matchesLocalIdentity(existing),
+               localIdentityArchive != nil || localIdentity != nil {
                 do {
-                    try JSONEncoder().encode(Binding(
+                    let candidate = try JSONEncoder().encode(Binding(
                         accountDigest: digest, localIdentityDigest: localIdentity,
-                        environment: environment
-                    )).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                        localIdentityArchive: localIdentityArchive, environment: environment
+                    ))
+                    if updateLocalIdentity {
+                        try installVerifiedLocalEvidence(candidate, at: privateURL)
+                    } else {
+                        return candidate
+                    }
                 } catch {
                     throw CloudKitStoreAccessError.bindingUnavailable
                 }
             }
-            return
+            return nil
         }
 
         if hasStoreArtifacts(at: privateURL), !allowLocalAdoption {
@@ -234,11 +271,28 @@ enum CloudKitStoreAccountBinding {
         do {
             try JSONEncoder().encode(Binding(
                 accountDigest: digest, localIdentityDigest: localIdentity,
-                environment: environment
+                localIdentityArchive: localIdentityArchive, environment: environment
             )).write(to: url, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
         } catch {
             throw CloudKitStoreAccessError.bindingUnavailable
         }
+        return nil
+    }
+
+    /// Called only after exact remote account verification and, for a runtime
+    /// recheck, under the current generation lock. Do not replace a binding
+    /// if either the account digest or local identity has changed.
+    static func installVerifiedLocalEvidence(_ candidate: Data, at privateURL: URL) throws {
+        let url = bindingURL(for: privateURL)
+        let current = try JSONDecoder().decode(Binding.self, from: Data(contentsOf: url))
+        let verified = try JSONDecoder().decode(Binding.self, from: candidate)
+        guard current.accountDigest == verified.accountDigest,
+              (current.environment ?? "Development") == environment,
+              verified.environment == environment,
+              matchesLocalIdentity(verified) else {
+            throw CloudKitStoreAccessError.bindingUnavailable
+        }
+        try candidate.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
 
@@ -551,11 +605,18 @@ private final class HerdImportResults: Sendable {
 
     func completeAccountCheck(
         generation: UInt64, outcome: HerdImportState, temporaryFailure: Bool,
-        matchingLocalIdentity: Bool
+        matchingLocalIdentity: Bool, verifiedEvidence: Data?, privateURL: URL
     ) -> Bool {
         state.withLock {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation, $0.accountCheckPending else { return false }
+            if outcome == .complete, let verifiedEvidence {
+                do {
+                    try CloudKitStoreAccountBinding.installVerifiedLocalEvidence(verifiedEvidence, at: privateURL)
+                } catch {
+                    ReliabilityLog.persistenceFailure("icloud-local-identity-recording", error: error)
+                }
+            }
             $0.accountChanged = outcome == .accountChanged
             $0.accountCheckRunning = false
             let retainLocalAccess = temporaryFailure && matchingLocalIdentity && $0.accountCheckAllowsLocalAccess
@@ -1089,7 +1150,7 @@ final class CoreDataPersistentContainer {
                 continue
             }
             do {
-                try await CloudKitStoreAccountBinding.verifyAndBind(
+                _ = try await CloudKitStoreAccountBinding.verifyAndBind(
                     privateURL: privateURL, sharedURL: sharedURL,
                     allowLocalAdoption: attempt == 0 && allowLocalAdoption,
                     requiresExistingBinding: requiresExistingBinding
@@ -1125,8 +1186,9 @@ final class CoreDataPersistentContainer {
     ) async {
         let outcome: HerdImportState
         var temporaryFailure = false
+        var verifiedEvidence: Data?
         do {
-            try await CloudKitStoreAccountBinding.verifyAndBind(
+            verifiedEvidence = try await CloudKitStoreAccountBinding.verifyAndBind(
                 privateURL: privateURL,
                 sharedURL: privateURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
                 allowLocalAdoption: false, requiresExistingBinding: true, updateLocalIdentity: false
@@ -1142,7 +1204,8 @@ final class CoreDataPersistentContainer {
         }
         guard results.completeAccountCheck(
             generation: generation, outcome: outcome, temporaryFailure: temporaryFailure,
-            matchingLocalIdentity: CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL)
+            matchingLocalIdentity: CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL),
+            verifiedEvidence: verifiedEvidence, privateURL: privateURL
         ) else { return }
         switch outcome {
         case .complete:
