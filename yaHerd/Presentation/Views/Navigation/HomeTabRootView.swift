@@ -27,8 +27,14 @@ struct HomeTabRootView: View {
                                 Label("Select an existing Herd in Settings.", systemImage: "info.circle")
                             case .available:
                                 Label("No Herd records are available.", systemImage: "icloud")
-                            case .accountUnavailable, .accountChanged:
-                                Label("iCloud account access is unavailable.", systemImage: "exclamationmark.icloud")
+                            case .accountChanged:
+                                Label("Apple Account changed", systemImage: "lock.icloud")
+                                Text("Sign in to the original Apple Account and reopen yaHerd to restore access to your Herds.")
+                                    .foregroundStyle(.secondary)
+                            case .accountUnavailable:
+                                Label("iCloud account unavailable", systemImage: "lock.icloud")
+                                Text("Check your iCloud sign-in and connection, then reopen yaHerd.")
+                                    .foregroundStyle(.secondary)
                             case .unavailable, .importUnavailable, .ambiguous:
                                 Label("Herd records are currently unavailable.", systemImage: "exclamationmark.circle")
                             }

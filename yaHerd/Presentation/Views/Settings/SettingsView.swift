@@ -110,14 +110,29 @@ private struct StorageActivityLink: View {
     @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
     @Environment(ApplicationSettings.self) private var applicationSettings
     @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
+
+    private var status: StorageStatusPresentation {
+        StorageStatusPresentation.resolve(
+            activity: storageActivity?.snapshot,
+            isRecovery: dataAccessMode.isRecoveryMode,
+            inventory: herdDirectory?.inventoryState,
+            isPaused: storageActivity?.activePreference.isPaused == true
+        )
+    }
+
+    private var hasRecordIssues: Bool {
+        (herdDirectory?.observedIntegrityConflicts ?? 0) > 0 ||
+            (herdDirectory?.observedIncompleteRecords ?? 0) > 0
+    }
 
     private var subtitle: String {
-        if dataAccessMode.isRecoveryMode { return "Read-only recovery" }
-        guard let storageActivity else { return "Storage information unavailable" }
-        if storageActivity.activePreference != applicationSettings.iCloudStoragePreference {
+        if status.requiresAttention { return status.title }
+        if storageActivity.map({ $0.activePreference != applicationSettings.iCloudStoragePreference }) == true {
             return "Change saved — restart required"
         }
-        return storageActivity.snapshot.cloud?.activityDescription ?? "Local storage only"
+        if hasRecordIssues { return "Records need attention" }
+        return status.title
     }
 
     var body: some View {
@@ -127,7 +142,7 @@ private struct StorageActivityLink: View {
             SettingsRow(
                 title: "Storage & iCloud",
                 subtitle: subtitle,
-                systemImage: "icloud"
+                systemImage: status.requiresAttention || hasRecordIssues ? "exclamationmark.icloud" : "icloud"
             )
         }
     }
@@ -158,13 +173,33 @@ private struct StorageActivityView: View {
         AppLaunchDiagnostics.snapshot().actualStorageMode == .cloudKitPaused
     }
 
+    private var status: StorageStatusPresentation {
+        StorageStatusPresentation.resolve(
+            activity: storageActivity?.snapshot,
+            isRecovery: dataAccessMode.isRecoveryMode,
+            inventory: herdDirectory?.inventoryState,
+            isPaused: isPaused
+        )
+    }
+
     var body: some View {
         List {
             syncSection
-            if let activity = storageActivity?.snapshot {
-                statusSections(activity)
-            } else {
-                Text("Storage information unavailable")
+            if !dataAccessMode.isRecoveryMode,
+               storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess == false,
+               let herdDirectory,
+               herdDirectory.observedIntegrityConflicts > 0 || herdDirectory.observedIncompleteRecords > 0 {
+                Section {
+                    Label("Records need attention", systemImage: "exclamationmark.triangle")
+                    Text("Some records are incomplete or inconsistent. Allow downloads to finish and review affected records before making corrections. See Synchronization Details for more information.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                NavigationLink("Synchronization Details") {
+                    StorageDiagnosticsView()
+                }
             }
         }
         .navigationTitle("Storage & iCloud")
@@ -223,9 +258,17 @@ private struct StorageActivityView: View {
                 }
             ))
             .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild)
-            LabeledContent("Current synchronization", value: isMirroring ? "On" : "Off")
             if restartRequired {
-                Text("Your change is saved. Tap the checkmark to restart yaHerd and apply it. If you go back, the change will take effect the next time you restart the app.")
+                Label("Restart required", systemImage: "arrow.clockwise")
+                Text("Tap the checkmark to apply your saved setting. Until then, \(isMirroring ? "sync remains on" : "sync remains off"). If you go back, the change will apply the next time you restart yaHerd.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Label(status.title, systemImage: status.symbol)
+                    .foregroundStyle(.primary)
+                Text(status.guidance)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         } header: {
@@ -233,12 +276,33 @@ private struct StorageActivityView: View {
         } footer: {
             if !ICloudStoragePreference.isSupportedByBuild {
                 Text("This build does not support iCloud synchronization.")
-            } else if isPaused {
-                Text("Owned records remain protected by their original account. Sync is off; shared Herds are not loaded.")
             } else {
-                Text("iCloud is optional. Synchronization changes are saved immediately and take effect after restart.")
+                Text("iCloud is optional. Changes to this setting take effect after restarting yaHerd.")
             }
         }
+    }
+}
+
+/// Detailed observations are available on demand, not required for routine use.
+private struct StorageDiagnosticsView: View {
+    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(StorageActivityController.self) private var storageActivity: StorageActivityController?
+    @Environment(HerdDirectoryController.self) private var herdDirectory: HerdDirectoryController?
+
+    private var isPaused: Bool {
+        storageActivity?.activePreference.isPaused == true
+    }
+
+    var body: some View {
+        List {
+            if let activity = storageActivity?.snapshot {
+                statusSections(activity)
+            } else {
+                Text("Storage information unavailable")
+            }
+        }
+        .navigationTitle("Synchronization Details")
+        .settingsSaveAndCloseToolbar()
     }
 
     @ViewBuilder
@@ -289,14 +353,10 @@ private struct StorageActivityView: View {
                 case .localOnly:
                     Text("Synchronization is not enabled.")
                 }
-                if !cloud.accessState.blocksHerdAccess {
-                    Text(cloud.activityDescription)
-                        .foregroundStyle(.secondary)
-                }
             } header: {
                 Text("iCloud")
             } footer: {
-                Text("These are the latest observed operations and failure counts this session, not confirmation that every change has reached iCloud or another device. An ongoing transfer has no app-imposed timeout; its elapsed time alone does not prove a stall. Offline edits use locally known access; the server may reject changes if sharing access has been removed. Before signing out or disabling iCloud, verify recent changes on another authorized device. The system may remove cached records, including changes not yet uploaded.")
+                Text("Activity is observed during this session. Completed transfers do not confirm that every record has reached iCloud or another device. Elapsed time alone does not establish a stalled transfer. Before signing out or disabling iCloud, verify recent changes on another authorized device. Unsynchronized cached records may be removed by the system.")
             }
 
             if !cloud.accessState.blocksHerdAccess {
@@ -418,26 +478,67 @@ private struct StorageActivityView: View {
     }
 }
 
-private extension CloudStorageActivity {
-    /// A summary of observed operations, never a claim about unsent local
-    /// edits or server-side synchronization.
-    var activityDescription: String {
-        switch accessState {
-        case .accountChanged: return "iCloud account changed"
-        case .accountUnavailable: return "iCloud account unavailable"
-        case .localOnly: return "Local storage only"
-        default: break
+/// Presentation of observed storage health, not a server-delivery guarantee.
+private struct StorageStatusPresentation {
+    let title: String
+    let guidance: String
+    let symbol: String
+    var requiresAttention = false
+
+    static func resolve(
+        activity: StorageActivitySnapshot?,
+        isRecovery: Bool,
+        inventory: HerdInventoryState?,
+        isPaused: Bool
+    ) -> Self {
+        if isRecovery {
+            return Self(title: "Read-only recovery", guidance: "Changes cannot be saved. Open Storage Recovery in Settings to inspect or export your data.", symbol: "exclamationmark.triangle", requiresAttention: true)
         }
-        let outcomes = [owned, shared].compactMap { $0 }.flatMap {
+        if activity?.cloud?.accessState == .accountChanged || inventory == .accountChanged {
+            return Self(title: "Apple Account changed", guidance: "Herd access is blocked. Sign in to the original Apple Account and reopen yaHerd.", symbol: "lock.icloud", requiresAttention: true)
+        }
+        if activity?.cloud?.accessState == .accountUnavailable || inventory == .accountUnavailable {
+            return Self(title: "iCloud account unavailable", guidance: "Herd access is blocked. Check your iCloud sign-in and connection, then reopen yaHerd.", symbol: "lock.icloud", requiresAttention: true)
+        }
+        guard let activity else {
+            return Self(title: "Storage status unavailable", guidance: "Storage information could not be read. Reopen yaHerd if the problem persists.", symbol: "exclamationmark.circle", requiresAttention: true)
+        }
+        guard let cloud = activity.cloud else {
+            if isPaused {
+                return Self(title: "Sync paused", guidance: "Owned Herds remain on this device and require the original Apple Account. Shared Herds are unavailable until sync is enabled again.", symbol: "icloud.slash")
+            }
+            return Self(title: "Sync off", guidance: "Records are saved on this device only. Enable iCloud to synchronize with other devices or join shared Herds.", symbol: "icloud.slash")
+        }
+        let outcomes = [cloud.owned, cloud.shared].compactMap { $0 }.flatMap {
             [$0.setup, $0.importing, $0.exporting].compactMap { $0 }
         }
-        if outcomes.contains(where: { $0.issue == .permission }) { return "Recent iCloud permission error" }
-        if accessState == .failed || outcomes.contains(where: { $0.state == .failed }) {
-            return "Recent iCloud transfer issue"
+        let failures = outcomes.filter { $0.state == .failed }
+        if failures.contains(where: { $0.issue == .multiple }) ||
+            failures.contains(where: { $0.issue != failures.first?.issue }) {
+            return Self(title: "iCloud transfer issues", guidance: "Some changes may not have transferred. Review Synchronization Details. You can continue working in Herds where editing is allowed.", symbol: "exclamationmark.icloud", requiresAttention: true)
         }
-        if outcomes.contains(where: { $0.state == .waiting }) { return "iCloud activity in progress" }
-        if accessState == .waiting { return "Waiting for iCloud import" }
-        return "Local saves and observed iCloud activity"
+        if failures.contains(where: { $0.issue == .storageQuota }) {
+            return Self(title: "iCloud storage full", guidance: "Free up iCloud storage or increase available storage to resume transfers. Changes may remain on this device until then.", symbol: "exclamationmark.icloud", requiresAttention: true)
+        }
+        if failures.contains(where: { $0.issue == .permission }) {
+            return Self(title: "iCloud permission issue", guidance: "Some transfers were denied. Check Herd sharing access and contact the owner for shared Herds. Changes may not reach iCloud until access is restored.", symbol: "exclamationmark.icloud", requiresAttention: true)
+        }
+        if failures.contains(where: { $0.issue == .network }) {
+            return Self(title: "Connection issue", guidance: "Some transfers could not reach iCloud. Check your internet connection. You can continue saving in Herds where editing is allowed; iCloud retries transfers.", symbol: "wifi.exclamationmark", requiresAttention: true)
+        }
+        if failures.contains(where: { $0.issue == .service }) {
+            return Self(title: "iCloud temporarily unavailable", guidance: "Some transfers could not complete. You can continue working where Herd access permits. Check again when iCloud is available.", symbol: "exclamationmark.icloud", requiresAttention: true)
+        }
+        if cloud.accessState == .failed || !failures.isEmpty {
+            return Self(title: "iCloud transfer issue", guidance: "Some records may not have transferred. Check Synchronization Details if the problem continues. Available Herds can still be used where access permits.", symbol: "exclamationmark.icloud", requiresAttention: true)
+        }
+        if cloud.accessState == .waiting || outcomes.contains(where: { $0.state == .waiting }) {
+            return Self(title: "Synchronizing", guidance: "Records may still be arriving or uploading. Continue working in available Herds where editing is allowed.", symbol: "arrow.triangle.2.circlepath.icloud")
+        }
+        if cloud.accessState == .complete {
+            return Self(title: "No reported sync issues", guidance: "No recent transfer problems have been reported. Changes are saved on this device and sent through iCloud when possible. Delivery to another device is not confirmed.", symbol: "checkmark.icloud")
+        }
+        return Self(title: "Sync status unavailable", guidance: "No completed synchronization has been observed. Check Synchronization Details if records do not appear on another device.", symbol: "icloud", requiresAttention: true)
     }
 }
 
