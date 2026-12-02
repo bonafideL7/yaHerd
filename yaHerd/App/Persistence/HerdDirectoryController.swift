@@ -356,7 +356,13 @@ final class HerdDirectoryController {
             if (error as? HerdRepositoryError) == .accountUnavailable {
                 let state = readImportState()
                 inventoryState = state == .accountChanged ? .accountChanged : .accountUnavailable
-                if state == .accountChanged { initialRestorationPending = false }
+                if state == .accountChanged {
+                    initialRestorationPending = false
+                } else if selection.currentHerdID != nil {
+                    // Restore the same remembered root once account access is
+                    // verified again; do not create or substitute another Herd.
+                    initialRestorationPending = true
+                }
                 selection.deferCurrentHerdUntilImportReady()
                 selectionGeneration &+= 1
                 herds = []

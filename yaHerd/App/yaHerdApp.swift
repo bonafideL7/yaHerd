@@ -41,7 +41,7 @@ struct yaHerdApp: App {
                     ContentUnavailableView {
                         Label("Restart yaHerd", systemImage: "arrow.clockwise")
                     } description: {
-                        Text("Your synchronization setting is saved. Close and reopen yaHerd to apply it safely.")
+                        Text("Close and reopen yaHerd to safely reopen its storage. Your saved synchronization setting will be retained.")
                     }
 
                 case .storageUnavailable(let message):
@@ -118,8 +118,9 @@ struct yaHerdApp: App {
     private func restartStorage() {
         guard case .ready(let runtime) = bootstrapState,
               !runtime.dataAccessMode.isRecoveryMode,
-              runtime.activePreference != applicationSettings.iCloudStoragePreference,
-              let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly else { return }
+              let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
+              runtime.activePreference != applicationSettings.iCloudStoragePreference ||
+                  persistence.herdImportState == .accountChanged else { return }
         persistence.beginRuntimeReload()
         invitations.suspendForStorageReload()
         let history = runtime.remoteHistory
@@ -596,6 +597,9 @@ private struct RunningAppView: View {
                 herdAuthorization.refresh()
                 reconcileInvitations()
             }
+            .onChange(of: herdDirectory.inventoryState, initial: true) { _, state in
+                if state == .accountChanged { restartStorage() }
+            }
             .onChange(of: storageActivity.snapshot.cloud?.accessState) { _, state in
                 herdAuthorization.refresh()
                 if state?.blocksHerdAccess == true {
@@ -797,9 +801,10 @@ private struct RootAppView: View {
                 navigationRestorationPayload = ""
                 restartStorage()
             }
-            .task(id: scenePhase == .active && navigation.presentedSheet != .settings) {
+            .task(id: scenePhase == .active && navigation.presentedSheet != .settings &&
+                      herdDirectory.hasPendingStartupRestoration) {
                 guard scenePhase == .active, navigation.presentedSheet != .settings,
-                      !dataAccessMode.isRecoveryMode else { return }
+                      !dataAccessMode.isRecoveryMode, herdDirectory.hasPendingStartupRestoration else { return }
                 // Let an explicit Settings draft take precedence over automatic
                 // startup selection. Resume restoration when Settings closes.
                 while herdDirectory.hasPendingStartupRestoration && !Task.isCancelled {
