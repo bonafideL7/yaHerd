@@ -1066,7 +1066,7 @@ final class CoreDataPersistentContainer {
             guard let generation = results.requestAccountCheck() else { return }
             ReliabilityLog.persistenceEvent("icloud-account-verification-started")
             publishAccountStatus(historyWakeups: historyWakeups)
-            Task {
+            Task { @concurrent in
                 await verifyAccountChange(privateURL: privateURL, results: results,
                                           generation: generation, historyWakeups: historyWakeups)
             }
