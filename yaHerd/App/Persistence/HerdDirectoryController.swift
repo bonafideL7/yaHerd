@@ -36,6 +36,7 @@ final class HerdDirectoryController {
     @ObservationIgnored private let selection: AppCurrentHerdSelection
     @ObservationIgnored private let validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)?
     @ObservationIgnored private let readImportState: @MainActor () -> HerdImportState
+    @ObservationIgnored private let rememberAutomaticChoice: Bool
     @ObservationIgnored private var selectionGeneration: UInt64 = 0
     @ObservationIgnored private var isCreatingHerd = false
     private var initialRestorationPending: Bool
@@ -139,12 +140,14 @@ final class HerdDirectoryController {
         repository: any HerdRepository,
         selection: AppCurrentHerdSelection,
         validateReadiness: (@MainActor (AccessibleHerd) async throws -> Void)? = nil,
-        readImportState: @escaping @MainActor () -> HerdImportState = { .localOnly }
+        readImportState: @escaping @MainActor () -> HerdImportState = { .localOnly },
+        rememberAutomaticChoice: Bool = true
     ) {
         self.repository = repository
         self.selection = selection
         self.validateReadiness = validateReadiness
         self.readImportState = readImportState
+        self.rememberAutomaticChoice = rememberAutomaticChoice
         self.initialRestorationPending = selection.currentHerdID == nil
     }
 
@@ -252,7 +255,9 @@ final class HerdDirectoryController {
               currentMatching[0].rootIdentity == originalHerd.rootIdentity else {
             throw HerdDirectoryError.pendingHerdUnavailable
         }
-        try selection.selectAccessibleHerd(id, from: current)
+        try selection.selectAccessibleHerd(
+            id, from: current, remember: !restoring || rememberAutomaticChoice
+        )
         accountRecoverySelection = nil
         initialRestorationPending = false
         selectionGeneration &+= 1

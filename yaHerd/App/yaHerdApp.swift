@@ -208,6 +208,9 @@ struct yaHerdApp: App {
         }
         status.isChecking = false
         guard case .ready(var current) = bootstrapState, current.id == runtime.id else { return }
+        if status.attemptedPreference != applicationSettings.iCloudStoragePreference {
+            status.canResumeMirroring = false
+        }
         current.cloudStartupStatus = status
         bootstrapState = .ready(current)
     }
@@ -438,6 +441,7 @@ struct yaHerdApp: App {
         #endif
         #endif
         var attemptedStoreURL: URL?
+        var attemptedMirroring = false
         do {
             let storeURL = try CoreDataPersistentContainer.defaultStoreURL(
                 separateCloudStore: iCloudPreference.usesSeparateStore
@@ -468,6 +472,7 @@ struct yaHerdApp: App {
             } else {
                 #if YAHERD_ICLOUD_PRODUCTION
                 if iCloudPreference.isEnabled {
+                    attemptedMirroring = true
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
                         requireRemoteAccountVerification: resumeMirroring
@@ -526,6 +531,7 @@ struct yaHerdApp: App {
                             return .developmentMirroringBlocked(message, storeURL)
                         }
                     }
+                    attemptedMirroring = true
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
                         requestedHerdID: selectedHerdID,
@@ -548,11 +554,9 @@ struct yaHerdApp: App {
         } catch {
             // If an attempted mirror could not be authorized, do not discard
             // the owned local runtime. A corrupt or unbound cache is not adopted.
-            if iCloudPreference.isEnabled,
+            if attemptedMirroring,
                let url = attemptedStoreURL,
-               (error as? CloudKitStoreAccessError).map({
-                   $0 == .accountUnavailable || $0 == .accountTemporarilyUnavailable || $0 == .differentAccount
-               }) == true,
+               (error as? CloudKitStoreAccessError) != .storeRetirementFailed,
                let offline = try? await openOwnedStoreOffline(
                    at: url, preference: iCloudPreference, verifyOnAppearance: false
                ) {
@@ -688,7 +692,8 @@ struct yaHerdApp: App {
             repository: dependencies.herdRepository,
             selection: persistence.currentHerdSelection,
             validateReadiness: validateReadiness,
-            readImportState: { persistence.herdImportState }
+            readImportState: { persistence.herdImportState },
+            rememberAutomaticChoice: cloudStartupStatus?.ownedStoreOffline != true
         )
         let remoteHistory = persistence.makeRemoteHistoryCoordinator(
             mutationCenter: dependencies.applicationMutationCenter,
@@ -1025,8 +1030,10 @@ private struct RootAppView: View {
     // An independent local fallback must not overwrite the cloud Herd's
     // remembered navigation. Its current session still navigates normally.
     private var preservesCloudNavigation: Bool {
-        storageActivity.startupStatus?.attemptedPreference.usesSeparateStore == true &&
-            storageActivity.startupStatus?.ownedStoreOffline != true
+        if storageActivity.startupStatus?.ownedStoreOffline == true {
+            return herdSelection.hasRememberedHerd && !herdSelection.isRememberedSelection
+        }
+        return storageActivity.startupStatus?.attemptedPreference.usesSeparateStore == true
     }
 
     // Reattachment retires the current coordinator, so never perform it while
