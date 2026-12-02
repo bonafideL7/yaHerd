@@ -66,9 +66,12 @@ final class AppCurrentHerdSelection: CurrentHerdSelectionReading {
         return herd
     }
 
-    func restoreAccessibleHerd(from accessibleHerds: [AccessibleHerd], allowAutomaticChoice: Bool = true) {
+    func restoreAccessibleHerd(
+        from accessibleHerds: [AccessibleHerd], allowAutomaticChoice: Bool = true,
+        remember: Bool = true
+    ) {
         if let herd = startupCandidate(from: accessibleHerds, allowAutomaticChoice: allowAutomaticChoice) {
-            activate(herd, remember: true)
+            activate(herd, remember: remember)
         }
     }
 
