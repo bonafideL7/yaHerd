@@ -391,13 +391,15 @@ final class CoreDataPersistenceAssembly {
     static func loadCloudKit(
         storeURL: URL,
         mirroringEnabled: Bool,
-        allowLocalAdoption: Bool = false
+        allowLocalAdoption: Bool = false,
+        requireRemoteAccountVerification: Bool = false
     ) async throws -> CoreDataPersistenceAssembly {
         CoreDataPersistenceAssembly(
             persistence: try await CoreDataPersistentContainer.loadCloudKit(
                 storeURL: storeURL,
                 mirroringEnabled: mirroringEnabled,
-                allowLocalAdoption: allowLocalAdoption
+                allowLocalAdoption: allowLocalAdoption,
+                requireRemoteAccountVerification: requireRemoteAccountVerification
             )
         )
     }
