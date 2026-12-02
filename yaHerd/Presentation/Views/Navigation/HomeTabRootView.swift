@@ -4,6 +4,7 @@ struct HomeTabRootView: View {
     @Environment(AppNavigationState.self) private var navigation
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @Environment(HerdDirectoryController.self) private var directory
+    @Environment(StorageActivityController.self) private var storageActivity
 
     var body: some View {
         NavigationStack {
@@ -20,7 +21,12 @@ struct HomeTabRootView: View {
                     // Do not present fake empty records or Herd-scoped actions.
                     List {
                         Section {
-                            switch directory.inventoryState {
+                            if let startup = storageActivity.startupStatus {
+                                Label(startup.title, systemImage: startup.isChecking ? "icloud" : "exclamationmark.icloud")
+                                Text(startup.message)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                switch directory.inventoryState {
                             case .loading, .waitingForImport, .incomplete:
                                 ProgressView("Loading Herd records…")
                             case .available where !directory.herds.isEmpty:
@@ -37,6 +43,7 @@ struct HomeTabRootView: View {
                                     .foregroundStyle(.secondary)
                             case .unavailable, .importUnavailable, .ambiguous:
                                 Label("Herd records are currently unavailable.", systemImage: "exclamationmark.circle")
+                                }
                             }
                         } footer: {
                             Text("Herds and storage information are available in Settings.")

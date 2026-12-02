@@ -61,6 +61,18 @@ final class SelectedHerdAuthorizationController {
     }
 }
 
+/// A pending storage route is a nonblocking Home/Settings status, not a
+/// substitute for a successfully opened account-bound database.
+struct StorageStartupStatus: Equatable {
+    let attemptedPreference: ICloudStoragePreference
+    let title: String
+    let message: String
+    let isChecking: Bool
+    let canCancelActivation: Bool
+    let storeURL: URL?
+    var showingLocalHerds = false
+}
+
 /// One observable application service supplies storage status to Settings and
 /// the Herd chooser. Its snapshot contains no repository or transport objects.
 @MainActor
@@ -69,19 +81,35 @@ final class StorageActivityController {
     private(set) var snapshot: StorageActivitySnapshot
     let activePreference: ICloudStoragePreference
     private(set) var restartRequested = false
+    var startupStatus: StorageStartupStatus?
 
     @ObservationIgnored private let assembly: any PersistenceAssembly
+    @ObservationIgnored private let retryStorage: @MainActor () -> Void
 
-    init(assembly: any PersistenceAssembly, activePreference: ICloudStoragePreference) {
+    init(
+        assembly: any PersistenceAssembly, activePreference: ICloudStoragePreference,
+        startupStatus: StorageStartupStatus? = nil, retryStorage: @escaping @MainActor () -> Void = {}
+    ) {
         self.assembly = assembly
         self.activePreference = activePreference
+        self.startupStatus = startupStatus
+        self.retryStorage = retryStorage
         snapshot = assembly.storageActivity
     }
 
+    func requiresRestart(for preference: ICloudStoragePreference) -> Bool {
+        (startupStatus?.attemptedPreference ?? activePreference) != preference
+    }
+
+    func retryPendingStorage() {
+        guard startupStatus?.isChecking == false else { return }
+        retryStorage()
+    }
+
     /// The existing runtime owns storage changes; confirmation requests a
-    /// restart only if the persisted route differs from the attached route.
+    /// restart only if the persisted choice differs from the current attempt.
     func requestRestartIfNeeded(for preference: ICloudStoragePreference) -> Bool {
-        guard activePreference != preference else { return false }
+        guard requiresRestart(for: preference) else { return false }
         restartRequested = true
         return true
     }
