@@ -53,6 +53,8 @@ struct HomeTabRootView: View {
             }
             .yaherdInlineLargeNavigationTitle("Home")
             .appSettingsToolbar()
+            .onAppear { navigation.isHomeRootVisible = true }
+            .onDisappear { navigation.isHomeRootVisible = false }
         }
     }
 }
