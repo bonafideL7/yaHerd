@@ -1041,6 +1041,7 @@ private struct RootAppView: View {
     private var canAutomaticallyResumeMirroring: Bool {
         storageActivity.startupStatus?.canResumeMirroring == true &&
             scenePhase == .active && navigation.selectedTab == .home &&
+            navigation.isHomeRootVisible &&
             navigation.presentedSheet == nil && navigation.fullScreenWorkflow == nil &&
             (hasRestoredNavigation || herdSelection.currentHerdID == nil) &&
             UIApplication.shared.connectedScenes.count <= 1
@@ -1078,7 +1079,8 @@ private struct RootAppView: View {
         }
             .environment(navigation)
             .task(id: canAutomaticallyResumeMirroring) {
-                if canAutomaticallyResumeMirroring { restartStorage() }
+                guard !Task.isCancelled, canAutomaticallyResumeMirroring else { return }
+                restartStorage()
             }
             .onChange(of: storageActivity.restartRequested) { _, requested in
                 guard requested else { return }
