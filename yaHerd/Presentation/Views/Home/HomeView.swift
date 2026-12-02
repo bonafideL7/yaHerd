@@ -9,6 +9,7 @@ struct HomeView: View {
     @Environment(ApplicationSettings.self) var applicationSettings
     @Environment(AppNavigationState.self) private var navigation
     @Environment(AppCurrentHerdSelection.self) var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController?
 
     @State var viewModel = HomeViewModel()
 
@@ -34,6 +35,11 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                if let restriction = herdAuthorization?.writeRestrictionMessage {
+                    Label(restriction, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                }
                 setupSuggestionsSection
                 homeSummaryCardsSection
                 alertsSection
