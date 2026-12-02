@@ -110,7 +110,8 @@ enum CloudKitStoreAccountBinding {
 
     static func verifyAndBind(
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
-        requiresExistingBinding: Bool = false
+        requiresExistingBinding: Bool = false,
+        allowOfflineFallback: Bool = true
     ) async throws {
         let url = bindingURL(for: privateURL)
         let existing: Binding?
@@ -145,7 +146,7 @@ enum CloudKitStoreAccountBinding {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
         } catch {
-            guard isTransientTransportFailure(error) else {
+            guard allowOfflineFallback, isTransientTransportFailure(error) else {
                 throw CloudKitStoreAccessError.accountUnavailable
             }
             // A transport failure is inconclusive. Try the user record ID
@@ -158,7 +159,7 @@ enum CloudKitStoreAccountBinding {
             digest = Data(SHA256.hash(data: Data(user.recordName.utf8)))
         } catch {
             try Task.checkCancellation()
-            if isTransientTransportFailure(error),
+            if allowOfflineFallback, isTransientTransportFailure(error),
                let existing, let localIdentity,
                existing.localIdentityDigest == localIdentity,
                localIdentityDigest() == localIdentity {
@@ -182,7 +183,7 @@ enum CloudKitStoreAccountBinding {
             }
             // Refresh corroborating evidence only after exact CloudKit
             // identity verification, never during an offline fallback.
-            if existing.localIdentityDigest != localIdentity,
+            if allowOfflineFallback, existing.localIdentityDigest != localIdentity,
                let localIdentity, localIdentityDigest() == localIdentity {
                 do {
                     try JSONEncoder().encode(Binding(
@@ -352,7 +353,10 @@ private final class HerdImportResults: Sendable {
         var setup: [String: Outcome] = [:]
         var exports: [String: Outcome] = [:]
         var accountChanged = false
-        var storesAttached = false
+        var accountCheckPending = false
+        var accountCheckGeneration: UInt64 = 0
+        var accountMonitoringEnabled = false
+        var accountMonitoringStopped = false
         var authenticationOutcomes: [String: Outcome] = [:]
     }
 
@@ -469,27 +473,44 @@ private final class HerdImportResults: Sendable {
         }
     }
 
-    /// Invalidate access immediately. If attachment completed, schedule
-    /// detachment outside this lock; during loading the loader owns cleanup.
-    func invalidateAccount() -> Bool {
+    /// A status notification is not proof that the account identity changed.
+    /// Gate application access immediately, then verify the existing binding.
+    func requestAccountCheck() -> UInt64? {
         state.withLock {
-            guard !$0.accountChanged else { return false }
-            $0.accountChanged = true
-            return $0.storesAttached
+            guard !$0.accountChanged, !$0.accountMonitoringStopped else { return nil }
+            $0.accountCheckPending = true
+            $0.accountCheckGeneration &+= 1
+            return $0.accountMonitoringEnabled ? $0.accountCheckGeneration : nil
         }
     }
 
-    func finishAttachment() -> Bool {
+    /// Notifications received during initial binding are checked before load.
+    func enableAccountMonitoring() -> UInt64? {
         state.withLock {
-            guard !$0.accountChanged else { return false }
-            $0.storesAttached = true
+            guard !$0.accountMonitoringStopped else { return nil }
+            $0.accountMonitoringEnabled = true
+            return $0.accountCheckPending ? $0.accountCheckGeneration : nil
+        }
+    }
+
+    func completeAccountCheck(generation: UInt64, outcome: HerdImportState) -> Bool {
+        state.withLock {
+            guard !$0.accountMonitoringStopped, !$0.accountChanged,
+                  $0.accountCheckGeneration == generation, $0.accountCheckPending else { return false }
+            $0.accountChanged = outcome == .accountChanged
+            $0.accountCheckPending = outcome != .complete
             return true
         }
+    }
+
+    func stopAccountMonitoring() {
+        state.withLock { $0.accountMonitoringStopped = true }
     }
 
     func importState(for identifiers: [String?]) -> HerdImportState {
         state.withLock { state in
             if state.accountChanged { return .accountChanged }
+            if state.accountCheckPending { return .accountUnavailable }
             if identifiers.compactMap({ $0 }).contains(where: {
                 state.authenticationOutcomes[$0]?.state == .accountUnavailable
             }) {
@@ -568,6 +589,8 @@ final class CoreDataPersistentContainer {
 
     func beginRuntimeReload() {
         isRetiring = true
+        importResults?.stopAccountMonitoring()
+        pausedAccountResults?.stopAccountMonitoring()
         historyWakeups?.finish()
     }
 
@@ -611,7 +634,9 @@ final class CoreDataPersistentContainer {
 
     var herdImportState: HerdImportState {
         if isRetiring { return .accountUnavailable }
-        if pausedAccountResults?.importState(for: []) == .accountChanged { return .accountChanged }
+        if let pausedState = pausedAccountResults?.importState(for: []), pausedState.blocksHerdAccess {
+            return pausedState
+        }
         guard let importResults else { return .localOnly }
         return importResults.importState(for: container.persistentStoreCoordinator.persistentStores.map(\.identifier))
     }
@@ -645,6 +670,8 @@ final class CoreDataPersistentContainer {
     private func removeObservers() {
         guard !observersRemoved else { return }
         observersRemoved = true
+        importResults?.stopAccountMonitoring()
+        pausedAccountResults?.stopAccountMonitoring()
         if let historyObserver {
             NotificationCenter.default.removeObserver(historyObserver)
         }
@@ -892,14 +919,15 @@ final class CoreDataPersistentContainer {
             }
         }
         // Subscribe before checking identity or attaching either store.
-        // Account transitions invalidate all reads/writes for this lifetime;
-        // detach the old account's stores without deleting any SQLite files.
+        // Status notifications temporarily gate access; only a verified
+        // different account requires coordinated runtime retirement.
         let accountObservers = importResults.map {
-            observeAccountChanges(container: container, results: $0, historyWakeups: historyWakeups)
+            observeAccountChanges(privateURL: privateURL, results: $0, historyWakeups: historyWakeups)
         } ?? []
         var storesLoaded = false
         defer {
             if !storesLoaded {
+                importResults?.stopAccountMonitoring()
                 if let eventObserver { NotificationCenter.default.removeObserver(eventObserver) }
                 for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
                 if let historyObserver { NotificationCenter.default.removeObserver(historyObserver) }
@@ -913,9 +941,11 @@ final class CoreDataPersistentContainer {
                     privateURL: privateURL, sharedURL: sharedURL,
                     allowLocalAdoption: allowLocalAdoption
                 )
-                guard importResults.importState(for: []) != .accountChanged else {
-                    throw CloudKitStoreAccessError.accountUnavailable
+                if let generation = importResults.enableAccountMonitoring() {
+                    await verifyAccountChange(privateURL: privateURL, results: importResults,
+                                              generation: generation, historyWakeups: historyWakeups)
                 }
+                try validateAccountBeforeAttachment(importResults)
             }
             try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<Void, Error>) in
@@ -944,8 +974,10 @@ final class CoreDataPersistentContainer {
                     }
                 }
             }
-            if let importResults, !importResults.finishAttachment() {
-                throw CloudKitStoreAccessError.accountUnavailable
+            // A confirmed different identity during attachment is handled
+            // before the store is made available to any application context.
+            if importResults?.importState(for: []) == .accountChanged {
+                throw CloudKitStoreAccessError.differentAccount
             }
         } catch {
             // All load callbacks have finished. A partially opened topology
@@ -977,32 +1009,73 @@ final class CoreDataPersistentContainer {
         )
     }
 
+    private static func validateAccountBeforeAttachment(_ results: HerdImportResults) throws {
+        switch results.importState(for: []) {
+        case .accountChanged: throw CloudKitStoreAccessError.differentAccount
+        case .accountUnavailable: throw CloudKitStoreAccessError.accountUnavailable
+        default: break
+        }
+    }
+
+    private static func publishAccountStatus(historyWakeups: CoreDataHistoryWakeups?) {
+        NotificationCenter.default.post(name: herdImportStateChanged, object: nil)
+        NotificationCenter.default.post(name: storageActivityChanged, object: nil)
+        historyWakeups?.requestProcessing()
+    }
+
+    /// Recheck the same bound account using current CloudKit identity, without
+    /// offline fallback or any new binding. Stale completions cannot reopen
+    /// access after a later notification or runtime retirement.
+    private static func verifyAccountChange(
+        privateURL: URL, results: HerdImportResults, generation: UInt64,
+        historyWakeups: CoreDataHistoryWakeups?
+    ) async {
+        let outcome: HerdImportState
+        do {
+            try await CloudKitStoreAccountBinding.verifyAndBind(
+                privateURL: privateURL,
+                sharedURL: privateURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
+                allowLocalAdoption: false, requiresExistingBinding: true, allowOfflineFallback: false
+            )
+            outcome = .complete
+        } catch CloudKitStoreAccessError.differentAccount {
+            outcome = .accountChanged
+        } catch {
+            outcome = .accountUnavailable
+        }
+        guard results.completeAccountCheck(generation: generation, outcome: outcome) else { return }
+        switch outcome {
+        case .complete:
+            ReliabilityLog.persistenceEvent("icloud-account-reverified")
+        case .accountChanged:
+            ReliabilityLog.persistenceEvent("icloud-account-changed")
+        default:
+            ReliabilityLog.persistenceEvent("icloud-account-verification-unavailable")
+        }
+        // Never remove stores from a notification callback. If identity really
+        // changed, the application runtime retires the stack through its
+        // context/native-operation drain before detaching anything.
+        publishAccountStatus(historyWakeups: historyWakeups)
+    }
+
     private static func observeAccountChanges(
-        container: NSPersistentContainer, results: HerdImportResults,
+        privateURL: URL, results: HerdImportResults,
         historyWakeups: CoreDataHistoryWakeups? = nil
     ) -> [any NSObjectProtocol] {
-        let coordinator = container.persistentStoreCoordinator
-        let invalidate: @Sendable (Notification) -> Void = { _ in
-            let attached = results.invalidateAccount()
-            historyWakeups?.finish()
-            NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
-            NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
-            if attached {
-                coordinator.perform {
-                    for store in coordinator.persistentStores {
-                        do { try coordinator.remove(store) }
-                        catch {
-                            ReliabilityLog.persistence.error("operation=account-store-detach failed")
-                        }
-                    }
-                }
+        let recheck: @Sendable (Notification) -> Void = { _ in
+            guard let generation = results.requestAccountCheck() else { return }
+            ReliabilityLog.persistenceEvent("icloud-account-verification-started")
+            publishAccountStatus(historyWakeups: historyWakeups)
+            Task {
+                await verifyAccountChange(privateURL: privateURL, results: results,
+                                          generation: generation, historyWakeups: historyWakeups)
             }
         }
         let accountObserver = NotificationCenter.default.addObserver(
-            forName: .CKAccountChanged, object: nil, queue: nil, using: invalidate
+            forName: .CKAccountChanged, object: nil, queue: nil, using: recheck
         )
         let identityObserver = NotificationCenter.default.addObserver(
-            forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: invalidate
+            forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: recheck
         )
         return [accountObserver, identityObserver]
     }
@@ -1134,12 +1207,16 @@ final class CoreDataPersistentContainer {
         container.persistentStoreDescriptions = [description]
 
         let pausedResults = pausedCloudKit ? HerdImportResults() : nil
-        let accountObservers = pausedResults.map {
-            observeAccountChanges(container: container, results: $0)
-        } ?? []
+        let accountObservers: [any NSObjectProtocol]
+        if let pausedResults, let storeURL {
+            accountObservers = observeAccountChanges(privateURL: storeURL, results: pausedResults)
+        } else {
+            accountObservers = []
+        }
         var loaded = false
         defer {
             if !loaded {
+                pausedResults?.stopAccountMonitoring()
                 for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
             }
         }
@@ -1153,9 +1230,11 @@ final class CoreDataPersistentContainer {
                     sharedURL: storeURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
                     allowLocalAdoption: false, requiresExistingBinding: true
                 )
-                guard pausedResults.importState(for: []) != .accountChanged else {
-                    throw CloudKitStoreAccessError.accountUnavailable
+                if let generation = pausedResults.enableAccountMonitoring() {
+                    await verifyAccountChange(privateURL: storeURL, results: pausedResults,
+                                              generation: generation, historyWakeups: nil)
                 }
+                try validateAccountBeforeAttachment(pausedResults)
             }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 container.loadPersistentStores { _, error in
@@ -1171,8 +1250,8 @@ final class CoreDataPersistentContainer {
                     }
                 }
             }
-            if let pausedResults, !pausedResults.finishAttachment() {
-                throw CloudKitStoreAccessError.accountUnavailable
+            if pausedResults?.importState(for: []) == .accountChanged {
+                throw CloudKitStoreAccessError.differentAccount
             }
         } catch {
             do {
@@ -1199,7 +1278,7 @@ final class CoreDataPersistentContainer {
     }
 
     func makeBackgroundContext() throws -> NSManagedObjectContext {
-        guard !isRetiring else { throw HerdRepositoryError.accountUnavailable }
+        guard !herdImportState.blocksHerdAccess else { throw HerdRepositoryError.accountUnavailable }
         let context = container.newBackgroundContext()
         activeContexts.add(context)
         return context
