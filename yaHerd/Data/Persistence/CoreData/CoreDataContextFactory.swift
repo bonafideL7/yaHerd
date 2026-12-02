@@ -29,6 +29,10 @@ final class CoreDataContextFactory: Sendable {
         persistence.withLock { $0.beginRuntimeReload() }
     }
 
+    func reverifyDeferredAccount() {
+        persistence.withLock { $0.reverifyDeferredAccount() }
+    }
+
     @concurrent
     func closeForRuntimeReload() async -> Bool {
         let clock = ContinuousClock()

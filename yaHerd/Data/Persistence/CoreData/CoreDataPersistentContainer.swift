@@ -1170,8 +1170,8 @@ final class CoreDataPersistentContainer {
             onlyIfDeferred: onlyIfDeferred
         ) else { return }
         ReliabilityLog.persistenceEvent("icloud-account-verification-started")
-        publishAccountStatus(historyWakeups: historyWakeups)
         Task { @concurrent in
+            publishAccountStatus(historyWakeups: historyWakeups)
             await verifyAccountChange(privateURL: privateURL, results: results,
                                       generation: generation, historyWakeups: historyWakeups)
         }

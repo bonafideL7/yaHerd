@@ -117,6 +117,7 @@ private struct StorageActivityLink: View {
             activity: storageActivity?.snapshot,
             isRecovery: dataAccessMode.isRecoveryMode,
             inventory: herdDirectory?.inventoryState,
+            startupStatus: storageActivity?.startupStatus,
             isPaused: storageActivity?.activePreference.isPaused == true
         )
     }
@@ -163,7 +164,7 @@ private struct StorageActivityView: View {
     }
     private var restartRequired: Bool {
         !dataAccessMode.isRecoveryMode &&
-            storageActivity.map { $0.activePreference != preference } == true
+            storageActivity?.requiresRestart(for: preference) == true
     }
     private var isMirroring: Bool {
         let mode = AppLaunchDiagnostics.snapshot().actualStorageMode
@@ -178,6 +179,7 @@ private struct StorageActivityView: View {
             activity: storageActivity?.snapshot,
             isRecovery: dataAccessMode.isRecoveryMode,
             inventory: herdDirectory?.inventoryState,
+            startupStatus: storageActivity?.startupStatus,
             isPaused: isPaused
         )
     }
@@ -250,14 +252,16 @@ private struct StorageActivityView: View {
                         } else {
                             showsEnableICloud = true
                         }
-                    } else if isMirroring {
+                    } else if isMirroring ||
+                                (storageActivity?.startupStatus?.canCancelActivation == false && preference.isEnabled) {
                         showsDisableICloud = true
                     } else {
                         applicationSettings.iCloudStoragePreference = isPaused ? preference.paused : .localOnly
                     }
                 }
             ))
-            .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild)
+            .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild ||
+                      storageActivity?.startupStatus?.isChecking == true)
             if restartRequired {
                 Label("Restart required", systemImage: "arrow.clockwise")
                 Text("Tap the checkmark to apply your saved setting. Until then, \(isMirroring ? "sync remains on" : "sync remains off"). If you go back, the change will apply the next time you restart yaHerd.")
@@ -270,6 +274,11 @@ private struct StorageActivityView: View {
                 Text(status.guidance)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            if storageActivity?.startupStatus?.isChecking == false {
+                Button("Retry iCloud Connection") {
+                    storageActivity?.retryPendingStorage()
+                }
             }
         } header: {
             Text("Synchronization")
@@ -295,6 +304,16 @@ private struct StorageDiagnosticsView: View {
 
     var body: some View {
         List {
+            if let startup = storageActivity?.startupStatus {
+                Section("Storage status") {
+                    Text(startup.message)
+                    if !startup.isChecking && !startup.showingLocalHerds {
+                        NavigationLink("Storage File Diagnostics") {
+                            StartupStorageDiagnosticsView(message: startup.message, storeURL: startup.storeURL)
+                        }
+                    }
+                }
+            }
             if let activity = storageActivity?.snapshot {
                 statusSections(activity)
             } else {
@@ -310,7 +329,8 @@ private struct StorageDiagnosticsView: View {
         Section {
             if dataAccessMode.isRecoveryMode {
                 Label("Read-only recovery — changes are not saved", systemImage: "exclamationmark.triangle")
-            } else if activity.cloud?.accessState.blocksHerdAccess == true ||
+            } else if storageActivity?.startupStatus.map({ !$0.showingLocalHerds }) == true ||
+                        activity.cloud?.accessState.blocksHerdAccess == true ||
                         (isPaused && (herdDirectory?.inventoryState == .accountChanged ||
                                       herdDirectory?.inventoryState == .accountUnavailable)) {
                 Text("Local save information is unavailable until account access is restored.")
@@ -489,10 +509,19 @@ private struct StorageStatusPresentation {
         activity: StorageActivitySnapshot?,
         isRecovery: Bool,
         inventory: HerdInventoryState?,
+        startupStatus: StorageStartupStatus?,
         isPaused: Bool
     ) -> Self {
         if isRecovery {
             return Self(title: "Read-only recovery", guidance: "Changes cannot be saved. Open Storage Recovery in Settings to inspect or export your data.", symbol: "exclamationmark.triangle", requiresAttention: true)
+        }
+        if let startupStatus {
+            let guidance = startupStatus.showingLocalHerds
+                ? "Your separate local Herds remain available. iCloud has not connected. " + startupStatus.message
+                : startupStatus.message
+            return Self(title: startupStatus.title, guidance: guidance,
+                        symbol: startupStatus.isChecking ? "icloud" : "exclamationmark.icloud",
+                        requiresAttention: !startupStatus.isChecking)
         }
         if activity?.cloud?.accessState == .accountChanged || inventory == .accountChanged {
             return Self(title: "Apple Account changed", guidance: "Herd access is blocked. Sign in to the original Apple Account and reopen yaHerd.", symbol: "lock.icloud", requiresAttention: true)
@@ -508,6 +537,9 @@ private struct StorageStatusPresentation {
                 return Self(title: "Sync paused", guidance: "Owned Herds remain on this device and require the original Apple Account. Shared Herds are unavailable until sync is enabled again.", symbol: "icloud.slash")
             }
             return Self(title: "Sync off", guidance: "Records are saved on this device only. Enable iCloud to synchronize with other devices or join shared Herds.", symbol: "icloud.slash")
+        }
+        if cloud.accountVerificationDeferred {
+            return Self(title: "Waiting for iCloud", guidance: "Available Herd records remain usable on this device. Account verification and synchronization will resume when iCloud is available.", symbol: "icloud.slash", requiresAttention: true)
         }
         let outcomes = [cloud.owned, cloud.shared].compactMap { $0 }.flatMap {
             [$0.setup, $0.importing, $0.exporting].compactMap { $0 }
@@ -767,7 +799,7 @@ private struct SettingsSaveAndCloseToolbarModifier: ViewModifier {
 
     private var restartRequired: Bool {
         !dataAccessMode.isRecoveryMode &&
-            storageActivity.map { $0.activePreference != applicationSettings.iCloudStoragePreference } == true
+            storageActivity?.requiresRestart(for: applicationSettings.iCloudStoragePreference) == true
     }
 
     func body(content: Content) -> some View {

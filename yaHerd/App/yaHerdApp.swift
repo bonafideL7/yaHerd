@@ -13,6 +13,8 @@ struct yaHerdApp: App {
     @StateObject private var invitations = HerdInvitationInbox.shared
     @State private var bootstrapState: AppBootstrapState = .loading
     @State private var bootstrapStarted = false
+    @State private var unopenedRuntime: AppRuntime?
+    @State private var isOpeningStorage = false
     private let applicationSettings: ApplicationSettings
 
     init() {
@@ -24,7 +26,19 @@ struct yaHerdApp: App {
             Group {
                 switch bootstrapState {
                 case .loading:
-                    ProgressView("Opening yaHerd…")
+                    if let unopenedRuntime {
+                        pendingStorageView(
+                            runtime: unopenedRuntime,
+                            status: StorageStartupStatus(
+                                attemptedPreference: unopenedRuntime.activePreference,
+                                title: "Connecting to iCloud",
+                                message: "Existing Herd records will be available when their local access is verified.",
+                                isChecking: true, canCancelActivation: false, storeURL: nil
+                            )
+                        )
+                    } else {
+                        ProgressView("Opening yaHerd…")
+                    }
 
                 case .ready(let runtime):
                     RunningAppView(
@@ -48,33 +62,28 @@ struct yaHerdApp: App {
                     StartupStorageFailureView(message: message)
 
                 case .accountProtectionBlocked(let error, let storeURL):
-                    AccountProtectionView(
-                        error: error, storeURL: storeURL,
-                        enableCloud: error == .mirroredStoreRequiresCloudKit &&
-                            applicationSettings.iCloudStoragePreference == .localOnly &&
-                            ICloudStoragePreference.isSupportedByBuild ? {
-                                applicationSettings.iCloudStoragePreference = .syncLocalData
-                                retryStartup()
-                            } : nil,
-                        cancelActivation: canCancelActivation(at: storeURL) ? {
-                            applicationSettings.iCloudStoragePreference = .localOnly
-                            retryStartup()
-                        } : nil,
-                        retry: { retryStartup() }
-                    )
+                    if let unopenedRuntime {
+                        pendingStorageView(
+                            runtime: unopenedRuntime,
+                            status: startupStatus(for: error, storeURL: storeURL)
+                        )
+                    } else {
+                        StartupStorageFailureView(message: "The application interface could not be prepared.")
+                    }
 
                 case .developmentMirroringBlocked(let message, let storeURL):
-                    ContentUnavailableView {
-                        Label("iCloud Development Unavailable", systemImage: "icloud.slash")
-                    } description: {
-                        Text(message)
-                    } actions: {
-                        if canCancelActivation(at: storeURL) {
-                            Button("Use Local Storage") {
-                                applicationSettings.iCloudStoragePreference = .localOnly
-                                retryStartup()
-                            }
-                        }
+                    if let unopenedRuntime {
+                        pendingStorageView(
+                            runtime: unopenedRuntime,
+                            status: StorageStartupStatus(
+                                attemptedPreference: unopenedRuntime.activePreference,
+                                title: "iCloud setup incomplete", message: message,
+                                isChecking: false,
+                                canCancelActivation: canCancelActivation(at: storeURL), storeURL: storeURL
+                            )
+                        )
+                    } else {
+                        StartupStorageFailureView(message: "The application interface could not be prepared.")
                     }
 
                 #if DEBUG
@@ -98,8 +107,10 @@ struct yaHerdApp: App {
                     for: CoreDataPersistentContainer.accountStatusChangedNotification
                 ).receive(on: DispatchQueue.main)
             ) { _ in
-                guard case .accountProtectionBlocked(.accountTemporarilyUnavailable, _) = bootstrapState else { return }
-                retryStartup()
+                if case .accountProtectionBlocked(let error, _) = bootstrapState,
+                   error == .accountTemporarilyUnavailable || error == .accountUnavailable || error == .differentAccount {
+                    retryStartup()
+                }
             }
             .alert("Herd Invitation", isPresented: Binding(
                 get: { invitations.message != nil },
@@ -113,14 +124,43 @@ struct yaHerdApp: App {
     }
 
     @MainActor
-    private func retryStartup() {
-        switch bootstrapState {
-        case .accountProtectionBlocked, .developmentMirroringBlocked: break
-        default: return
+    private func pendingStorageView(runtime: AppRuntime, status: StorageStartupStatus) -> some View {
+        RunningAppView(
+            runtime: runtime, applicationSettings: applicationSettings,
+            restartStorage: { restartStorage() },
+            startupStatus: status
+        )
+        .id(runtime.id)
+    }
+
+    @MainActor
+    private func startupStatus(for error: CloudKitStoreAccessError, storeURL: URL?) -> StorageStartupStatus {
+        let title: String
+        switch error {
+        case .accountTemporarilyUnavailable: title = "iCloud temporarily unavailable"
+        case .accountUnavailable: title = "iCloud account access unavailable"
+        case .differentAccount: title = "Apple Account changed"
+        default: title = "Herd access requires attention"
         }
-        bootstrapState = .loading
-        Task { @MainActor in
-            await openApplication()
+        return StorageStartupStatus(
+            attemptedPreference: applicationSettings.iCloudStoragePreference,
+            title: title, message: error.localizedDescription,
+            isChecking: false, canCancelActivation: canCancelActivation(at: storeURL), storeURL: storeURL
+        )
+    }
+
+    @MainActor
+    private func retryStartup() {
+        guard !isOpeningStorage else { return }
+        switch bootstrapState {
+        case .accountProtectionBlocked, .developmentMirroringBlocked:
+            bootstrapState = .loading
+            Task { @MainActor in
+                await openApplication()
+            }
+        case .ready(let runtime) where runtime.cloudStartupStatus != nil:
+            restartStorage()
+        default: return
         }
     }
 
@@ -128,11 +168,18 @@ struct yaHerdApp: App {
     /// after the old stack stops accepting work and detaches its stores.
     @MainActor
     private func restartStorage() {
+        guard !isOpeningStorage else { return }
+        switch bootstrapState {
+        case .accountProtectionBlocked, .developmentMirroringBlocked:
+            retryStartup()
+            return
+        default: break
+        }
         guard case .ready(let runtime) = bootstrapState,
               !runtime.dataAccessMode.isRecoveryMode,
               let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
               runtime.activePreference != applicationSettings.iCloudStoragePreference ||
-                  persistence.herdImportState == .accountChanged else { return }
+                  runtime.cloudStartupStatus != nil || persistence.herdImportState == .accountChanged else { return }
         persistence.beginRuntimeReload()
         invitations.suspendForStorageReload()
         let history = runtime.remoteHistory
@@ -190,10 +237,50 @@ struct yaHerdApp: App {
 
     @MainActor
     private func openApplication() async {
+        guard !isOpeningStorage else { return }
+        isOpeningStorage = true
+        defer { isOpeningStorage = false }
         restoreBoundStoragePreferenceIfNeeded()
-        bootstrapState = await Self.bootstrap(
-            iCloudPreference: applicationSettings.iCloudStoragePreference
-        )
+        let preference = applicationSettings.iCloudStoragePreference
+        if preference.isEnabled || preference.isPaused {
+            if unopenedRuntime?.activePreference != preference {
+                unopenedRuntime = try? await Self.makeUnopenedRuntime(preference: preference)
+            }
+            if unopenedRuntime != nil { bootstrapState = .loading }
+        }
+        let result = await Self.bootstrap(iCloudPreference: preference)
+        switch result {
+        case .accountProtectionBlocked(let error, let url):
+            let status = startupStatus(for: error, storeURL: url)
+            // A failed cloud activation must not lock unrelated local records.
+            if let localRuntime = await Self.openIndependentLocalHerds(status: status) {
+                bootstrapState = .ready(localRuntime)
+                unopenedRuntime = nil
+            } else {
+                if unopenedRuntime == nil {
+                    unopenedRuntime = try? await Self.makeUnopenedRuntime(preference: preference)
+                }
+                bootstrapState = result
+            }
+        case .developmentMirroringBlocked(let message, let url):
+            let status = StorageStartupStatus(
+                attemptedPreference: preference, title: "iCloud setup incomplete",
+                message: message, isChecking: false,
+                canCancelActivation: canCancelActivation(at: url), storeURL: url
+            )
+            if let localRuntime = await Self.openIndependentLocalHerds(status: status) {
+                bootstrapState = .ready(localRuntime)
+                unopenedRuntime = nil
+            } else {
+                if unopenedRuntime == nil {
+                    unopenedRuntime = try? await Self.makeUnopenedRuntime(preference: preference)
+                }
+                bootstrapState = result
+            }
+        default:
+            bootstrapState = result
+            unopenedRuntime = nil
+        }
         // Install acceptance only after both verified stores are available.
         if case .ready(let runtime) = bootstrapState,
            !runtime.dataAccessMode.isRecoveryMode,
@@ -206,6 +293,41 @@ struct yaHerdApp: App {
         } else {
             invitations.install { _ in throw HerdInvitationError.unavailable }
         }
+    }
+
+    @MainActor
+    private static func makeUnopenedRuntime(preference: ICloudStoragePreference) async throws -> AppRuntime {
+        let persistence = try await CoreDataAppPersistenceAssembly.unopenedStorage()
+        let dependencies = persistence.makeDependencies(dataAccessMode: .readWrite)
+        let directory = HerdDirectoryController(
+            repository: dependencies.herdRepository,
+            selection: persistence.currentHerdSelection,
+            readImportState: { .accountUnavailable }
+        )
+        directory.refresh(reportErrors: false)
+        return AppRuntime(
+            persistenceLifetime: persistence, dependencies: dependencies,
+            dataAccessMode: .readWrite, recoveryContext: nil, storageError: nil,
+            herdSelection: persistence.currentHerdSelection, herdDirectory: directory,
+            remoteHistory: nil, activePreference: preference
+        )
+    }
+
+    @MainActor
+    private static func openIndependentLocalHerds(status: StorageStartupStatus) async -> AppRuntime? {
+        guard let original = try? CoreDataPersistentContainer.defaultStoreURL(createDirectory: false),
+              FileManager.default.fileExists(atPath: original.path),
+              !CloudKitStoreAccountBinding.mayContainCloudRecords(at: original),
+              let assembly = try? await CoreDataPersistenceAssembly.load(storeURL: original) else { return nil }
+        // Keep the local dataset independent. Do not bootstrap a new Herd,
+        // overwrite the requested iCloud route or expose an account-bound cache.
+        let persistence = CoreDataAppPersistenceAssembly.resolveHerdForChoice(using: assembly)
+        var pending = status
+        pending.showingLocalHerds = true
+        return makeRuntime(
+            persistence: persistence, storageMode: .local, activePreference: .localOnly,
+            cloudStartupStatus: pending
+        )
     }
 
     @MainActor
@@ -423,7 +545,8 @@ struct yaHerdApp: App {
     private static func makeRuntime(
         persistence: CoreDataAppPersistenceAssembly,
         storageMode: AppLaunchStorageMode,
-        activePreference: ICloudStoragePreference
+        activePreference: ICloudStoragePreference,
+        cloudStartupStatus: StorageStartupStatus? = nil
     ) -> AppRuntime {
         if persistence.herdImportState.blocksHerdAccess {
             persistence.currentHerdSelection.deferCurrentHerdUntilImportReady()
@@ -464,7 +587,8 @@ struct yaHerdApp: App {
             herdSelection: persistence.currentHerdSelection,
             herdDirectory: herdDirectory,
             remoteHistory: remoteHistory,
-            activePreference: activePreference
+            activePreference: activePreference,
+            cloudStartupStatus: cloudStartupStatus
         )
     }
 
@@ -496,6 +620,7 @@ private struct AppRuntime {
     let herdDirectory: HerdDirectoryController
     let remoteHistory: AppRemoteHistoryCoordinator?
     let activePreference: ICloudStoragePreference
+    var cloudStartupStatus: StorageStartupStatus? = nil
 }
 
 private struct GraphVerificationTrigger: Equatable {
@@ -518,17 +643,21 @@ private struct RunningAppView: View {
     private let runtime: AppRuntime
     private let applicationSettings: ApplicationSettings
     private let restartStorage: @MainActor () -> Void
+    private let startupStatus: StorageStartupStatus?
 
     init(
         runtime: AppRuntime,
         applicationSettings: ApplicationSettings,
-        restartStorage: @escaping @MainActor () -> Void
+        restartStorage: @escaping @MainActor () -> Void,
+        startupStatus: StorageStartupStatus? = nil
     ) {
         self.runtime = runtime
         self.applicationSettings = applicationSettings
         self.restartStorage = restartStorage
+        self.startupStatus = startupStatus ?? runtime.cloudStartupStatus
         self._storageActivity = State(initialValue: StorageActivityController(
-            assembly: runtime.persistenceLifetime, activePreference: runtime.activePreference
+            assembly: runtime.persistenceLifetime, activePreference: runtime.activePreference,
+            startupStatus: startupStatus ?? runtime.cloudStartupStatus, retryStorage: restartStorage
         ))
         self._herdSharing = State(initialValue: HerdSharingController(assembly: runtime.persistenceLifetime))
         self._herdAuthorization = State(initialValue: SelectedHerdAuthorizationController(
@@ -602,6 +731,9 @@ private struct RunningAppView: View {
                         scenePhase == .active
                 )
             }
+            .onChange(of: startupStatus, initial: true) { _, status in
+                storageActivity.startupStatus = status
+            }
             .onChange(of: invitations.importingIdentities, initial: true) { _, _ in
                 reconcileInvitations()
             }
@@ -664,9 +796,11 @@ private struct RunningAppView: View {
                 herdAuthorization.refresh()
                 guard !runtime.dataAccessMode.isRecoveryMode else { return }
                 herdDirectory.refresh(reportErrors: false)
+                (runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly)?.reverifyDeferredAccount()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
+                    (runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly)?.reverifyDeferredAccount()
                     storageActivity.refresh()
                     herdAuthorization.refresh()
                     if !runtime.dataAccessMode.isRecoveryMode {
@@ -966,75 +1100,23 @@ private struct RootAppView: View {
     }
 }
 
-private struct AccountProtectionView: View {
-    let error: CloudKitStoreAccessError
-    let enableCloud: (() -> Void)?
-    let cancelActivation: (() -> Void)?
-    let retry: () -> Void
-    @State private var showDiagnostics = false
+/// Explicitly opened from Settings; never replaces the launch interface.
+struct StartupStorageDiagnosticsView: View {
     @StateObject private var recovery: RecoveryModeController
 
-    init(
-        error: CloudKitStoreAccessError, storeURL: URL?,
-        enableCloud: (() -> Void)?, cancelActivation: (() -> Void)?,
-        retry: @escaping () -> Void
-    ) {
-        self.error = error
-        self.enableCloud = enableCloud
-        self.cancelActivation = cancelActivation
-        self.retry = retry
+    init(message: String, storeURL: URL?) {
         _recovery = StateObject(wrappedValue: RecoveryModeController(
             context: RecoveryModeContext(
-                startupError: error.localizedDescription, hasInMemoryStore: false, storeURL: storeURL
+                startupError: message, hasInMemoryStore: false, storeURL: storeURL
             ),
             automaticallyRefreshDiagnostics: false
         ))
     }
 
     var body: some View {
-        NavigationStack {
-            ContentUnavailableView {
-                if error == .accountTemporarilyUnavailable {
-                    Label("iCloud Temporarily Unavailable", systemImage: "icloud.slash")
-                } else {
-                    Label("Herd Storage Protected", systemImage: "lock.icloud")
-                }
-            } description: {
-                if error == .adoptionRequired {
-                    Text("yaHerd cannot connect to existing iCloud Herds because an unverified local iCloud cache already exists. Its files and your original local Herds have been left untouched. Return to local storage to continue without syncing.")
-                } else {
-                    Text(error.localizedDescription)
-                }
-            } actions: {
-                if let enableCloud {
-                    Button("Resume iCloud Sync", action: enableCloud)
-                        .buttonStyle(.bordered)
-                } else if error != .adoptionRequired {
-                    Button("Try Again", action: retry)
-                        .buttonStyle(.bordered)
-                }
-                if let cancelActivation {
-                    Button("Return to Local Storage", action: cancelActivation)
-                        .buttonStyle(.bordered)
-                }
-                Button("Storage Diagnostics") {
-                    recovery.refreshDiagnostics()
-                    showDiagnostics = true
-                }
-                .buttonStyle(.bordered)
-            }
-            .tint(.primary)
-            .sheet(isPresented: $showDiagnostics) {
-                NavigationStack {
-                    RecoveryModeView(controller: recovery)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { showDiagnostics = false }
-                            }
-                        }
-                }
-            }
-        }
+        RecoveryModeView(controller: recovery)
+            .task { recovery.refreshDiagnostics() }
+            .settingsSaveAndCloseToolbar()
     }
 }
 

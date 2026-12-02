@@ -21,6 +21,10 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         assembly.contextFactory.beginRuntimeReload()
     }
 
+    func reverifyDeferredAccount() {
+        assembly.contextFactory.reverifyDeferredAccount()
+    }
+
     func closeForRuntimeReload() async -> Bool {
         await assembly.contextFactory.closeForRuntimeReload()
     }
@@ -108,6 +112,15 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
             assembly: assembly,
             currentHerdID: herdID
         )
+    }
+
+    /// Supply the normal Home and Settings graph while protected stores have
+    /// not been opened. No placeholder Herd, persistent writes or selected
+    /// Herd preference is created.
+    static func unopenedStorage() async throws -> CoreDataAppPersistenceAssembly {
+        let assembly = try await CoreDataPersistenceAssembly.inMemory()
+        assembly.contextFactory.disableRecoveryWrites()
+        return CoreDataAppPersistenceAssembly(assembly: assembly, currentHerdID: nil)
     }
 
     /// Probe the chosen Herd through the same loaded stores without changing
