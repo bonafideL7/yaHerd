@@ -4,7 +4,7 @@ enum HomeSuggestionLayout {
     static let sectionCornerRadius: CGFloat = 32
     static let cardSpacing: CGFloat = 12
     static let carouselHorizontalPadding: CGFloat = 12
-    static let carouselVerticalPadding: CGFloat = 6
+    static let carouselVerticalPadding: CGFloat = 4
     static let cardCornerRadius: CGFloat = 24
     static let minimumCardWidth: CGFloat = 280
     static let maximumCardWidth: CGFloat = 360
@@ -118,24 +118,20 @@ struct HomeSuggestionCard<Action: View>: View {
         self.action = action()
     }
 
+    private var usesCompactTextLayout: Bool { dynamicTypeSize <= .large }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
                 HomeSuggestionIcon(systemImage: systemImage, tint: tint)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 6)
+                Text(title)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(usesCompactTextLayout ? 2 : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
 
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
@@ -143,22 +139,29 @@ struct HomeSuggestionCard<Action: View>: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 28, height: 28)
                         .modifier(HomeGlassControlBackground(cornerRadius: 14, tint: tint))
-                        .contentShape(Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Delete \(title) suggestion")
+                .accessibilityLabel("Dismiss \(title) suggestion")
             }
 
-            HStack(spacing: 8) {
-                action
-
-                Spacer(minLength: 0)
+            Group {
+                if usesCompactTextLayout {
+                    Text(subtitle)
+                        .lineLimit(2, reservesSpace: true)
+                } else {
+                    Text(subtitle)
+                }
             }
-            .padding(.leading, 44)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            action
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 12)
-        .padding(.bottom, 9)
+        .padding(12)
         .fixedSize(horizontal: false, vertical: true)
         .containerRelativeFrame(.horizontal) { containerWidth, _ in
             HomeSuggestionLayout.cardWidth(
