@@ -734,6 +734,19 @@ struct HerdDirectoryView: View {
     @State private var creationTask: Task<Void, Never>?
     @State private var showsCreatePrompt = false
     @State private var newHerdName = ""
+    @State private var showsRenamePrompt = false
+    @State private var renameTarget: AccessibleHerd?
+    @State private var renamedHerdName = ""
+    @State private var renameTask: Task<Void, Never>?
+
+    private var isEditingHerd: Bool { isCreating || renameTask != nil }
+    private var canRenameCurrentHerd: Bool {
+        !dataAccessMode.isRecoveryMode && !hasSelectionChange &&
+            !isEditingHerd && !isCommittingSelection && sharingTask == nil &&
+            sharing?.isPreparing != true && sharing?.isStopping != true && sharing?.isLeaving != true &&
+            storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess != true &&
+            herdAuthorization?.canUpdate == true
+    }
 
     private var isOpeningHerd: Bool { openingState.isOpening }
     private var isCommittingSelection: Bool { isOpeningHerd || pendingHerd != nil }
@@ -744,7 +757,7 @@ struct HerdDirectoryView: View {
         draftHerd != nil && displayedSelectionRoot != directory.selectedHerd?.rootIdentity
     }
     private var canCommitSettings: Bool {
-        guard !isCreating, !isCommittingSelection, sharingTask == nil,
+        guard !isEditingHerd, !isCommittingSelection, sharingTask == nil,
               sharing?.isPreparing != true, sharing?.isStopping != true,
               sharing?.isLeaving != true else { return false }
         if !hasSelectionChange { return true }
@@ -810,6 +823,9 @@ struct HerdDirectoryView: View {
             Text(sharing?.errorMessage ?? "Sharing is unavailable.")
         }
         .onChange(of: directory.selectedHerdID) { _, _ in
+            renameTask?.cancel()
+            showsRenamePrompt = false
+            renameTarget = nil
             sharingTask?.cancel()
             showsLeaveConfirmation = false
             showsStopConfirmation = false
@@ -818,6 +834,9 @@ struct HerdDirectoryView: View {
         }
         .onChange(of: storageActivity?.snapshot.cloud?.accessState) { _, state in
             if state?.blocksHerdAccess == true {
+                renameTask?.cancel()
+                showsRenamePrompt = false
+                renameTarget = nil
                 sharingTask?.cancel()
                 sharing?.presentation = nil
             }
@@ -859,12 +878,13 @@ struct HerdDirectoryView: View {
             validationTask = nil
             openingState.cancel()
             creationTask?.cancel()
+            renameTask?.cancel()
             sharingTask?.cancel()
         }
         .alert("Create Herd", isPresented: $showsCreatePrompt) {
             TextField("Herd name", text: $newHerdName)
             Button("Create") {
-                guard !isCreating, !isCommittingSelection, directory.canCreateHerd else { return }
+                guard !isEditingHerd, !isCommittingSelection, directory.canCreateHerd else { return }
                 validationTask?.cancel()
                 pendingHerd = nil
                 isCreating = true
@@ -895,6 +915,27 @@ struct HerdDirectoryView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Create a separate owned Herd with its own animals and pastures.")
+        }
+        .alert("Rename Herd", isPresented: $showsRenamePrompt, presenting: renameTarget) { herd in
+            TextField("Herd name", text: $renamedHerdName)
+            Button("Save") {
+                guard canRenameCurrentHerd else { return }
+                let name = renamedHerdName
+                renameTask = Task { @MainActor in
+                    defer { renameTask = nil }
+                    do {
+                        try await directory.renameCurrentHerd(to: name, expectedRoot: herd)
+                    } catch is CancellationError {
+                        // The original selection or account is no longer active.
+                    } catch {
+                        if !Task.isCancelled { directory.report(error) }
+                    }
+                }
+            }
+            .disabled(renamedHerdName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: { herd in
+            Text("Change the name of \"\(herd.name)\" without changing its animals, pastures or sharing access.")
         }
         .alert("Herd Unavailable", isPresented: Binding(
             get: { directory.errorMessage != nil },
@@ -940,6 +981,9 @@ struct HerdDirectoryView: View {
                             Text(herd.category == .owned ? "Owned" : "Shared")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            Text(recordCountDescription(for: herd))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             if let sharing = sharingDescription(for: herd.sharingMetadata) {
                                 Text(sharing)
                                     .font(.caption)
@@ -949,13 +993,15 @@ struct HerdDirectoryView: View {
                         Spacer()
                         if displayedSelectionRoot == herd.rootIdentity {
                             Image(systemName: "checkmark")
+                                .foregroundStyle(Color.accentColor)
                                 .accessibilityLabel("Selected Herd")
                         }
                     }
                     .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityAddTraits(displayedSelectionRoot == herd.rootIdentity ? .isSelected : [])
-                .disabled(dataAccessMode.isRecoveryMode || isCreating || isCommittingSelection ||
+                .disabled(dataAccessMode.isRecoveryMode || isEditingHerd || isCommittingSelection ||
                           sharingTask != nil || sharing?.isStopping == true || sharing?.isLeaving == true ||
                           storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess == true)
             }
@@ -971,7 +1017,7 @@ struct HerdDirectoryView: View {
                 Button("Retry Loading Herds") {
                     directory.refresh()
                 }
-                .disabled(isCreating || isCommittingSelection)
+                .disabled(isEditingHerd || isCommittingSelection)
             } else if directory.inventoryState == .ambiguous {
                 Label("Some Herds have duplicate identities and cannot be opened. Other available Herds can still be selected.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
@@ -1018,6 +1064,7 @@ struct HerdDirectoryView: View {
             if hasSelectionChange {
                 Text("Tap the checkmark in the toolbar to apply your Herd selection. Sharing and permissions below refer to the current Herd until then.")
             }
+            Text("Counts include animal records and pastures downloaded to this device. Additional records may still be syncing.")
         }
     }
 
@@ -1034,7 +1081,7 @@ struct HerdDirectoryView: View {
                         systemImage: "plus"
                     )
                 }
-                .disabled(isCreating || isCommittingSelection || sharingTask != nil || !directory.canCreateHerd)
+                .disabled(isEditingHerd || isCommittingSelection || sharingTask != nil || !directory.canCreateHerd)
             } footer: {
                 Text("Creating a Herd adds a separate owned Herd. It does not join an invitation or replace incomplete imported records.")
             }
@@ -1071,6 +1118,20 @@ struct HerdDirectoryView: View {
            let herdAuthorization {
             Section {
                 LabeledContent("Herd", value: herd.name)
+                if !dataAccessMode.isRecoveryMode, herdAuthorization.canUpdate {
+                    Button {
+                        renameTarget = herd
+                        renamedHerdName = herd.name
+                        showsRenamePrompt = true
+                    } label: {
+                        if renameTask != nil {
+                            ProgressView("Renaming Herd")
+                        } else {
+                            Label("Rename Herd", systemImage: "pencil")
+                        }
+                    }
+                    .disabled(!canRenameCurrentHerd)
+                }
                 LabeledContent("Membership", value: herd.category == .owned ? "Owner" : "Participant")
                 if let description = sharingDescription(for: herd.sharingMetadata) {
                     LabeledContent("Sharing") {
@@ -1119,14 +1180,14 @@ struct HerdDirectoryView: View {
                         )
                     }
                 }
-                .disabled(hasSelectionChange || isCreating || isCommittingSelection || sharing.isPreparing || sharing.isStopping ||
+                .disabled(hasSelectionChange || isEditingHerd || isCommittingSelection || sharing.isPreparing || sharing.isStopping ||
                           sharing.isLeaving || sharingTask != nil || herdAuthorization?.authorization.canManageSharing != true)
                 if herd.sharingMetadata.hasParticipantAccess {
                     Button("Stop Sharing", role: .destructive) {
                         stopRoot = herd.rootIdentity
                         showsStopConfirmation = true
                     }
-                    .disabled(hasSelectionChange || sharing.isPreparing || sharing.isStopping || sharing.isLeaving || isCreating || isCommittingSelection ||
+                    .disabled(hasSelectionChange || sharing.isPreparing || sharing.isStopping || sharing.isLeaving || isEditingHerd || isCommittingSelection ||
                               herdAuthorization?.authorization.canManageSharing != true)
                     if sharing.isStopping { ProgressView("Removing participant access") }
                 }
@@ -1156,7 +1217,7 @@ struct HerdDirectoryView: View {
                 Button("Leave Shared Herd", role: .destructive) {
                     showsLeaveConfirmation = true
                 }
-                .disabled(hasSelectionChange || sharing.isLeaving || isCommittingSelection || isCreating)
+                .disabled(hasSelectionChange || sharing.isLeaving || isCommittingSelection || isEditingHerd)
                 if sharing.isLeaving { ProgressView("Leaving shared Herd") }
             } header: {
                 Text("Shared Herd — \(herd.name)")
@@ -1191,30 +1252,45 @@ struct HerdDirectoryView: View {
         }
     }
 
+    private func recordCountDescription(for herd: AccessibleHerd) -> String {
+        let animals = herd.animalRecordCount.map { "\($0) animal \($0 == 1 ? "record" : "records")" }
+            ?? "Animal count unavailable"
+        let pastures = herd.pastureCount.map { "\($0) \($0 == 1 ? "pasture" : "pastures")" }
+            ?? "Pasture count unavailable"
+        return "\(animals) · \(pastures)"
+    }
+
     private func sharingDescription(for metadata: HerdSharingMetadata) -> String? {
         switch metadata {
         case .notConfigured:
-            return nil
+            return "iCloud sharing unavailable"
         case .noCachedShare:
-            return "Not shared (last known)"
+            return "Not shared — status not verified"
         case .unavailable:
             return "Sharing information unavailable"
         case let .shared(access, accepted, pending):
             switch access {
             case .owner:
                 if let accepted, let pending {
-                    if accepted == 0 && pending == 0 { return "Not shared (last known)" }
-                    return "\(accepted) accepted · \(pending) pending (local)"
+                    if accepted == 0 && pending == 0 { return "Not shared — status not verified" }
+                    var statuses: [String] = []
+                    if accepted > 0 {
+                        statuses.append("\(accepted) accepted \(accepted == 1 ? "participant" : "participants")")
+                    }
+                    if pending > 0 {
+                        statuses.append("\(pending) pending \(pending == 1 ? "invitation" : "invitations")")
+                    }
+                    return statuses.joined(separator: " · ") + " — status not verified"
                 }
-                return "Share owner (local)"
+                return "Share owner — status not verified"
             case .readOnly:
                 return "Editing access required — contact the owner"
             case .readWrite:
-                return "Collaborating participant (last known)"
+                return "Participant — status not verified"
             case .pending:
-                return "Invitation pending (last known)"
+                return "Invitation pending — status not verified"
             case .removed:
-                return "Access removed (last known)"
+                return "Access removed — status not verified"
             case .unknown:
                 return "Share access unknown"
             }

@@ -312,6 +312,23 @@ final class HerdDirectoryController {
         return created
     }
 
+    /// Rename the active root without changing the draft or live selection.
+    func renameCurrentHerd(to name: String, expectedRoot: AccessibleHerd) async throws {
+        try Task.checkCancellation()
+        let accessible = try readAccessibleHerds()
+        guard selection.currentHerdID == expectedRoot.id,
+              selection.selectedRootIdentity == expectedRoot.rootIdentity,
+              accessible.contains(where: {
+                  $0.id == expectedRoot.id && $0.rootIdentity == expectedRoot.rootIdentity
+              }) else {
+            throw HerdDirectoryError.pendingHerdUnavailable
+        }
+        let renamed = try await repository.renameCurrentHerd(to: name)
+        if !refresh(reportErrors: false), !Task.isCancelled {
+            errorMessage = "The Herd was renamed to \"\(renamed.name)\", but the list could not be reloaded. Retry loading Herds."
+        }
+    }
+
     private func readAccessibleHerds() throws -> [AccessibleHerd] {
         do {
             let importState = readImportState()
