@@ -97,7 +97,8 @@ enum CloudKitStoreAccountBinding {
     // CloudKit login. Apple's opaque token supports object equality; the
     // archived bytes themselves are not a stable identity.
     private static func archiveLocalIdentity() -> Data? {
-        guard let token = FileManager.default.ubiquityIdentityToken else { return nil }
+        guard let token = FileManager.default.ubiquityIdentityToken as? NSObject,
+              token is NSSecureCoding else { return nil }
         guard let archive = try? NSKeyedArchiver.archivedData(
             withRootObject: token, requiringSecureCoding: true
         ), matchesLocalIdentity(archive) else { return nil }
@@ -187,6 +188,7 @@ enum CloudKitStoreAccountBinding {
         }
 
         let cloud = CKContainer(identifier: CoreDataPersistentContainer.cloudKitContainerIdentifier)
+        let originalToken = FileManager.default.ubiquityIdentityToken
         let localIdentity = localIdentityDigest()
         let localIdentityArchive = archiveLocalIdentity()
         // This path always establishes the exact CloudKit identity. The local
@@ -234,8 +236,15 @@ enum CloudKitStoreAccountBinding {
 
         // An account transition during the asynchronous CloudKit identity
         // lookup must not authorize a cached store, even before notifications arrive.
-        guard localIdentityDigest() == localIdentity,
-              localIdentityArchive.map({ matchesLocalIdentity($0) }) ?? (archiveLocalIdentity() == nil) else {
+        let currentToken = FileManager.default.ubiquityIdentityToken
+        let tokenUnchanged: Bool
+        switch (originalToken, currentToken) {
+        case (nil, nil): tokenUnchanged = true
+        case (let previous?, let current?): tokenUnchanged = previous.isEqual(current)
+        default: tokenUnchanged = false
+        }
+        guard tokenUnchanged, localIdentityDigest() == localIdentity,
+              localIdentityArchive.map({ matchesLocalIdentity($0) }) ?? true else {
             ReliabilityLog.persistenceEvent("icloud-account-verification-invalidated", detail: "local identity changed during verification")
             throw CloudKitStoreAccessError.accountUnavailable
         }
@@ -245,7 +254,8 @@ enum CloudKitStoreAccountBinding {
             }
             // Refresh corroborating evidence only after exact CloudKit
             // identity verification, never during an offline fallback.
-            if !matchesLocalIdentity(existing),
+            if (!matchesLocalIdentity(existing) ||
+                (existing.localIdentityArchive == nil && localIdentityArchive != nil)),
                localIdentityArchive != nil || localIdentity != nil {
                 do {
                     let candidate = try JSONEncoder().encode(Binding(
