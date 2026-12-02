@@ -569,6 +569,7 @@ final class CoreDataPersistentContainer {
     static let storeFileName = "yaHerd.sqlite"
     static let sharedStoreFileName = "yaHerd-shared.sqlite"
     static let remoteStoreChangeNotification = Notification.Name.NSPersistentStoreRemoteChange
+    static let accountStatusChangedNotification = Notification.Name.CKAccountChanged
     static let herdImportStateChanged = Notification.Name("yaHerd.herdImportStateChanged")
     static let storageActivityChanged = Notification.Name("yaHerd.storageActivityChanged")
     // Must match the app's CloudKit capability when that capability is enabled.
@@ -1119,7 +1120,7 @@ final class CoreDataPersistentContainer {
             }
         }
         let accountObserver = NotificationCenter.default.addObserver(
-            forName: .CKAccountChanged, object: nil, queue: nil, using: recheck
+            forName: accountStatusChangedNotification, object: nil, queue: nil, using: recheck
         )
         let identityObserver = NotificationCenter.default.addObserver(
             forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: recheck

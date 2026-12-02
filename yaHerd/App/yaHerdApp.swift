@@ -5,7 +5,6 @@
 //  Created by mm on 11/28/25.
 //
 
-import CloudKit
 import SwiftUI
 
 @main
@@ -94,8 +93,11 @@ struct yaHerdApp: App {
                 bootstrapStarted = true
                 await openApplication()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)
-                .receive(on: DispatchQueue.main)) { _ in
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: CoreDataPersistentContainer.accountStatusChangedNotification
+                ).receive(on: DispatchQueue.main)
+            ) { _ in
                 guard case .accountProtectionBlocked(.accountTemporarilyUnavailable, _) = bootstrapState else { return }
                 retryStartup()
             }
