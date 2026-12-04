@@ -1039,12 +1039,15 @@ private struct RootAppView: View {
         return storageActivity.startupStatus?.attemptedPreference.usesSeparateStore == true
     }
 
-    // Reattachment retires the current coordinator, so never perform it while
-    // an editor, workflow, Settings sheet or another window may be active.
+    // Reattachment retires the whole runtime, not only its visible tab.
+    // A Herd or Search destination may keep an editor or a local sheet alive
+    // after switching to Home. Let each stack return to its root normally
+    // rather than removing it without its own save/discard handling.
     private var canAutomaticallyResumeMirroring: Bool {
         storageActivity.startupStatus?.canResumeMirroring == true &&
             scenePhase == .active && navigation.selectedTab == .home &&
             navigation.isHomeRootVisible &&
+            navigation.herdRouter.path.isEmpty && navigation.herdRouter.searchPath.isEmpty &&
             navigation.presentedSheet == nil && navigation.fullScreenWorkflow == nil &&
             (hasRestoredNavigation || herdSelection.currentHerdID == nil) &&
             UIApplication.shared.connectedScenes.count <= 1
