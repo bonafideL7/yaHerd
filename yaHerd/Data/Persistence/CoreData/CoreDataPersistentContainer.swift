@@ -23,6 +23,7 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
     case adoptionRequired
     case bindingUnavailable
     case mirroredStoreRequiresCloudKit
+    case storeRetirementFailed
 
     var errorDescription: String? {
         switch self {
@@ -42,6 +43,8 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
             "The local account binding could not be read or saved. Existing files have not been replaced."
         case .mirroredStoreRequiresCloudKit:
             "These files may contain iCloud data. Open them in the iCloud-enabled build using their original account. Local-only mode cannot safely expose them."
+        case .storeRetirementFailed:
+            "Storage could not be safely closed. Reopen yaHerd before attempting another storage connection. Existing records have not been replaced."
         }
     }
 }
@@ -139,6 +142,34 @@ enum CloudKitStoreAccountBinding {
               binding.accountDigest.count == 32,
               (binding.environment ?? "Development") == environment else { return false }
         return matchesLocalIdentity(binding)
+    }
+
+    /// The private SQLite store is local application data. Its binding
+    /// identifies the permitted remote destination, not the local device owner.
+    /// No shared store or mirroring delegate may be attached on this path.
+    static func validateOwnedLocalStore(at privateURL: URL) throws {
+        guard FileManager.default.fileExists(atPath: privateURL.path),
+              let data = try? Data(contentsOf: bindingURL(for: privateURL)),
+              let binding = try? JSONDecoder().decode(Binding.self, from: data),
+              binding.accountDigest.count == 32 else {
+            throw CloudKitStoreAccessError.bindingUnavailable
+        }
+        guard (binding.environment ?? "Development") == environment else {
+            throw CloudKitStoreAccessError.differentEnvironment
+        }
+    }
+
+    /// Preflight is performed with the owned store still available locally.
+    /// It neither opens stores nor changes their binding. Mirroring attachment
+    /// performs a fresh check, so a preflight is never an authorization grant.
+    static func verifyExistingAccountForMirroring(at privateURL: URL) async throws {
+        _ = try await verifyAndBind(
+            privateURL: privateURL,
+            sharedURL: privateURL.deletingLastPathComponent()
+                .appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName),
+            allowLocalAdoption: false, requiresExistingBinding: true,
+            updateLocalIdentity: false
+        )
     }
 
     private static func isTransientTransportFailure(_ error: Error) -> Bool {
@@ -432,6 +463,7 @@ struct CloudStorageActivity: Equatable, Sendable {
     let owned: CloudStoreActivity?
     let shared: CloudStoreActivity?
     var accountVerificationDeferred = false
+    var requiresOwnedStoreFallback = false
 }
 
 struct StorageActivitySnapshot: Equatable, Sendable {
@@ -593,6 +625,10 @@ private final class HerdImportResults: Sendable {
         state.withLock { $0.accountVerificationDeferred || $0.accountCheckPending }
     }
 
+    var accountCheckInProgress: Bool {
+        state.withLock { $0.accountCheckRunning }
+    }
+
     var accountCheckGeneration: UInt64 {
         state.withLock { $0.accountCheckGeneration }
     }
@@ -600,14 +636,14 @@ private final class HerdImportResults: Sendable {
     /// Enable runtime monitoring only after one uninterrupted startup check.
     /// Notifications during startup invalidate the candidate, but cannot start
     /// a competing verification or cause a stale result to authorize a store.
-    func finishInitialAccountCheck(generation: UInt64, locallyVerified: Bool = false) -> Bool {
+    func finishInitialAccountCheck(generation: UInt64) -> Bool {
         state.withLock {
             guard !$0.accountMonitoringStopped, !$0.accountChanged,
                   $0.accountCheckGeneration == generation else { return false }
             $0.accountCheckPending = false
             $0.accountCheckRunning = false
-            $0.accountCheckAllowsLocalAccess = locallyVerified
-            $0.accountVerificationDeferred = locallyVerified
+            $0.accountCheckAllowsLocalAccess = false
+            $0.accountVerificationDeferred = false
             $0.accountMonitoringEnabled = true
             return true
         }
@@ -713,7 +749,6 @@ final class CoreDataPersistentContainer {
     private let cloudKitEventObserver: (any NSObjectProtocol)?
     private let accountObservers: [any NSObjectProtocol]
     private let importResults: HerdImportResults?
-    private let pausedAccountResults: HerdImportResults?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
     private(set) var isRetiring = false
@@ -725,7 +760,6 @@ final class CoreDataPersistentContainer {
     func beginRuntimeReload() {
         isRetiring = true
         importResults?.stopAccountMonitoring()
-        pausedAccountResults?.stopAccountMonitoring()
         historyWakeups?.finish()
     }
 
@@ -760,19 +794,19 @@ final class CoreDataPersistentContainer {
             guard let identifier else { return nil }
             return activitiesByID[identifier]
         }
+        let accessState = herdImportState
         return CloudStorageActivity(
-            accessState: herdImportState,
+            accessState: accessState,
             owned: activity(for: Self.storeFileName),
             shared: activity(for: Self.sharedStoreFileName),
-            accountVerificationDeferred: importResults?.accountVerificationDeferred == true
+            accountVerificationDeferred: importResults?.accountVerificationDeferred == true,
+            requiresOwnedStoreFallback: !isRetiring && accessState.blocksHerdAccess &&
+                (accessState == .accountChanged || importResults?.accountCheckInProgress == false)
         )
     }
 
     var herdImportState: HerdImportState {
         if isRetiring { return .accountUnavailable }
-        if let pausedState = pausedAccountResults?.importState(for: []), pausedState.blocksHerdAccess {
-            return pausedState
-        }
         guard let importResults else { return .localOnly }
         return importResults.importState(for: container.persistentStoreCoordinator.persistentStores.map(\.identifier))
     }
@@ -784,7 +818,6 @@ final class CoreDataPersistentContainer {
         cloudKitEventObserver: (any NSObjectProtocol)? = nil,
         accountObservers: [any NSObjectProtocol] = [],
         importResults: HerdImportResults? = nil,
-        pausedAccountResults: HerdImportResults? = nil,
         historyWakeups: CoreDataHistoryWakeups? = nil,
         historyObserver: (any NSObjectProtocol)? = nil
     ) {
@@ -794,7 +827,6 @@ final class CoreDataPersistentContainer {
         self.cloudKitEventObserver = cloudKitEventObserver
         self.accountObservers = accountObservers
         self.importResults = importResults
-        self.pausedAccountResults = pausedAccountResults
         self.historyWakeups = historyWakeups
         self.historyObserver = historyObserver
     }
@@ -807,7 +839,6 @@ final class CoreDataPersistentContainer {
         guard !observersRemoved else { return }
         observersRemoved = true
         importResults?.stopAccountMonitoring()
-        pausedAccountResults?.stopAccountMonitoring()
         if let historyObserver {
             NotificationCenter.default.removeObserver(historyObserver)
         }
@@ -831,10 +862,11 @@ final class CoreDataPersistentContainer {
         )
     }
 
-    /// Open only the owned private store, without mirroring. The original
-    /// account must still be verified and shared records are never attached.
+    /// Open the original owned private store without network authorization.
+    /// Retain its binding and persistent history; never attach the shared store.
     static func loadPausedCloudKit(storeURL: URL) async throws -> CoreDataPersistentContainer {
-        try await load(
+        try CloudKitStoreAccountBinding.validateOwnedLocalStore(at: storeURL)
+        return try await load(
             storeURL: storeURL, storeType: NSSQLiteStoreType,
             accessMode: .readWrite, pausedCloudKit: true
         )
@@ -916,20 +948,25 @@ final class CoreDataPersistentContainer {
     static func loadCloudKit(
         storeURL: URL,
         mirroringEnabled: Bool,
-        allowLocalAdoption: Bool = false
+        allowLocalAdoption: Bool = false,
+        requiresExistingBinding: Bool = false
     ) async throws -> CoreDataPersistentContainer {
         let descriptions = cloudKitStoreDescriptions(privateStoreURL: storeURL)
         if !mirroringEnabled {
             descriptions.forEach { $0.cloudKitContainerOptions = nil }
         }
-        return try await loadCloudKit(storeDescriptions: descriptions, allowLocalAdoption: allowLocalAdoption)
+        return try await loadCloudKit(
+            storeDescriptions: descriptions, allowLocalAdoption: allowLocalAdoption,
+            requiresExistingBinding: requiresExistingBinding
+        )
     }
 
     /// The same dual-store loading path can be exercised with mirroring disabled
     /// in unsigned simulator tests; production descriptions retain CloudKit options.
     static func loadCloudKit(
         storeDescriptions: [NSPersistentStoreDescription],
-        allowLocalAdoption: Bool = false
+        allowLocalAdoption: Bool = false,
+        requiresExistingBinding: Bool = false
     ) async throws -> CoreDataPersistentContainer {
         guard storeDescriptions.count == 2 else {
             throw CoreDataPersistenceError.storeLoadFailed(
@@ -1075,7 +1112,8 @@ final class CoreDataPersistentContainer {
             if let importResults {
                 try await verifyAccountBeforeAttachment(
                     privateURL: privateURL, sharedURL: sharedURL, results: importResults,
-                    allowLocalAdoption: allowLocalAdoption
+                    allowLocalAdoption: allowLocalAdoption,
+                    requiresExistingBinding: requiresExistingBinding
                 )
             }
             try await withCheckedThrowingContinuation {
@@ -1112,11 +1150,12 @@ final class CoreDataPersistentContainer {
             }
         } catch {
             // All load callbacks have finished. A partially opened topology
-            // must not remain attached while read-only recovery inspects disk.
+            // must be detached before another coordinator opens its files.
             do {
                 try detachStores(from: container)
             } catch {
                 ReliabilityLog.persistenceSaveFailure("partial-store-detach", error: error)
+                throw CloudKitStoreAccessError.storeRetirementFailed
             }
             throw error
         }
@@ -1142,7 +1181,7 @@ final class CoreDataPersistentContainer {
 
     private static func verifyAccountBeforeAttachment(
         privateURL: URL, sharedURL: URL, results: HerdImportResults,
-        allowLocalAdoption: Bool, requiresExistingBinding: Bool = false
+        allowLocalAdoption: Bool, requiresExistingBinding: Bool
     ) async throws {
         // A notification can arrive during the account lookup. Keep startup
         // verification serial until a result covers the latest notification.
@@ -1150,19 +1189,13 @@ final class CoreDataPersistentContainer {
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let generation = results.accountCheckGeneration
-            // Previously authorized stores open from local identity evidence.
-            // Do not put an account-status or user-record network call on startup.
-            if CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL) {
-                if results.finishInitialAccountCheck(generation: generation, locallyVerified: true) {
-                    ReliabilityLog.persistenceEvent("icloud-account-local-authorized")
-                    return
-                }
-                continue
-            }
+            // A cached device token is only local evidence. It must not
+            // authorize attaching a native mirroring delegate. The app opens
+            // owned data independently and reaches this path to start sync.
             do {
                 _ = try await CloudKitStoreAccountBinding.verifyAndBind(
                     privateURL: privateURL, sharedURL: sharedURL,
-                    allowLocalAdoption: attempt == 0 && allowLocalAdoption,
+                    allowLocalAdoption: attempt == 0 && allowLocalAdoption && !requiresExistingBinding,
                     requiresExistingBinding: requiresExistingBinding
                 )
             } catch CloudKitStoreAccessError.accountTemporarilyUnavailable
@@ -1251,7 +1284,7 @@ final class CoreDataPersistentContainer {
     /// notifications also recheck, including while temporarily unavailable.
     func reverifyDeferredAccount() {
         guard !isRetiring, let storeURL,
-              let results = importResults ?? pausedAccountResults else { return }
+              let results = importResults else { return }
         Self.scheduleAccountCheck(privateURL: storeURL, results: results,
                                   historyWakeups: historyWakeups, onlyIfDeferred: true)
     }
@@ -1398,31 +1431,7 @@ final class CoreDataPersistentContainer {
         }
         container.persistentStoreDescriptions = [description]
 
-        let pausedResults = pausedCloudKit ? HerdImportResults() : nil
-        let accountObservers: [any NSObjectProtocol]
-        if let pausedResults, let storeURL {
-            accountObservers = observeAccountChanges(privateURL: storeURL, results: pausedResults)
-        } else {
-            accountObservers = []
-        }
-        var loaded = false
-        defer {
-            if !loaded {
-                pausedResults?.stopAccountMonitoring()
-                for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
-            }
-        }
         do {
-            if let pausedResults {
-                guard let storeURL, FileManager.default.fileExists(atPath: storeURL.path) else {
-                    throw CloudKitStoreAccessError.bindingUnavailable
-                }
-                try await verifyAccountBeforeAttachment(
-                    privateURL: storeURL,
-                    sharedURL: storeURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
-                    results: pausedResults, allowLocalAdoption: false, requiresExistingBinding: true
-                )
-            }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 container.loadPersistentStores { _, error in
                     if let error {
@@ -1437,9 +1446,6 @@ final class CoreDataPersistentContainer {
                     }
                 }
             }
-            if pausedResults?.importState(for: []) == .accountChanged {
-                throw CloudKitStoreAccessError.differentAccount
-            }
         } catch {
             do {
                 try detachStores(from: container)
@@ -1448,15 +1454,11 @@ final class CoreDataPersistentContainer {
             }
             throw error
         }
-        loaded = true
-
         let loadedStoreURL = container.persistentStoreCoordinator.persistentStores.first?.url
         return CoreDataPersistentContainer(
             container: container,
             accessMode: accessMode,
-            storeURL: loadedStoreURL ?? storeURL,
-            accountObservers: accountObservers,
-            pausedAccountResults: pausedResults
+            storeURL: loadedStoreURL ?? storeURL
         )
     }
 

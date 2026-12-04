@@ -71,7 +71,8 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         using assembly: CoreDataPersistenceAssembly,
         requestedHerdID: UUID? = nil,
         rememberRequestedHerd: Bool = false,
-        selectionPreferences: UserDefaults? = .standard
+        selectionPreferences: UserDefaults? = .standard,
+        rememberAutomaticChoice: Bool = true
     ) -> CoreDataAppPersistenceAssembly {
         let selection = AppCurrentHerdSelection(defaults: selectionPreferences)
         let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
@@ -89,7 +90,8 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
                     from: inventory.herds,
                     allowAutomaticChoice: inventory.ambiguousHerdIDs.isEmpty &&
                         !importState.blocksHerdAccess &&
-                        (importState != .localOnly || !inventory.hasIncompleteRoots)
+                        (importState != .localOnly || !inventory.hasIncompleteRoots),
+                    remember: rememberAutomaticChoice
                 )
             }
         } catch {

@@ -20,6 +20,10 @@ final class AppCurrentHerdSelection: CurrentHerdSelectionReading {
     var hasRememberedHerd: Bool {
         rememberedHerdID != nil
     }
+    var isRememberedSelection: Bool {
+        guard let activeHerd else { return false }
+        return rememberedAccessibleHerd(from: [activeHerd]) != nil
+    }
 
     private var rememberedHerdID: UUID? {
         UUID(uuidString: defaults?.string(forKey: preferenceKey) ?? "")
@@ -66,9 +70,12 @@ final class AppCurrentHerdSelection: CurrentHerdSelectionReading {
         return herd
     }
 
-    func restoreAccessibleHerd(from accessibleHerds: [AccessibleHerd], allowAutomaticChoice: Bool = true) {
+    func restoreAccessibleHerd(
+        from accessibleHerds: [AccessibleHerd], allowAutomaticChoice: Bool = true,
+        remember: Bool = true
+    ) {
         if let herd = startupCandidate(from: accessibleHerds, allowAutomaticChoice: allowAutomaticChoice) {
-            activate(herd, remember: true)
+            activate(herd, remember: remember)
         }
     }
 

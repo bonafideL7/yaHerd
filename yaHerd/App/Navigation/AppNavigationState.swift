@@ -528,6 +528,9 @@ struct RepositoryAppNavigationRestorationValidator: AppNavigationRestorationVali
 @Observable
 final class AppNavigationState {
     var selectedTab: AppTab = .home
+    // Transient visibility of the actual Home navigation root. A selected
+    // Home tab alone does not imply that its nested editors are closed.
+    var isHomeRootVisible = false
     var selectedHerdID: UUID?
     var selectedHerdRootIdentity: URL?
     let herdRouter = HerdRouter()

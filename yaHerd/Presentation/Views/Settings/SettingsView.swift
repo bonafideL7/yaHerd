@@ -237,7 +237,7 @@ private struct StorageActivityView: View {
             Button("Turn Off Sync") { applicationSettings.iCloudStoragePreference = preference.paused }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("On the next launch, owned records remain on this device. Shared Herds from other owners will not be available. Verify recent changes on another device first; local changes may not have reached iCloud. The original Apple Account is still required to protect previously synchronized records. Turning sync back on resumes the same stores.")
+            Text("On the next launch, owned records remain on this device. Shared Herds from other owners will not be available. Verify recent changes on another device first; local changes may not have reached iCloud. The original Apple Account is required to resume synchronization, not to open owned local records. Turning sync back on resumes the same stores.")
         }
     }
 
@@ -261,7 +261,8 @@ private struct StorageActivityView: View {
                 }
             ))
             .disabled(dataAccessMode.isRecoveryMode || !ICloudStoragePreference.isSupportedByBuild ||
-                      storageActivity?.startupStatus?.isChecking == true)
+                      (storageActivity?.startupStatus?.isChecking == true &&
+                       storageActivity?.startupStatus?.showingLocalHerds != true))
             if restartRequired {
                 Label("Restart required", systemImage: "arrow.clockwise")
                 Text("Tap the checkmark to apply your saved setting. If you go back, the change will apply the next time you restart yaHerd.")
@@ -276,7 +277,7 @@ private struct StorageActivityView: View {
                     .foregroundStyle(.secondary)
             }
             if storageActivity?.startupStatus?.isChecking == false {
-                Button("Retry iCloud Connection") {
+                Button(storageActivity?.startupStatus?.canResumeMirroring == true ? "Resume iCloud Sync" : "Retry iCloud Connection") {
                     storageActivity?.retryPendingStorage()
                 }
             }
@@ -516,7 +517,7 @@ private struct StorageStatusPresentation {
             return Self(title: "Read-only recovery", guidance: "Changes cannot be saved. Open Storage Recovery in Settings to inspect or export your data.", symbol: "exclamationmark.triangle", requiresAttention: true)
         }
         if let startupStatus {
-            let guidance = startupStatus.showingLocalHerds
+            let guidance = startupStatus.showingLocalHerds && !startupStatus.ownedStoreOffline
                 ? "Your separate local Herds remain available. iCloud has not connected. " + startupStatus.message
                 : startupStatus.message
             return Self(title: startupStatus.title, guidance: guidance,
@@ -534,7 +535,7 @@ private struct StorageStatusPresentation {
         }
         guard let cloud = activity.cloud else {
             if isPaused {
-                return Self(title: "Sync paused", guidance: "Owned Herds remain on this device and require the original Apple Account. Shared Herds are unavailable until sync is enabled again.", symbol: "icloud.slash")
+                return Self(title: "Sync paused", guidance: "Owned Herds remain available on this device. The original Apple Account is required to resume syncing, and shared Herds are unavailable while sync is paused.", symbol: "icloud.slash")
             }
             return Self(title: "Sync off", guidance: "Records are saved on this device only. Enable iCloud to synchronize with other devices or join shared Herds.", symbol: "icloud.slash")
         }
