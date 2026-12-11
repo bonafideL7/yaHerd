@@ -77,7 +77,8 @@ struct StorageStartupStatus: Equatable {
 
     var canResumeMirroring: Bool { mirroringAuthorization != nil }
     var canCheckConnection: Bool {
-        showingLocalHerds && attemptedPreference.isEnabled && storeURL != nil
+        ICloudStoragePreference.isSupportedByBuild &&
+            showingLocalHerds && attemptedPreference.isEnabled && storeURL != nil
     }
 }
 
