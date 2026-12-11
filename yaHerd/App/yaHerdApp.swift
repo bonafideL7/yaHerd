@@ -267,7 +267,7 @@ struct yaHerdApp: App {
             }
             await history?.waitForStop()
             await openApplication(
-                authorization: authorization,
+                authorization: applicationSettings.iCloudStoragePreference == preference ? authorization : nil,
                 forceOwnedOffline: forceOwnedOffline
             )
         }

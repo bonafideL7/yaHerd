@@ -53,7 +53,9 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
 /// the persistence adapter verifies the same account again before attachment.
 struct CloudMirroringAuthorization: Equatable, Sendable {
     fileprivate let accountDigest: Data
+    fileprivate let privateStoreURL: URL
     fileprivate let requiresExistingBinding: Bool
+    fileprivate let allowLocalAdoption: Bool
 }
 
 enum CloudKitStoreAccountBinding {
@@ -180,7 +182,8 @@ enum CloudKitStoreAccountBinding {
             updateLocalIdentity: false, preflightOnly: true
         ) else { throw CloudKitStoreAccessError.bindingUnavailable }
         return CloudMirroringAuthorization(
-            accountDigest: digest, requiresExistingBinding: requiresExistingBinding
+            accountDigest: digest, privateStoreURL: privateURL.standardizedFileURL.resolvingSymlinksInPath(),
+            requiresExistingBinding: requiresExistingBinding, allowLocalAdoption: allowLocalAdoption
         )
     }
 
@@ -1206,6 +1209,12 @@ final class CoreDataPersistentContainer {
         // verification serial until a result covers the latest notification.
         // Retry superseded successful or temporary results, not authentication denials.
         let requiresExistingBinding = authorization?.requiresExistingBinding == true
+        if let authorization {
+            guard authorization.privateStoreURL == privateURL.standardizedFileURL.resolvingSymlinksInPath(),
+                  authorization.allowLocalAdoption == (allowLocalAdoption && !requiresExistingBinding) else {
+                throw CloudKitStoreAccessError.adoptionRequired
+            }
+        }
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let generation = results.accountCheckGeneration
