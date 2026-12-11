@@ -392,14 +392,14 @@ final class CoreDataPersistenceAssembly {
         storeURL: URL,
         mirroringEnabled: Bool,
         allowLocalAdoption: Bool = false,
-        requiresExistingBinding: Bool = false
+        authorization: CloudMirroringAuthorization? = nil
     ) async throws -> CoreDataPersistenceAssembly {
         CoreDataPersistenceAssembly(
             persistence: try await CoreDataPersistentContainer.loadCloudKit(
                 storeURL: storeURL,
                 mirroringEnabled: mirroringEnabled,
                 allowLocalAdoption: allowLocalAdoption,
-                requiresExistingBinding: requiresExistingBinding
+                authorization: authorization
             )
         )
     }

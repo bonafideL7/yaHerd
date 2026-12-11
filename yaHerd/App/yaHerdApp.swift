@@ -118,7 +118,7 @@ struct yaHerdApp: App {
                    error == .accountTemporarilyUnavailable || error == .accountUnavailable || error == .differentAccount {
                     retryStartup()
                 } else if case .ready(let runtime) = bootstrapState,
-                          runtime.cloudStartupStatus?.ownedStoreOffline == true {
+                          runtime.cloudStartupStatus?.canCheckConnection == true {
                     Task { @MainActor in await checkOwnedStoreConnection() }
                 }
             }
@@ -184,32 +184,42 @@ struct yaHerdApp: App {
     @MainActor
     private func checkOwnedStoreConnection() async {
         guard !isOpeningStorage, case .ready(var runtime) = bootstrapState,
-              var status = runtime.cloudStartupStatus, status.ownedStoreOffline,
+              var status = runtime.cloudStartupStatus, status.canCheckConnection,
               !status.isChecking, let url = status.storeURL,
               status.attemptedPreference == applicationSettings.iCloudStoragePreference,
               status.attemptedPreference.isEnabled else { return }
         status.isChecking = true
-        status.canResumeMirroring = false
+        status.mirroringAuthorization = nil
         status.verifyOnAppearance = false
         status.title = "Checking iCloud"
         status.message = "Your owned Herds remain available while yaHerd checks synchronization access."
         runtime.cloudStartupStatus = status
         bootstrapState = .ready(runtime)
         do {
-            try await CloudKitStoreAccountBinding.verifyExistingAccountForMirroring(at: url)
-            status.canResumeMirroring = true
+            #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
+            if status.canCancelActivation {
+                try await CloudKitDevelopmentLaunch.ensureValidated()
+            }
+            #endif
+            status.mirroringAuthorization = try await CloudKitStoreAccountBinding.preflightMirroring(
+                at: url,
+                allowLocalAdoption: status.canCancelActivation && status.attemptedPreference == .syncLocalData,
+                requiresExistingBinding: !status.canCancelActivation
+            )
             status.title = "iCloud ready"
             status.message = "Your owned Herds are saved locally. Synchronization can resume when it is safe to reopen storage."
         } catch {
             status.title = (error as? CloudKitStoreAccessError) == .differentAccount
                 ? "Original iCloud account required for sync" : "iCloud synchronization waiting"
-            status.message = "Your owned Herds remain available and changes are saved on this device. Shared Herds and synchronization require the original verified account."
+            status.message = status.canCancelActivation
+                ? "Your local Herds remain available and changes are saved on this device. iCloud activation will resume when the account and service are available."
+                : "Your owned Herds remain available and changes are saved on this device. Shared Herds and synchronization require the original verified account."
             ReliabilityLog.persistenceFailure("icloud-offline-preflight", error: error)
         }
         status.isChecking = false
         guard case .ready(var current) = bootstrapState, current.id == runtime.id else { return }
         if status.attemptedPreference != applicationSettings.iCloudStoragePreference {
-            status.canResumeMirroring = false
+            status.mirroringAuthorization = nil
         }
         current.cloudStartupStatus = status
         bootstrapState = .ready(current)
@@ -232,9 +242,10 @@ struct yaHerdApp: App {
               runtime.activePreference != applicationSettings.iCloudStoragePreference ||
                   runtime.cloudStartupStatus != nil || persistence.herdImportState.blocksHerdAccess else { return }
         let preference = applicationSettings.iCloudStoragePreference
-        let resumeMirroring = runtime.cloudStartupStatus?.ownedStoreOffline == true &&
+        let resumeMirroring = runtime.cloudStartupStatus?.canCheckConnection == true &&
             runtime.cloudStartupStatus?.attemptedPreference == preference && preference.isEnabled
-        if resumeMirroring && runtime.cloudStartupStatus?.canResumeMirroring != true {
+        let authorization = resumeMirroring ? runtime.cloudStartupStatus?.mirroringAuthorization : nil
+        if resumeMirroring && authorization == nil {
             Task { @MainActor in await checkOwnedStoreConnection() }
             return
         }
@@ -256,7 +267,7 @@ struct yaHerdApp: App {
             }
             await history?.waitForStop()
             await openApplication(
-                resumeMirroring: resumeMirroring,
+                authorization: authorization,
                 forceOwnedOffline: forceOwnedOffline
             )
         }
@@ -299,7 +310,7 @@ struct yaHerdApp: App {
 
     @MainActor
     private func openApplication(
-        resumeMirroring: Bool = false, forceOwnedOffline: Bool = false
+        authorization: CloudMirroringAuthorization? = nil, forceOwnedOffline: Bool = false
     ) async {
         guard !isOpeningStorage else { return }
         isOpeningStorage = true
@@ -313,7 +324,7 @@ struct yaHerdApp: App {
             if unopenedRuntime != nil { bootstrapState = .loading }
         }
         let result = await Self.bootstrap(
-            iCloudPreference: preference, resumeMirroring: resumeMirroring,
+            iCloudPreference: preference, authorization: authorization,
             forceOwnedOffline: forceOwnedOffline
         )
         switch result {
@@ -426,7 +437,7 @@ struct yaHerdApp: App {
     @MainActor
     private static func bootstrap(
         iCloudPreference: ICloudStoragePreference,
-        resumeMirroring: Bool, forceOwnedOffline: Bool
+        authorization: CloudMirroringAuthorization?, forceOwnedOffline: Bool
     ) async -> AppBootstrapState {
         // The saved Settings choice is the authorization to adopt the original
         // local-only store. Connecting to iCloud must never adopt a cache.
@@ -460,13 +471,28 @@ struct yaHerdApp: App {
             #endif
             // Always open the existing owned store first. A matching
             // cached identity does not authorize native mirroring startup.
-            if iCloudPreference.isEnabled && !isSchemaCommand && !resumeMirroring,
+            if iCloudPreference.isEnabled && !isSchemaCommand && authorization == nil,
                CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL),
                FileManager.default.fileExists(atPath: storeURL.path) {
                 return .ready(try await openOwnedStoreOffline(
                     at: storeURL, preference: iCloudPreference,
                     verifyOnAppearance: !forceOwnedOffline
                 ))
+            }
+            // First activation or a separate cloud store not yet downloaded:
+            // keep any independent local database open during schema/account checks.
+            if iCloudPreference.isEnabled && !isSchemaCommand && authorization == nil {
+                let status = StorageStartupStatus(
+                    attemptedPreference: iCloudPreference,
+                    title: "iCloud synchronization waiting",
+                    message: "Local Herds remain available while yaHerd prepares iCloud synchronization.",
+                    isChecking: false,
+                    canCancelActivation: !CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL),
+                    storeURL: storeURL, verifyOnAppearance: !forceOwnedOffline
+                )
+                if let local = await openIndependentLocalHerds(status: status) {
+                    return .ready(local)
+                }
             }
             if iCloudPreference.isPaused && !isSchemaCommand {
                 let assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
@@ -478,7 +504,7 @@ struct yaHerdApp: App {
                     attemptedMirroring = true
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
-                        requiresExistingBinding: resumeMirroring
+                        authorization: authorization
                     )
                     storageMode = .cloudKitProduction
                 } else {
@@ -538,7 +564,7 @@ struct yaHerdApp: App {
                     persistence = try await openMirroredStores(
                         at: storeURL, allowLocalAdoption: allowLocalAdoption,
                         requestedHerdID: selectedHerdID,
-                        requiresExistingBinding: resumeMirroring
+                        authorization: authorization
                     )
                     storageMode = .cloudKitDevelopment
                 }
@@ -634,12 +660,12 @@ struct yaHerdApp: App {
     @MainActor
     private static func openMirroredStores(
         at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil,
-        requiresExistingBinding: Bool = false
+        authorization: CloudMirroringAuthorization? = nil
     ) async throws -> CoreDataAppPersistenceAssembly {
         let assembly = try await CoreDataPersistenceAssembly.loadCloudKit(
             storeURL: storeURL, mirroringEnabled: true,
             allowLocalAdoption: allowLocalAdoption,
-            requiresExistingBinding: requiresExistingBinding
+            authorization: authorization
         )
         return await resolveReadyHerd(using: assembly, requestedHerdID: requestedHerdID)
     }

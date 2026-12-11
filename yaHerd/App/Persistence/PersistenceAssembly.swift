@@ -72,8 +72,13 @@ struct StorageStartupStatus: Equatable {
     let storeURL: URL?
     var showingLocalHerds = false
     var ownedStoreOffline = false
-    var canResumeMirroring = false
+    var mirroringAuthorization: CloudMirroringAuthorization?
     var verifyOnAppearance = false
+
+    var canResumeMirroring: Bool { mirroringAuthorization != nil }
+    var canCheckConnection: Bool {
+        showingLocalHerds && attemptedPreference.isEnabled && storeURL != nil
+    }
 }
 
 /// One observable application service supplies storage status to Settings and
