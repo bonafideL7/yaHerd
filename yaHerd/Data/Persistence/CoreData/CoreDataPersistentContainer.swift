@@ -49,6 +49,13 @@ enum CloudKitStoreAccessError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// In-memory result of a cloud preflight. It is not a local-access grant;
+/// the persistence adapter verifies the same account again before attachment.
+struct CloudMirroringAuthorization: Equatable, Sendable {
+    fileprivate let accountDigest: Data
+    fileprivate let requiresExistingBinding: Bool
+}
+
 enum CloudKitStoreAccountBinding {
     private static let fileName = "yaHerd-cloud-account.v1"
 
@@ -162,13 +169,18 @@ enum CloudKitStoreAccountBinding {
     /// Preflight is performed with the owned store still available locally.
     /// It neither opens stores nor changes their binding. Mirroring attachment
     /// performs a fresh check, so a preflight is never an authorization grant.
-    static func verifyExistingAccountForMirroring(at privateURL: URL) async throws {
-        _ = try await verifyAndBind(
+    static func preflightMirroring(
+        at privateURL: URL, allowLocalAdoption: Bool, requiresExistingBinding: Bool
+    ) async throws -> CloudMirroringAuthorization {
+        guard let digest = try await verifyAndBind(
             privateURL: privateURL,
             sharedURL: privateURL.deletingLastPathComponent()
                 .appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName),
-            allowLocalAdoption: false, requiresExistingBinding: true,
-            updateLocalIdentity: false
+            allowLocalAdoption: allowLocalAdoption, requiresExistingBinding: requiresExistingBinding,
+            updateLocalIdentity: false, preflightOnly: true
+        ) else { throw CloudKitStoreAccessError.bindingUnavailable }
+        return CloudMirroringAuthorization(
+            accountDigest: digest, requiresExistingBinding: requiresExistingBinding
         )
     }
 
@@ -193,7 +205,9 @@ enum CloudKitStoreAccountBinding {
     static func verifyAndBind(
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
         requiresExistingBinding: Bool = false,
-        updateLocalIdentity: Bool = true
+        updateLocalIdentity: Bool = true,
+        preflightOnly: Bool = false,
+        expectedAccountDigest: Data? = nil
     ) async throws -> Data? {
         let url = bindingURL(for: privateURL)
         let existing: Binding?
@@ -279,10 +293,14 @@ enum CloudKitStoreAccountBinding {
             ReliabilityLog.persistenceEvent("icloud-account-verification-invalidated", detail: "local identity changed during verification")
             throw CloudKitStoreAccessError.accountUnavailable
         }
+        if let expectedAccountDigest, expectedAccountDigest != digest {
+            throw CloudKitStoreAccessError.differentAccount
+        }
         if let existing {
             guard existing.accountDigest == digest else {
                 throw CloudKitStoreAccessError.differentAccount
             }
+            if preflightOnly { return digest }
             // Refresh corroborating evidence only after exact CloudKit
             // identity verification, never during an offline fallback.
             if (!matchesLocalIdentity(existing) ||
@@ -308,6 +326,7 @@ enum CloudKitStoreAccountBinding {
         if hasStoreArtifacts(at: privateURL), !allowLocalAdoption {
             throw CloudKitStoreAccessError.adoptionRequired
         }
+        if preflightOnly { return digest }
         // The verified identity is unchanged; only remote verification binds a store.
         do {
             try JSONEncoder().encode(Binding(
@@ -949,7 +968,7 @@ final class CoreDataPersistentContainer {
         storeURL: URL,
         mirroringEnabled: Bool,
         allowLocalAdoption: Bool = false,
-        requiresExistingBinding: Bool = false
+        authorization: CloudMirroringAuthorization? = nil
     ) async throws -> CoreDataPersistentContainer {
         let descriptions = cloudKitStoreDescriptions(privateStoreURL: storeURL)
         if !mirroringEnabled {
@@ -957,7 +976,7 @@ final class CoreDataPersistentContainer {
         }
         return try await loadCloudKit(
             storeDescriptions: descriptions, allowLocalAdoption: allowLocalAdoption,
-            requiresExistingBinding: requiresExistingBinding
+            authorization: authorization
         )
     }
 
@@ -966,7 +985,7 @@ final class CoreDataPersistentContainer {
     static func loadCloudKit(
         storeDescriptions: [NSPersistentStoreDescription],
         allowLocalAdoption: Bool = false,
-        requiresExistingBinding: Bool = false
+        authorization: CloudMirroringAuthorization? = nil
     ) async throws -> CoreDataPersistentContainer {
         guard storeDescriptions.count == 2 else {
             throw CoreDataPersistenceError.storeLoadFailed(
@@ -1113,7 +1132,7 @@ final class CoreDataPersistentContainer {
                 try await verifyAccountBeforeAttachment(
                     privateURL: privateURL, sharedURL: sharedURL, results: importResults,
                     allowLocalAdoption: allowLocalAdoption,
-                    requiresExistingBinding: requiresExistingBinding
+                    authorization: authorization
                 )
             }
             try await withCheckedThrowingContinuation {
@@ -1181,11 +1200,12 @@ final class CoreDataPersistentContainer {
 
     private static func verifyAccountBeforeAttachment(
         privateURL: URL, sharedURL: URL, results: HerdImportResults,
-        allowLocalAdoption: Bool, requiresExistingBinding: Bool
+        allowLocalAdoption: Bool, authorization: CloudMirroringAuthorization?
     ) async throws {
         // A notification can arrive during the account lookup. Keep startup
         // verification serial until a result covers the latest notification.
         // Retry superseded successful or temporary results, not authentication denials.
+        let requiresExistingBinding = authorization?.requiresExistingBinding == true
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let generation = results.accountCheckGeneration
@@ -1196,7 +1216,8 @@ final class CoreDataPersistentContainer {
                 _ = try await CloudKitStoreAccountBinding.verifyAndBind(
                     privateURL: privateURL, sharedURL: sharedURL,
                     allowLocalAdoption: attempt == 0 && allowLocalAdoption && !requiresExistingBinding,
-                    requiresExistingBinding: requiresExistingBinding
+                    requiresExistingBinding: requiresExistingBinding,
+                    expectedAccountDigest: authorization?.accountDigest
                 )
             } catch CloudKitStoreAccessError.accountTemporarilyUnavailable
                 where results.accountCheckGeneration != generation {
