@@ -813,7 +813,7 @@ final class CoreDataPersistentContainer {
 
     func beginRuntimeReload() {
         isRetiring = true
-        replicationAccess?.invalidate()
+        replicationAccess?.invalidate(notify: false)
         importResults?.stopAccountMonitoring()
         historyWakeups?.finish()
     }
@@ -2104,18 +2104,18 @@ final class CoreDataPersistentContainer {
         }
     }
 
-    private static func hasNamedSharingIdentity(_ participant: CKShare.Participant) -> Bool {
+    fileprivate static func hasNamedSharingIdentity(_ participant: CKShare.Participant) -> Bool {
         // CloudKit can vet a specified email at acceptance even if the
         // recipient does not yet have a resolved user record ID.
         participant.userIdentity.userRecordID != nil ||
             participant.userIdentity.lookupInfo?.emailAddress?.isEmpty == false
     }
 
-    private static func hasUnsafeSharingRole(_ participant: CKShare.Participant) -> Bool {
+    fileprivate static func hasUnsafeSharingRole(_ participant: CKShare.Participant) -> Bool {
         participant.role != .privateUser || !hasNamedSharingIdentity(participant)
     }
 
-    private static func ownerRoster(_ share: CKShare) -> HerdSharingRoster {
+    fileprivate static func ownerRoster(_ share: CKShare) -> HerdSharingRoster {
         let guests = share.participants.filter { $0.role != .owner && $0.acceptanceStatus != .removed }
         let participants = guests.enumerated().map { index, guest in
             let name = guest.userIdentity.nameComponents.map {
@@ -2356,7 +2356,7 @@ final class CoreDataPersistentContainer {
         return metadata
     }
 
-    private static func sharingMetadata(for share: CKShare) -> HerdSharingMetadata {
+    fileprivate static func sharingMetadata(for share: CKShare) -> HerdSharingMetadata {
         let access: HerdSharingMetadata.Access
         if let participant = share.currentUserParticipant {
             switch participant.acceptanceStatus {
@@ -3010,7 +3010,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         try persist(candidate)
     }
 
-    func send() async throws {
+    func send(allowedZones: Set<HerdTransferZone>? = nil) async throws {
         guard !processing else { throw HerdTransferError.unavailable }
         processing = true
         defer { processing = false }
@@ -3018,6 +3018,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         var zones: [CKSyncEngine.PendingDatabaseChange] = []
         var changes: [CKSyncEngine.PendingRecordZoneChange] = []
         for (zone, entry) in state.zones where entry.fetched && !entry.removed && !entry.blocked && entry.failure == nil {
+            if let allowedZones, !allowedZones.contains(zone) { continue }
+            if scope.shared && allowedZones == nil { continue }
             if !scope.shared, entry.mayCreate, entry.remote.isEmpty, !entry.pending.isEmpty {
                 zones.append(.saveZone(CKRecordZone(zoneID: zone.zoneID)))
             }
@@ -3035,6 +3037,159 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         try await engine.sendChanges()
         try await verifyAccount()
         guard !storageFailure else { throw HerdTransferError.invalidState }
+    }
+
+    func isRemoved(_ zone: HerdTransferZone) -> Bool { state.zones[zone]?.removed == true }
+
+    private var database: CKDatabase { scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase }
+
+    private func shareID(for zone: HerdTransferZone) -> CKRecord.ID {
+        CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: zone.zoneID)
+    }
+
+    private func fetchShare(_ zone: HerdTransferZone) async throws -> CKShare? {
+        try await verifyAccount()
+        do {
+            let record = try await database.record(for: shareID(for: zone))
+            try await verifyAccount()
+            guard let share = record as? CKShare, share.publicPermission == .none else {
+                throw CoreDataHerdSharingError.publicShareUnsupported
+            }
+            return share
+        } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound {
+            try await verifyAccount()
+            return nil
+        }
+    }
+
+    func membership(_ zone: HerdTransferZone) async throws -> HerdSharingMetadata {
+        guard !stopped else { throw HerdTransferError.unavailable }
+        do {
+            guard let share = try await fetchShare(zone) else {
+                return scope.shared ? .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil) : .noCachedShare
+            }
+            let metadata = CoreDataPersistentContainer.sharingMetadata(for: share)
+            if scope.shared {
+                guard metadata.access == .readOnly || metadata.access == .readWrite else {
+                    return .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil)
+                }
+            } else if metadata.access != .owner {
+                throw CoreDataHerdSharingError.notOwned
+            }
+            return metadata
+        } catch let error as CKError where scope.shared && error.code == .permissionFailure {
+            return .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil)
+        }
+    }
+
+    func prepareShare(_ zone: HerdTransferZone, local: HerdRecordGraph) async throws -> HerdSharingMetadata {
+        guard !scope.shared, !processing, !stopped,
+              let entry = state.zones[zone], entry.fetched, !entry.removed, !entry.blocked,
+              entry.pending.isEmpty, entry.failure == nil,
+              entry.acknowledged == local,
+              try snapshot(for: zone).remote == local else {
+            throw CoreDataHerdSharingError.awaitingPrivateImport
+        }
+        if let share = try await fetchShare(zone) {
+            guard share.currentUserParticipant?.role == .owner else { throw CoreDataHerdSharingError.notOwned }
+            return CoreDataPersistentContainer.sharingMetadata(for: share)
+        }
+        let share = CKShare(recordZoneID: zone.zoneID)
+        share.publicPermission = .none
+        if let root = local.records.first(where: { $0.identity == local.rootIdentity }),
+           case .string(let name) = root.attributes["name"] {
+            share[CKShare.SystemFieldKey.title] = name as NSString
+        }
+        try await verifyAccount()
+        guard let saved = try await database.save(share) as? CKShare else {
+            throw CoreDataHerdSharingError.operationFailed
+        }
+        try await verifyAccount()
+        guard saved.currentUserParticipant?.role == .owner, saved.publicPermission == .none else {
+            throw CoreDataHerdSharingError.notOwned
+        }
+        return CoreDataPersistentContainer.sharingMetadata(for: saved)
+    }
+
+    func manageShare(_ zone: HerdTransferZone, action: HerdSharingAction) async throws -> (HerdSharingRoster, HerdSharingMetadata) {
+        guard !scope.shared, !processing, !stopped else { throw HerdTransferError.unavailable }
+        guard let share = try await fetchShare(zone) else {
+            if case .load = action { return (.empty, .noCachedShare) }
+            throw CoreDataHerdSharingError.incompleteMembership
+        }
+        guard let owner = share.currentUserParticipant, owner.role == .owner,
+              owner.acceptanceStatus == .accepted else { throw CoreDataHerdSharingError.notOwned }
+        let guests = share.participants.filter { $0.role != .owner && $0.acceptanceStatus != .removed }
+        switch action {
+        case .load:
+            return (CoreDataPersistentContainer.ownerRoster(share), CoreDataPersistentContainer.sharingMetadata(for: share))
+        case .invite(let email):
+            let recipient = try await cloud.shareParticipant(forEmailAddress: email)
+            guard !recipient.isEqual(owner), CoreDataPersistentContainer.hasNamedSharingIdentity(recipient) else {
+                throw CoreDataHerdSharingError.invalidRecipient
+            }
+            guard !guests.contains(where: CoreDataPersistentContainer.hasUnsafeSharingRole) else {
+                throw CoreDataHerdSharingError.unsafeParticipant
+            }
+            recipient.role = .privateUser
+            recipient.permission = .readWrite
+            share.addParticipant(recipient)
+        case .remove(let id):
+            if let guest = guests.first(where: { $0.participantID == id }) { share.removeParticipant(guest) }
+        case .removeAll:
+            for guest in guests { share.removeParticipant(guest) }
+        }
+        try await verifyAccount()
+        guard let saved = try await database.save(share) as? CKShare else { throw CoreDataHerdSharingError.operationFailed }
+        try await verifyAccount()
+        guard saved.publicPermission == .none, saved.currentUserParticipant?.role == .owner else {
+            throw CoreDataHerdSharingError.notOwned
+        }
+        return (CoreDataPersistentContainer.ownerRoster(saved), CoreDataPersistentContainer.sharingMetadata(for: saved))
+    }
+
+    func accept(_ invitation: HerdInvitation) async throws -> HerdTransferZone {
+        guard scope.shared, !processing, !stopped else { throw HerdInvitationError.unavailable }
+        let metadata = invitation.metadata
+        guard metadata.containerIdentifier == CoreDataPersistentContainer.cloudKitContainerIdentifier,
+              metadata.share.recordID.recordName == CKRecordNameZoneWideShare,
+              let zone = HerdTransferZone(zoneID: metadata.share.recordID.zoneID),
+              metadata.share.publicPermission == .none,
+              metadata.participantRole == .privateUser, metadata.participantPermission == .readWrite,
+              metadata.participantStatus != .removed else { throw HerdInvitationError.invalid }
+        try await verifyAccount()
+        if metadata.participantStatus != .accepted { _ = try await cloud.accept(metadata) }
+        try await verifyAccount()
+        let permission = try await membership(zone)
+        guard permission.access == .readWrite else { throw HerdInvitationError.invalid }
+        if state.zones[zone]?.removed == true {
+            let previous = engine
+            engine = nil
+            await previous?.cancelOperations()
+            var candidate = state
+            candidate.engine = nil
+            candidate.zones[zone]?.removed = false
+            candidate.zones[zone]?.blocked = false
+            candidate.zones[zone]?.fetched = false
+            candidate.zones[zone]?.remote = [:]
+            candidate.zones[zone]?.failure = nil
+            try persist(candidate)
+        } else if state.zones[zone] == nil {
+            try register(zone, allowCreation: false)
+        }
+        return zone
+    }
+
+    func leave(_ zone: HerdTransferZone) async throws {
+        guard scope.shared, !processing, !stopped else { throw HerdInvitationError.unavailable }
+        let permission = try await membership(zone)
+        guard permission.access == .readOnly || permission.access == .readWrite else {
+            throw HerdInvitationError.invalid
+        }
+        try await verifyAccount()
+        _ = try await database.deleteRecord(withID: shareID(for: zone))
+        try await verifyAccount()
+        try markRemoved(zone)
     }
 
     func stop() async {
@@ -3299,13 +3454,13 @@ final class HerdReplicationAccess: Sendable {
         state.withLock { $0.generation == generation && $0.authorized }
     }
 
-    func invalidate() {
+    func invalidate(notify: Bool = true) {
         state.withLock {
             $0.generation &+= 1
             $0.authorized = false
             $0.status = .waiting
         }
-        publish()
+        if notify { publish() }
     }
 
     func establish(_ authorization: CloudMirroringAuthorization, generation: UInt64) throws {
@@ -3341,6 +3496,10 @@ final class HerdReplicationAccess: Sendable {
             guard $0.authorized, $0.generation == generation else { return nil }
             return $0.ledger?.members[root]
         }
+    }
+
+    func recordedMember(_ root: URL) -> Member? {
+        state.withLock { $0.ledger?.members[root] }
     }
 
     func remember(_ member: Member, root: URL, generation: UInt64) throws {
