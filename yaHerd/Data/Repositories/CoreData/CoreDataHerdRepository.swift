@@ -77,8 +77,7 @@ final class CoreDataHerdRepository: HerdRepository {
                 let category: AccessibleHerd.Category
                 if stores.count == 1 {
                     category = .owned
-                } else if store.url?.lastPathComponent ==
-                            CoreDataPersistentContainer.sharedStoreFileName {
+                } else if CoreDataPersistentContainer.isSharedStoreFile(store.url?.lastPathComponent) {
                     category = .shared
                 } else if store.url?.lastPathComponent ==
                             CoreDataPersistentContainer.storeFileName {
@@ -193,8 +192,7 @@ final class CoreDataHerdRepository: HerdRepository {
                                       CoreDataPersistentContainer.storeFileName
                               }),
                               stores.contains(where: {
-                                  $0.url?.lastPathComponent ==
-                                      CoreDataPersistentContainer.sharedStoreFileName
+                                  CoreDataPersistentContainer.isSharedStoreFile($0.url?.lastPathComponent)
                               }) {
                         destination = privateStore
                     } else {
