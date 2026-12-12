@@ -13,6 +13,10 @@ enum HerdMutationKind: Sendable {
 final class CoreDataContextFactory: Sendable {
     private let persistence: Mutex<CoreDataPersistentContainer>
     private let recoveryWritesDisabled = Mutex(false)
+    // Serialize only the final local commits and the complete read/compare/
+    // apply import transaction. No network request or asynchronous wait
+    // occurs while this gate is held.
+    private let commitGate = Mutex<Void>(())
     private let sharePreparationInProgress = Mutex(false)
     private let nativeOperations = Mutex(0)
     private let lastLocalSave = Mutex<Date?>(nil)
@@ -347,6 +351,82 @@ final class CoreDataContextFactory: Sendable {
         try persistence.withLock {
             try $0.validateSelectedHerdAccess(rootIdentity: rootIdentity)
         }
+    }
+
+    func withCommitGate<Result: Sendable>(_ operation: () throws -> Result) rethrows -> Result {
+        try commitGate.withLock { _ in try operation() }
+    }
+
+    /// The local store is the source of truth. These methods deliberately
+    /// refuse native mirroring/recovery contexts or participant data.
+    func ownedReplicationStoreIdentity() throws -> String {
+        try validateWritableMode()
+        return try persistence.withLock { try $0.ownedReplicationStoreIdentity() }
+    }
+
+    func ownedReplicationHerdIDs() async throws -> [UUID] {
+        let identity = try ownedReplicationStoreIdentity()
+        let context = try makeReadContext()
+        return try await context.perform {
+            guard let store = context.persistentStoreCoordinator?.persistentStores.first(where: { $0.identifier == identity }) else {
+                throw HerdRecordError.invalidGraph
+            }
+            try context.setQueryGenerationFrom(.current)
+            let request = NSFetchRequest<CDHerd>(entityName: CDHerd.coreDataEntityName)
+            request.affectedStores = [store]
+            let ids = try context.fetch(request).map { try $0.requiredID() }
+            guard Set(ids).count == ids.count else { throw HerdRecordError.invalidIdentity }
+            return ids
+        }
+    }
+
+    func captureOwnedReplicationHerd(_ id: UUID) async throws -> HerdRecordGraph? {
+        let identity = try ownedReplicationStoreIdentity()
+        let context = try makeReadContext()
+        return try await context.perform {
+            try context.setQueryGenerationFrom(.current)
+            guard let root = try CoreDataLookup().herd(id: id, in: context) else { return nil }
+            guard root.objectID.persistentStore?.identifier == identity else { throw HerdRecordError.invalidGraph }
+            return try CoreDataHerdRecords.capture(root: root, in: context)
+        }
+    }
+
+    /// Import against the exact captured local graph. New local saves cannot
+    /// race between its comparison and commit. Existing Core Data optimistic
+    /// conflict checks remain in force for editors staged before the import.
+    func applyOwnedReplicationHerd(
+        _ desired: HerdRecordGraph, replacing expected: HerdRecordGraph?
+    ) async throws {
+        let identity = try ownedReplicationStoreIdentity()
+        let context = try makeWriteContext()
+        try await context.perform {
+            try self.withCommitGate {
+                guard try self.ownedReplicationStoreIdentity() == identity,
+                      let store = context.persistentStoreCoordinator?.persistentStores.first(where: { $0.identifier == identity }) else {
+                    throw HerdRecordError.invalidGraph
+                }
+                context.transactionAuthor = "yaHerd.replication.import"
+                do {
+                    if let expected {
+                        guard let root = try CoreDataLookup().herd(id: desired.herdID, in: context),
+                              root.objectID.persistentStore === store else {
+                            throw HerdRecordError.staleLocalGraph
+                        }
+                        try CoreDataHerdRecords.stage(desired, replacing: expected, root: root, in: context)
+                    } else {
+                        try CoreDataHerdRecords.stageNew(desired, in: store, context: context)
+                    }
+                    guard context.hasChanges else { return }
+                    try self.validateWritableMode()
+                    try self.validateHerdAccess()
+                    try context.save()
+                } catch {
+                    context.rollback()
+                    throw error
+                }
+            }
+        }
+        NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
     }
 
     /// Single application save boundary, called on the context's queue.

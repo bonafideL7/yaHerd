@@ -1492,6 +1492,18 @@ final class CoreDataPersistentContainer {
         )
     }
 
+    func ownedReplicationStoreIdentity() throws -> String {
+        let stores = container.persistentStoreCoordinator.persistentStores
+        guard !isRetiring, accessMode == .readWrite, importResults == nil,
+              !(container is NSPersistentCloudKitContainer),
+              stores.count == 1, let store = stores.first,
+              store.type == NSSQLiteStoreType, store.url == storeURL,
+              let identifier = store.identifier, !identifier.isEmpty else {
+            throw HerdTransferError.unavailable
+        }
+        return identifier
+    }
+
     var persistentStoreCoordinator: NSPersistentStoreCoordinator {
         container.persistentStoreCoordinator
     }
@@ -2454,6 +2466,10 @@ struct HerdTransferZone: Codable, Hashable, Sendable {
 
     var zoneID: CKRecordZone.ID {
         CKRecordZone.ID(zoneName: Self.prefix + herdID.uuidString, ownerName: owner)
+    }
+
+    static func owned(_ herdID: UUID) -> Self {
+        Self(herdID: herdID, owner: CKCurrentUserDefaultName)
     }
 
     init(herdID: UUID, owner: String) {

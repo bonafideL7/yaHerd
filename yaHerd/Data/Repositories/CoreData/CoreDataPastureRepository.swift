@@ -449,15 +449,17 @@ final class CoreDataPastureRepository:
                 try Self.validateLinkedGroupOwnership(herd: herd, in: context)
                 let result = try operation(context, herd)
                 if context.hasChanges {
-                    try contextFactory.authorizeSave(in: context, herdID: herdID)
-                    do {
-                        try context.save()
-                    } catch {
-                        ReliabilityLog.persistenceSaveFailure("pasture-save", error: error)
-                        context.rollback()
-                        throw CoreDataPersistenceError.saveFailed(
-                            description: error.localizedDescription
-                        )
+                    try contextFactory.withCommitGate {
+                        try contextFactory.authorizeSave(in: context, herdID: herdID)
+                        do {
+                            try context.save()
+                        } catch {
+                            ReliabilityLog.persistenceSaveFailure("pasture-save", error: error)
+                            context.rollback()
+                            throw CoreDataPersistenceError.saveFailed(
+                                description: error.localizedDescription
+                            )
+                        }
                     }
                 }
                 return result

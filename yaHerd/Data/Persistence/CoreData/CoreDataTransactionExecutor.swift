@@ -55,21 +55,23 @@ final class CoreDataTransactionExecutor {
                     }
 
                     try beforeSave?(context)
-                    try contextFactory.authorizeSave(in: context, herdID: herdID)
-                    // A Herd switch may cancel the caller while changes are
-                    // staged. Roll them back unless the save has already begun.
-                    try cancellation.withLock {
-                        if $0 { throw CancellationError() }
-                    }
-                    do {
-                        try context.save()
-                        return result
-                    } catch {
-                        ReliabilityLog.persistenceSaveFailure("transaction-save", error: error)
-                        context.rollback()
-                        throw CoreDataPersistenceError.saveFailed(
-                            description: error.localizedDescription
-                        )
+                    return try contextFactory.withCommitGate {
+                        try contextFactory.authorizeSave(in: context, herdID: herdID)
+                        // A Herd switch may cancel the caller while changes are
+                        // staged. Roll them back unless the save has already begun.
+                        try cancellation.withLock {
+                            if $0 { throw CancellationError() }
+                        }
+                        do {
+                            try context.save()
+                            return result
+                        } catch {
+                            ReliabilityLog.persistenceSaveFailure("transaction-save", error: error)
+                            context.rollback()
+                            throw CoreDataPersistenceError.saveFailed(
+                                description: error.localizedDescription
+                            )
+                        }
                     }
                 } catch {
                     if context.hasChanges {

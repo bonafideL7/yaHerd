@@ -554,14 +554,16 @@ final class CoreDataTagColorRepository: TagColorRepository {
                 try operation(context, herd)
                 if context.hasChanges {
                     try beforeSave?(context)
-                    try contextFactory.authorizeSave(in: context, herdID: herdID)
-                    do {
-                        try context.save()
-                    } catch {
-                        context.rollback()
-                        throw CoreDataPersistenceError.saveFailed(
-                            description: error.localizedDescription
-                        )
+                    try contextFactory.withCommitGate {
+                        try contextFactory.authorizeSave(in: context, herdID: herdID)
+                        do {
+                            try context.save()
+                        } catch {
+                            context.rollback()
+                            throw CoreDataPersistenceError.saveFailed(
+                                description: error.localizedDescription
+                            )
+                        }
                     }
                 }
             } catch {

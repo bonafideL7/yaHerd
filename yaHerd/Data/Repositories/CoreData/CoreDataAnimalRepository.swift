@@ -1565,15 +1565,17 @@ final class CoreDataAnimalRepository:
                 guard context.hasChanges else {
                     return result
                 }
-                try contextFactory.authorizeSave(in: context, herdID: herdID)
-                do {
-                    try context.save()
-                    return result
-                } catch {
-                    context.rollback()
-                    throw CoreDataPersistenceError.saveFailed(
-                        description: error.localizedDescription
-                    )
+                return try contextFactory.withCommitGate {
+                    try contextFactory.authorizeSave(in: context, herdID: herdID)
+                    do {
+                        try context.save()
+                        return result
+                    } catch {
+                        context.rollback()
+                        throw CoreDataPersistenceError.saveFailed(
+                            description: error.localizedDescription
+                        )
+                    }
                 }
             } catch {
                 if context.hasChanges {
