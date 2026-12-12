@@ -2679,6 +2679,32 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         try await verifyAccount()
     }
 
+    /// A failed reconciliation must not fall through to a previously queued
+    /// export. The sole exception is a root-last initial publication whose
+    /// durable payload and already acknowledged children still match.
+    func resumeInitialPublication(_ zone: HerdTransferZone, local: HerdRecordGraph?) throws -> Bool {
+        guard !processing, !stopped, !storageFailure,
+              let entry = state.zones[zone], !entry.removed, !entry.blocked,
+              entry.fetched, entry.acknowledged == nil, !entry.pending.isEmpty,
+              let queued = entry.queuedGraph, local == queued,
+              entry.remote.values.allSatisfy({ $0.value.identity.entity != "Herd" }) else { return false }
+        let queuedRecords = try queued.indexedRecords()
+        guard entry.remote.values.allSatisfy({ version in
+            version.value.record == queuedRecords[version.value.identity] && version.value.record != nil
+        }), entry.pending.allSatisfy({ name, pending in
+            pending.value.record == queuedRecords[pending.value.identity] &&
+                pending.value.record != nil &&
+                entry.remote[name]?.changeTag == pending.expectedChangeTag
+        }) else { return false }
+        try updateZone(zone) { $0.failure = nil }
+        return true
+    }
+
+    func suspend(_ zone: HerdTransferZone, reason: String) throws {
+        guard !processing, !stopped, !storageFailure else { throw HerdTransferError.unavailable }
+        try updateZone(zone) { $0.failure = reason }
+    }
+
     func outstandingZones() -> Set<HerdTransferZone> {
         Set(state.zones.compactMap { zone, entry in
             !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched ? zone : nil
@@ -2814,6 +2840,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         engine.state.add(pendingRecordZoneChanges: changes)
         try await engine.sendChanges()
         try await verifyAccount()
+        guard !storageFailure else { throw HerdTransferError.invalidState }
     }
 
     func stop() async {

@@ -504,10 +504,13 @@ actor OwnedHerdReplication {
             guard !stopped else { throw CancellationError() }
             do {
                 guard zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
+                let local = try await contextFactory.captureOwnedReplicationHerd(zone.herdID)
+                if try await transport.resumeInitialPublication(zone, local: local) {
+                    continue
+                }
                 let snapshot = try await transport.snapshot(for: zone)
                 guard !snapshot.removed, !snapshot.blocked else { throw HerdTransferError.remoteRemoved }
                 guard snapshot.fetched else { throw HerdTransferError.incompleteRemoteGraph }
-                let local = try await contextFactory.captureOwnedReplicationHerd(zone.herdID)
                 let desired: HerdRecordGraph
                 switch (local, snapshot.remote, snapshot.acknowledged) {
                 case (let local?, nil, nil):
@@ -541,6 +544,7 @@ actor OwnedHerdReplication {
                 throw CancellationError()
             } catch {
                 failures[zone.herdID] = error.localizedDescription
+                try await transport.suspend(zone, reason: error.localizedDescription)
                 ReliabilityLog.persistenceFailure("owned-herd-reconciliation", error: error)
             }
         }
