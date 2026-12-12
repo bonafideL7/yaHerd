@@ -197,11 +197,19 @@ enum CloudKitStoreAccountBinding {
 
     /// The enabled local route is already open. Binding authorizes only
     /// transfer to the original account; it never replaces the local store.
-    static func authorizeReplication(at privateURL: URL) async throws -> CloudMirroringAuthorization {
+    static func authorizeReplication(
+        at privateURL: URL, expected: CloudMirroringAuthorization? = nil
+    ) async throws -> CloudMirroringAuthorization {
         let existing = hasAccountBinding(at: privateURL)
         let authorization = try await preflightMirroring(
             at: privateURL, allowLocalAdoption: !existing, requiresExistingBinding: existing
         )
+        if let expected {
+            guard expected.privateStoreURL == authorization.privateStoreURL,
+                  expected.accountDigest == authorization.accountDigest else {
+                throw CloudKitStoreAccessError.differentAccount
+            }
+        }
         _ = try await verifyAndBind(
             privateURL: privateURL,
             sharedURL: privateURL.deletingLastPathComponent().appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName),
@@ -933,7 +941,9 @@ final class CoreDataPersistentContainer {
 
     /// Open the authoritative private store and a separately authorized
     /// participant cache. Neither description has native mirroring options.
-    static func loadReplication(storeURL: URL) async throws -> CoreDataPersistentContainer {
+    static func loadReplication(
+        storeURL: URL, authorization: CloudMirroringAuthorization? = nil
+    ) async throws -> CoreDataPersistentContainer {
         if CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL) {
             try CloudKitStoreAccountBinding.validateOwnedLocalStore(at: storeURL)
         } else if CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL) {
@@ -943,7 +953,8 @@ final class CoreDataPersistentContainer {
             .appendingPathComponent(replicationSharedStoreFileName)
         return try await load(
             storeURL: storeURL, storeType: NSSQLiteStoreType,
-            accessMode: .readWrite, pausedCloudKit: true, replicationSharedURL: sharedURL
+            accessMode: .readWrite, pausedCloudKit: true, replicationSharedURL: sharedURL,
+            replicationAuthorization: authorization
         )
     }
 
@@ -1481,7 +1492,8 @@ final class CoreDataPersistentContainer {
         storeType: String,
         accessMode: CoreDataStoreAccessMode,
         pausedCloudKit: Bool = false,
-        replicationSharedURL: URL? = nil
+        replicationSharedURL: URL? = nil,
+        replicationAuthorization: CloudMirroringAuthorization? = nil
     ) async throws -> CoreDataPersistentContainer {
         if !pausedCloudKit, accessMode == .readWrite, let storeURL,
            CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL) {
@@ -1565,7 +1577,8 @@ final class CoreDataPersistentContainer {
                 try detachStores(from: container)
                 throw HerdRecordError.invalidGraph
             }
-            let access = HerdReplicationAccess(privateURL: storeURL, ownedStoreID: ownedID, sharedStoreID: sharedID)
+            let access = HerdReplicationAccess(privateURL: storeURL, ownedStoreID: ownedID,
+                                               sharedStoreID: sharedID, initialAuthorization: replicationAuthorization)
             let wakeups = CoreDataHistoryWakeups()
             let historyObserver = NotificationCenter.default.addObserver(
                 forName: remoteStoreChangeNotification, object: container.persistentStoreCoordinator, queue: nil
@@ -3429,10 +3442,13 @@ final class HerdReplicationAccess: Sendable {
     let privateURL: URL
     let ownedStoreID: String
     let sharedStoreID: String
+    let initialAuthorization: CloudMirroringAuthorization?
     private let url: URL
     private let state: Mutex<State>
 
-    init(privateURL: URL, ownedStoreID: String, sharedStoreID: String) {
+    init(privateURL: URL, ownedStoreID: String, sharedStoreID: String,
+         initialAuthorization: CloudMirroringAuthorization?) {
+        self.initialAuthorization = initialAuthorization
         self.privateURL = privateURL
         self.ownedStoreID = ownedStoreID
         self.sharedStoreID = sharedStoreID

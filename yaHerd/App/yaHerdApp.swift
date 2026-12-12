@@ -117,9 +117,12 @@ struct yaHerdApp: App {
                 if case .accountProtectionBlocked(let error, _) = bootstrapState,
                    error == .accountTemporarilyUnavailable || error == .accountUnavailable || error == .differentAccount {
                     retryStartup()
-                } else if case .ready(let runtime) = bootstrapState,
-                          runtime.cloudStartupStatus?.canCheckConnection == true {
-                    Task { @MainActor in await checkOwnedStoreConnection() }
+                } else if case .ready(let runtime) = bootstrapState {
+                    if runtime.cloudStartupStatus?.canCheckConnection == true {
+                        Task { @MainActor in await checkOwnedStoreConnection() }
+                    } else if let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly {
+                        Task { @MainActor in await persistence.synchronizeReplication() }
+                    }
                 }
             }
             .onChange(of: scenePhase) { _, phase in
@@ -196,11 +199,6 @@ struct yaHerdApp: App {
         runtime.cloudStartupStatus = status
         bootstrapState = .ready(runtime)
         do {
-            #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
-            if status.canCancelActivation {
-                try await CloudKitDevelopmentLaunch.ensureValidated()
-            }
-            #endif
             status.mirroringAuthorization = try await CloudKitStoreAccountBinding.preflightMirroring(
                 at: url,
                 allowLocalAdoption: status.canCancelActivation && status.attemptedPreference == .syncLocalData,
@@ -238,8 +236,13 @@ struct yaHerdApp: App {
         }
         guard case .ready(let runtime) = bootstrapState,
               !runtime.dataAccessMode.isRecoveryMode,
-              let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
-              runtime.activePreference != applicationSettings.iCloudStoragePreference ||
+              let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly else { return }
+        if runtime.activePreference == applicationSettings.iCloudStoragePreference,
+           runtime.cloudStartupStatus == nil, persistence.usesReplication {
+            Task { @MainActor in await persistence.synchronizeReplication() }
+            return
+        }
+        guard runtime.activePreference != applicationSettings.iCloudStoragePreference ||
                   runtime.cloudStartupStatus != nil || persistence.herdImportState.blocksHerdAccess else { return }
         let preference = applicationSettings.iCloudStoragePreference
         let resumeMirroring = runtime.cloudStartupStatus?.canCheckConnection == true &&
@@ -469,33 +472,45 @@ struct yaHerdApp: App {
             #else
             let isSchemaCommand = false
             #endif
-            // Always open the existing owned store first. A matching
-            // cached identity does not authorize native mirroring startup.
-            if iCloudPreference.isEnabled && !isSchemaCommand && authorization == nil,
-               CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL),
-               FileManager.default.fileExists(atPath: storeURL.path) {
-                return .ready(try await openOwnedStoreOffline(
-                    at: storeURL, preference: iCloudPreference,
-                    verifyOnAppearance: !forceOwnedOffline
-                ))
-            }
-            // First activation or a separate cloud store not yet downloaded:
-            // keep any independent local database open during schema/account checks.
-            if iCloudPreference.isEnabled && !isSchemaCommand && authorization == nil {
-                let status = StorageStartupStatus(
-                    attemptedPreference: iCloudPreference,
-                    title: "iCloud synchronization waiting",
-                    message: "Local Herds remain available while yaHerd prepares iCloud synchronization.",
-                    isChecking: false,
-                    canCancelActivation: !CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL),
-                    storeURL: storeURL, verifyOnAppearance: !forceOwnedOffline
-                )
-                if let local = await openIndependentLocalHerds(status: status) {
-                    return .ready(local)
+            // Ordinary enabled launches use an app-owned SQLite stack. No
+            // CloudKit account check or mirroring delegate can gate startup.
+            if iCloudPreference.isEnabled && !isSchemaCommand {
+                let bound = CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL)
+                if !bound && authorization == nil && !CloudKitStoreAccountBinding.hasStoreArtifacts(at: storeURL) {
+                    // Connecting to another dataset preserves the original
+                    // local Herds while the initial account choice is verified.
+                    let status = StorageStartupStatus(
+                        attemptedPreference: iCloudPreference,
+                        title: "iCloud synchronization waiting",
+                        message: "Local Herds remain available while yaHerd prepares iCloud synchronization.",
+                        isChecking: false,
+                        canCancelActivation: !CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL),
+                        storeURL: storeURL, verifyOnAppearance: !forceOwnedOffline
+                    )
+                    if let local = await openIndependentLocalHerds(status: status) {
+                        return .ready(local)
+                    }
                 }
+                attemptedMirroring = true
+                let local = try await CoreDataPersistenceAssembly.loadReplication(
+                    storeURL: storeURL, authorization: authorization
+                )
+                let persistence = await resolveReadyHerd(using: local, rememberAutomaticChoice: false)
+                #if YAHERD_ICLOUD_PRODUCTION
+                let storageMode: AppLaunchStorageMode = .cloudKitProduction
+                #else
+                let storageMode: AppLaunchStorageMode = .cloudKitDevelopment
+                #endif
+                return .ready(makeRuntime(persistence: persistence, storageMode: storageMode,
+                                          activePreference: iCloudPreference))
             }
             if iCloudPreference.isPaused && !isSchemaCommand {
-                let assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
+                let assembly: CoreDataPersistenceAssembly
+                if CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL) {
+                    assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
+                } else {
+                    assembly = try await CoreDataPersistenceAssembly.load(storeURL: storeURL)
+                }
                 persistence = await resolveReadyHerd(using: assembly)
                 storageMode = .cloudKitPaused
             } else {
@@ -902,6 +917,24 @@ private struct RunningAppView: View {
                     herdSharing.errorMessage = nil
                     herdDirectory.refresh(reportErrors: false)
                 }
+            }
+            .task(id: scenePhase) {
+                guard scenePhase == .active, !runtime.dataAccessMode.isRecoveryMode,
+                      let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
+                      persistence.usesReplication else { return }
+                // Transfers are asynchronous and never own the local store
+                // lifecycle. The session coalesces overlapping scene requests.
+                while !Task.isCancelled {
+                    await persistence.synchronizeReplication()
+                    do { try await Task.sleep(for: .seconds(15)) }
+                    catch { return }
+                }
+            }
+            .onChange(of: storageActivity.snapshot.lastLocalSave) { _, _ in
+                guard scenePhase == .active,
+                      let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
+                      persistence.usesReplication else { return }
+                Task { @MainActor in await persistence.synchronizeReplication() }
             }
             .onChange(of: runtime.dependencies.applicationMutationCenter.currentSequence) { _, _ in
                 herdAuthorization.refresh()
