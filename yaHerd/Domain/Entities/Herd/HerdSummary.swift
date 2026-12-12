@@ -16,8 +16,8 @@ struct HerdSummary: Identifiable, Equatable, Sendable {
 
 /// Last locally available share information, not a live server authorization.
 /// Inventory metadata contains no participant identities or invitation URLs.
-enum HerdSharingMetadata: Equatable, Sendable {
-    enum Access: Equatable, Sendable {
+enum HerdSharingMetadata: Codable, Equatable, Sendable {
+    enum Access: Codable, Equatable, Sendable {
         case owner
         case readOnly
         case readWrite
