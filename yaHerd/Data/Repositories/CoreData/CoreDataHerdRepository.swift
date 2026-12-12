@@ -236,14 +236,16 @@ final class CoreDataHerdRepository: HerdRepository {
                     try cancellation.withLock {
                         if $0 { throw CancellationError() }
                     }
-                    try contextFactory.authorizeSave(in: context, herdID: nil)
-                    do {
-                        try context.save()
-                    } catch {
-                        ReliabilityLog.persistenceSaveFailure("herd-create", error: error)
-                        throw CoreDataPersistenceError.saveFailed(
-                            description: error.localizedDescription
-                        )
+                    try contextFactory.withCommitGate {
+                        try contextFactory.authorizeSave(in: context, herdID: nil)
+                        do {
+                            try context.save()
+                        } catch {
+                            ReliabilityLog.persistenceSaveFailure("herd-create", error: error)
+                            throw CoreDataPersistenceError.saveFailed(
+                                description: error.localizedDescription
+                            )
+                        }
                     }
                     return summary
                 } catch {
