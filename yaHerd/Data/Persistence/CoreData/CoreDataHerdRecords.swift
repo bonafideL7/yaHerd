@@ -460,3 +460,101 @@ enum CoreDataHerdRecords {
         }
     }
 }
+
+/// One executable owned-Herd synchronization pass. The local Core Data
+/// database remains authoritative regardless of transport availability.
+/// A failed or conflicting Herd does not block unrelated Herds.
+actor OwnedHerdReplication {
+    private let contextFactory: CoreDataContextFactory
+    private let transport: HerdRecordTransport
+    private var running = false
+    private var stopped = false
+
+    init(contextFactory: CoreDataContextFactory, transport: HerdRecordTransport) {
+        self.contextFactory = contextFactory
+        self.transport = transport
+    }
+
+    struct Outcome: Sendable {
+        let imported: Set<UUID>
+        let pending: Set<UUID>
+        let failures: [UUID: String]
+    }
+
+    func synchronize() async throws -> Outcome {
+        guard !running, !stopped else { throw HerdTransferError.unavailable }
+        running = true
+        defer { running = false }
+
+        // Register deliberately created owned local Herds, never shared
+        // roots or a synthetic default created for a pending cloud import.
+        let localIDs = try await contextFactory.ownedReplicationHerdIDs()
+        let known = Set(await transport.knownZones())
+        for id in localIDs {
+            let zone = HerdTransferZone.owned(id)
+            if !known.contains(zone) {
+                try await transport.register(zone, allowCreation: true)
+            }
+        }
+        try await transport.fetch()
+        var imported = Set<UUID>()
+        var failures: [UUID: String] = [:]
+        for zone in await transport.knownZones() {
+            try Task.checkCancellation()
+            guard !stopped else { throw CancellationError() }
+            do {
+                guard zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
+                let snapshot = try await transport.snapshot(for: zone)
+                guard !snapshot.removed, !snapshot.blocked else { throw HerdTransferError.remoteRemoved }
+                guard snapshot.fetched else { throw HerdTransferError.incompleteRemoteGraph }
+                let local = try await contextFactory.captureOwnedReplicationHerd(zone.herdID)
+                let desired: HerdRecordGraph
+                switch (local, snapshot.remote, snapshot.acknowledged) {
+                case (let local?, nil, nil):
+                    // New local-only Herd. Only the transport may confirm
+                    // that its zone has never been published.
+                    desired = local
+                case (nil, let remote?, nil):
+                    desired = remote
+                case (let local?, let remote?, let base?):
+                    desired = try HerdRecordGraph.reconcile(base: base, local: local, remote: remote)
+                case (let local?, let remote?, nil) where local == remote:
+                    desired = local
+                default:
+                    // No common ancestor, a missing previously acknowledged
+                    // root, or an incomplete transfer is not permission to
+                    // overwrite either copy.
+                    throw HerdRecordError.conflict(
+                        HerdRecordIdentity(entity: "Herd", id: zone.herdID), "baseline"
+                    )
+                }
+                try await transport.verifySession()
+                guard !stopped else { throw CancellationError() }
+                if local != desired {
+                    try await contextFactory.applyOwnedReplicationHerd(desired, replacing: local)
+                    imported.insert(zone.herdID)
+                }
+                // A failed disk commit never acknowledges a remote version.
+                // A later local edit is retained and captured on the next pass.
+                try await transport.queue(local: desired, against: snapshot)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failures[zone.herdID] = error.localizedDescription
+                ReliabilityLog.persistenceFailure("owned-herd-reconciliation", error: error)
+            }
+        }
+
+        // Already durable pending records are also eligible here. This lets
+        // an interrupted root-last publication finish after a cold launch.
+        guard !stopped else { throw CancellationError() }
+        try await transport.send()
+        let pending = Set(await transport.outstandingZones().map(\.herdID))
+        return Outcome(imported: imported, pending: pending.union(failures.keys), failures: failures)
+    }
+
+    func stop() async {
+        stopped = true
+        await transport.stop()
+    }
+}

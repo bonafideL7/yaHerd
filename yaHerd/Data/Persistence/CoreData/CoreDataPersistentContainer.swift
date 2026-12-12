@@ -2510,6 +2510,7 @@ private struct HerdTransferZoneState: Codable, Equatable, Sendable {
     var remote: [String: HerdTransferVersion] = [:]
     var pending: [String: HerdTransferPending] = [:]
     var acknowledged: HerdRecordGraph?
+    var queuedGraph: HerdRecordGraph?
     var removed = false
     var fetched = false
     var mayCreate = false
@@ -2674,6 +2675,16 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         Array(state.zones.keys)
     }
 
+    func verifySession() async throws {
+        try await verifyAccount()
+    }
+
+    func outstandingZones() -> Set<HerdTransferZone> {
+        Set(state.zones.compactMap { zone, entry in
+            !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched ? zone : nil
+        })
+    }
+
     func snapshot(for zone: HerdTransferZone) throws -> HerdTransferSnapshot {
         guard !stopped, !storageFailure,
               let entry = state.zones[zone] else { throw HerdTransferError.unavailable }
@@ -2738,6 +2749,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 )
             }
             entry.pending = pending
+            entry.queuedGraph = pending.isEmpty ? nil : local
+            if pending.isEmpty { entry.acknowledged = local }
             entry.failure = nil
         }
     }
@@ -2930,11 +2943,13 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 // Once the full outgoing graph is acknowledged, retain its
                 // exact remote baseline for later independent local edits.
                 if $0.pending.isEmpty {
-                    let graph = HerdRecordGraph.canonical(
-                        herdID: zone.herdID, records: $0.remote.values.compactMap { $0.value.record }
-                    )
-                    _ = try graph.indexedRecords()
-                    $0.acknowledged = graph
+                    guard let sent = $0.queuedGraph else { throw HerdTransferError.invalidState }
+                    _ = try sent.indexedRecords()
+                    // Only the graph actually queued by the local transaction
+                    // is acknowledged. Remote changes that arrived during a
+                    // send must still be reconciled into the local database.
+                    $0.acknowledged = sent
+                    $0.queuedGraph = nil
                 }
             }
         }
@@ -2959,7 +2974,14 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                entry.pending.count > 1 { return nil }
             return id
         }
-        let records = eligible.prefix(100).compactMap(recordToSend)
+        var records: [CKRecord] = []
+        var bytes = 0
+        for id in eligible.prefix(100) {
+            guard let record = recordToSend(id), let payload = record["payload"] as? Data else { continue }
+            if bytes + payload.count > 1_500_000 { break }
+            bytes += payload.count
+            records.append(record)
+        }
         guard !records.isEmpty, !storageFailure else { return nil }
         return CKSyncEngine.RecordZoneChangeBatch(
             recordsToSave: records, recordIDsToDelete: [], atomicByZone: true
