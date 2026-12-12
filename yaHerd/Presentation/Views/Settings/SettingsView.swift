@@ -544,6 +544,9 @@ private struct StorageStatusPresentation {
         if cloud.accountVerificationDeferred {
             return Self(title: "Waiting for iCloud", guidance: "Available Herd records remain usable on this device. Account verification and synchronization will resume when iCloud is available.", symbol: "icloud.slash", requiresAttention: true)
         }
+        if cloud.olderCloudFormatPresent {
+            return Self(title: "Earlier development iCloud format", guidance: "Older native-mirroring zones remain untouched. Owned local records are retained and can synchronize in the new format. Earlier cloud-only records and invitations are not converted automatically.", symbol: "exclamationmark.icloud", requiresAttention: true)
+        }
         let outcomes = [cloud.owned, cloud.shared].compactMap { $0 }.flatMap {
             [$0.setup, $0.importing, $0.exporting].compactMap { $0 }
         }

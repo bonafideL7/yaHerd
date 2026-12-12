@@ -548,8 +548,8 @@ struct yaHerdApp: App {
                         )
                         try CloudKitDevelopmentLaunch.recordValidation()
                         let message = initialize
-                            ? "Development schema initialized. Inspect the record types, fields and indexes in the iCloud developer console before deployment. No application Herd store was opened."
-                            : "Development schema dry run succeeded. Review the generated schema in the Xcode console. No representative schema records were uploaded."
+                            ? "Development record schema initialized. Inspect YaHerdRecordV1 and its payload field in the iCloud developer console before deployment. No application Herd store was opened."
+                            : "Development model mapping and account validation succeeded. No schema records were uploaded; server schema deployment is not confirmed."
                         AppLaunchDiagnostics.record(
                             actualStorageMode: .cloudKitSchemaValidation
                         )

@@ -653,7 +653,10 @@ actor HerdReplicationSession {
                account == .differentAccount || account == .accountUnavailable { access.invalidate() }
             ReliabilityLog.persistenceFailure("replication-session", error: error)
         }
-        access.report(start: start, owned: ownedState, shared: sharedState, generation: generation)
+        let olderOwned = await active?.owned.olderCloudFormatPresent ?? false
+        let olderShared = await active?.shared.olderCloudFormatPresent ?? false
+        access.report(start: start, owned: ownedState, shared: sharedState,
+                      olderCloudFormatPresent: olderOwned || olderShared, generation: generation)
         contextFactory.historyWakeups?.requestProcessing()
     }
 

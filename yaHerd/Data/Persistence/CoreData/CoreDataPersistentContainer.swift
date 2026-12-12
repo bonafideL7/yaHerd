@@ -518,6 +518,7 @@ struct CloudStorageActivity: Equatable, Sendable {
     let shared: CloudStoreActivity?
     var accountVerificationDeferred = false
     var requiresOwnedStoreFallback = false
+    var olderCloudFormatPresent = false
 }
 
 struct StorageActivitySnapshot: Equatable, Sendable {
@@ -821,7 +822,7 @@ final class CoreDataPersistentContainer {
 
     func beginRuntimeReload() {
         isRetiring = true
-        replicationAccess?.invalidate(notify: false)
+        replicationAccess?.retire()
         importResults?.stopAccountMonitoring()
         historyWakeups?.finish()
     }
@@ -1412,78 +1413,60 @@ final class CoreDataPersistentContainer {
         let signature = hashes.keys.sorted().map { name in
             name + ":" + (hashes[name]?.base64EncodedString() ?? "")
         }.joined(separator: "|")
-        return Data(SHA256.hash(data: Data((cloudKitContainerIdentifier + "|" + signature).utf8)))
-            .base64EncodedString()
+        return Data(SHA256.hash(data: Data((cloudKitContainerIdentifier + "|" +
+            HerdRecordTransport.recordType + "|payload:Bytes|" + signature).utf8))).base64EncodedString()
     }
 
-    /// Development-only validation against disposable stores. Schema writes
-    /// require the explicit initialization command. User stores are untouched.
+    /// The new transport has one explicit record type. Dry-run validates
+    /// the current model mapping and account without writing server data.
+    /// Only a deliberate signed development command creates a schema probe.
     static func runDevelopmentSchemaValidation(initialize: Bool) async throws {
         #if YAHERD_ICLOUD_DEVELOPMENT
-        let fileManager = FileManager.default
-        let directory = fileManager.temporaryDirectory
-            .appendingPathComponent("yaHerd-schema-" + UUID().uuidString, isDirectory: true)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        let probe = try await loadCloudKit(
-            storeURL: directory.appendingPathComponent(storeFileName),
-            mirroringEnabled: true
-        )
-        defer {
-            // Never remove SQLite files while a coordinator still owns them.
-            do {
-                try detachStores(from: probe.container)
-                try fileManager.removeItem(at: directory)
-            } catch {
-                ReliabilityLog.persistenceSaveFailure("schema-probe-cleanup", error: error)
+        let model = try loadModel()
+        for entity in model.entities {
+            guard entity.attributesByName["id"]?.type == .uuid else { throw HerdRecordError.invalidIdentity }
+            for attribute in entity.attributesByName.values {
+                switch attribute.type {
+                case .uuid, .string, .date, .integer64, .double, .boolean, .binaryData: break
+                default: throw HerdRecordError.unsupportedProperty(attribute.name)
+                }
+            }
+            for relationship in entity.relationshipsByName.values {
+                guard let inverse = relationship.inverseRelationship,
+                      inverse.isToMany != relationship.isToMany,
+                      !inverse.isOrdered, !relationship.isOrdered else {
+                    throw HerdRecordError.unsupportedProperty(relationship.name)
+                }
             }
         }
-        try probe.validateCloudKitSchemaDryRun()
-        if initialize {
-            try probe.initializeDevelopmentCloudKitSchema()
-        }
-        #else
-        throw CoreDataPersistenceError.storeLoadFailed(
-            url: nil,
-            description: "Schema validation requires a signed Debug build."
-        )
-        #endif
-    }
-
-    /// Print the representative schema generated from the current model,
-    /// without uploading those records. Use only disposable development stores.
-    func validateCloudKitSchemaDryRun() throws {
-        try mirroredCloudKitContainer().initializeCloudKitSchema(options: [.dryRun, .printSchema])
-    }
-
-    /// Uploads representative records to initialize the CloudKit DEVELOPMENT
-    /// schema. Only call from an explicit developer maintenance command.
-    /// Never call during normal app launch or when provisioned for production.
-    func initializeDevelopmentCloudKitSchema() throws {
-        #if YAHERD_ICLOUD_DEVELOPMENT
-        guard herdImportState != .accountChanged, !herdImportState.blocksHerdAccess else {
+        let cloud = CKContainer(identifier: cloudKitContainerIdentifier)
+        guard try await cloud.accountStatus() == .available else {
             throw CloudKitStoreAccessError.accountUnavailable
         }
-        try mirroredCloudKitContainer().initializeCloudKitSchema(options: [])
-        #else
-        throw CoreDataPersistenceError.storeLoadFailed(
-            url: nil,
-            description: "Schema initialization requires a signed Debug build."
-        )
-        #endif
-    }
-
-    private func mirroredCloudKitContainer() throws -> NSPersistentCloudKitContainer {
-        guard let cloudKitContainer = container as? NSPersistentCloudKitContainer,
-              cloudKitContainer.persistentStoreDescriptions.count == 2,
-              cloudKitContainer.persistentStoreDescriptions.allSatisfy({
-                  $0.cloudKitContainerOptions != nil
-              }) else {
-            throw CoreDataPersistenceError.storeLoadFailed(
-                url: storeURL,
-                description: "CloudKit schema validation requires mirrored private and shared stores."
-            )
+        let account = try await cloud.userRecordID()
+        NSLog("yaHerd CloudKit schema: %@, payload (Bytes)", HerdRecordTransport.recordType)
+        guard initialize else { return }
+        let database = cloud.privateCloudDatabase
+        let zoneID = CKRecordZone.ID(zoneName: "yaHerd.SchemaProbe." + UUID().uuidString)
+        let record = CKRecord(recordType: HerdRecordTransport.recordType,
+                              recordID: CKRecord.ID(recordName: "schema-probe", zoneID: zoneID))
+        record["payload"] = Data("yaHerd development schema probe".utf8) as NSData
+        guard try await cloud.userRecordID() == account else { throw CloudKitStoreAccessError.differentAccount }
+        _ = try await database.save(CKRecordZone(zoneID: zoneID))
+        do {
+            guard try await cloud.userRecordID() == account else { throw CloudKitStoreAccessError.differentAccount }
+            _ = try await database.save(record)
+            guard try await cloud.userRecordID() == account else { throw CloudKitStoreAccessError.differentAccount }
+            _ = try await database.deleteRecordZone(withID: zoneID)
+        } catch {
+            if (try? await cloud.userRecordID()) == account {
+                _ = try? await database.deleteRecordZone(withID: zoneID)
+            }
+            throw error
         }
-        return cloudKitContainer
+        #else
+        throw CoreDataPersistenceError.storeLoadFailed(url: nil, description: "Schema validation requires a signed Debug build.")
+        #endif
     }
     #endif
 
@@ -2754,7 +2737,7 @@ enum HerdTransferError: LocalizedError, Equatable, Sendable {
 /// The caller may reconcile/apply only complete graphs, then acknowledge
 /// the exact remote revision before queuing outgoing work.
 actor HerdRecordTransport: CKSyncEngineDelegate {
-    private static let recordType = "YaHerdRecordV1"
+    fileprivate static let recordType = "YaHerdRecordV1"
     private static let maxPayloadBytes = 750_000
     private let cloud: CKContainer
     private let scope: HerdTransferScope
@@ -2764,6 +2747,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private var stopped = false
     private var processing = false
     private var storageFailure = false
+    private(set) var olderCloudFormatPresent = false
     private let accountInvalidated: @Sendable () -> Void
 
     init(
@@ -3034,8 +3018,13 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         // existing zone. The explicit inventory below establishes absence
         // for a newly requested owned zone, never for a previously seen one.
         let database = scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase
-        let available = Set(try await database.allRecordZones().compactMap { HerdTransferZone(zoneID: $0.zoneID) })
+        let remoteZones = try await database.allRecordZones()
+        let available = Set(remoteZones.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
         try await verifyAccount()
+        olderCloudFormatPresent = remoteZones.contains {
+            HerdTransferZone(zoneID: $0.zoneID) == nil &&
+                $0.zoneID.zoneName.hasPrefix("com.apple.coredata.cloudkit")
+        }
         var candidate = state
         for zone in available where candidate.zones[zone] == nil {
             candidate.zones[zone] = HerdTransferZoneState()
@@ -3474,6 +3463,7 @@ final class HerdReplicationAccess: Sendable {
         var owned = CloudStoreActivity()
         var shared = CloudStoreActivity()
         var status: HerdImportState = .waiting
+        var olderCloudFormatPresent = false
     }
 
     let privateURL: URL
@@ -3506,6 +3496,13 @@ final class HerdReplicationAccess: Sendable {
 
     func isAuthorized(_ generation: UInt64) -> Bool {
         state.withLock { $0.generation == generation && $0.authorized }
+    }
+
+    func retire() {
+        state.withLock {
+            $0.generation &+= 1
+            $0.authorized = false
+        }
     }
 
     func invalidate(notify: Bool = true) {
@@ -3644,14 +3641,17 @@ final class HerdReplicationAccess: Sendable {
     var activity: CloudStorageActivity {
         state.withLock {
             CloudStorageActivity(accessState: $0.status, owned: $0.owned, shared: $0.shared,
-                                 accountVerificationDeferred: !$0.authorized)
+                                 accountVerificationDeferred: !$0.authorized,
+                                 olderCloudFormatPresent: $0.olderCloudFormatPresent)
         }
     }
 
-    func report(start: Date, owned: HerdImportState, shared: HerdImportState, generation: UInt64) {
+    func report(start: Date, owned: HerdImportState, shared: HerdImportState,
+                olderCloudFormatPresent: Bool, generation: UInt64) {
         state.withLock {
             guard $0.generation == generation else { return }
             let end = Date()
+            $0.olderCloudFormatPresent = olderCloudFormatPresent
             $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: owned)
             $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: shared)
             $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: owned)
