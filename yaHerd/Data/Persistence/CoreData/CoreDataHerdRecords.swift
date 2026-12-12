@@ -59,13 +59,45 @@ struct HerdReconciliationConflict: Equatable, Sendable {
     let record: HerdRecordIdentity
     let recordName: String?
     let property: String
+    let localValue: String?
+    let cloudValue: String?
 
-    init(herdID: UUID, record: HerdRecordIdentity, property: String, local: HerdRecordGraph?) {
+    init(herdID: UUID, record: HerdRecordIdentity, property: String,
+         local: HerdRecordGraph?, remote: HerdRecordGraph?) {
         self.herdID = herdID
         self.record = record
         self.property = property
-        herdName = Self.name(of: local?.rootIdentity, in: local)
-        recordName = Self.name(of: record, in: local)
+        herdName = Self.name(of: local?.rootIdentity, in: local) ?? Self.name(of: remote?.rootIdentity, in: remote)
+        recordName = Self.name(of: record, in: local) ?? Self.name(of: record, in: remote)
+        localValue = Self.value(of: property, record: record, in: local)
+        cloudValue = Self.value(of: property, record: record, in: remote)
+    }
+
+    private static func value(of property: String, record identity: HerdRecordIdentity,
+                              in graph: HerdRecordGraph?) -> String? {
+        guard property != "baseline", let graph else { return nil }
+        let record = graph.records.first { $0.identity == identity }
+        if property == "record" { return record == nil ? "Not present" : "Present" }
+        if let value = record?.attributes[property] {
+            switch value {
+            case .null: return "Not set"
+            case .string(let value): return value.isEmpty ? "(empty)" : value
+            case .uuid(let value): return value.uuidString
+            case .date(let value): return value.formatted(date: .abbreviated, time: .shortened)
+            case .integer(let value): return String(value)
+            case .double(let value): return String(value)
+            case .boolean(let value): return value ? "Yes" : "No"
+            case .binary: return nil
+            }
+        }
+        if let link = record?.links[property] {
+            switch link {
+            case .null: return "Not set"
+            case .record(let target):
+                return name(of: target, in: graph) ?? target.entity + " " + target.id.uuidString
+            }
+        }
+        return nil
     }
 
     private static func name(of identity: HerdRecordIdentity?, in graph: HerdRecordGraph?) -> String? {
@@ -152,7 +184,12 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
             .union(localRecords.keys)
             .union(remoteRecords.keys)
         var merged: [HerdRecord] = []
-        for identity in identities {
+        // Stable ordering keeps the first unresolved conflict consistent
+        // across retries until the user resolves it.
+        for identity in identities.sorted(by: {
+            if $0.entity != $1.entity { return $0.entity < $1.entity }
+            return $0.id.uuidString < $1.id.uuidString
+        }) {
             let previous = baseRecords[identity]
             let left = localRecords[identity]
             let right = remoteRecords[identity]
@@ -199,7 +236,7 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
             throw HerdRecordError.invalidGraph
         }
         var result = local
-        for key in base.keys {
+        for key in base.keys.sorted() {
             if local[key] == remote[key] || remote[key] == base[key] {
                 continue
             }
@@ -520,12 +557,7 @@ actor HerdReplicationPass {
         self.shared = shared
     }
 
-    struct Outcome: Sendable {
-        let pending: Set<UUID>
-        let failures: [UUID: String]
-    }
-
-    func synchronize(generation: UInt64) async throws -> Outcome {
+    func synchronize(generation: UInt64) async throws -> Set<UUID> {
         if !shared {
             let localIDs = try await contextFactory.replicationHerdIDs(shared: false)
             let known = Set(await transport.knownZones())
@@ -534,12 +566,13 @@ actor HerdReplicationPass {
             }
         }
         try await transport.fetch()
-        var failures: [UUID: String] = [:]
+        var pendingFailures = Set<UUID>()
         var writable = Set<HerdTransferZone>()
         for zone in await transport.knownZones() {
             try Task.checkCancellation()
             guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
             var localGraph: HerdRecordGraph?
+            var remoteGraph: HerdRecordGraph?
             do {
                 guard shared || zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
                 if await transport.isRemoved(zone) {
@@ -571,6 +604,7 @@ actor HerdReplicationPass {
                     continue
                 }
                 let snapshot = try await transport.snapshot(for: zone)
+                remoteGraph = snapshot.remote
                 guard !snapshot.removed, !snapshot.blocked else { throw HerdTransferError.remoteRemoved }
                 guard snapshot.fetched else { throw HerdTransferError.incompleteRemoteGraph }
                 let desired: HerdRecordGraph
@@ -607,12 +641,14 @@ actor HerdReplicationPass {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                failures[zone.herdID] = error.localizedDescription
+                pendingFailures.insert(zone.herdID)
                 if let recordError = error as? HerdRecordError,
                    case .conflict(let identity, let property) = recordError {
                     access.recordConflict(
-                        HerdReconciliationConflict(herdID: zone.herdID, record: identity, property: property, local: localGraph),
-                        for: zone, shared: shared, generation: generation
+                        HerdReconciliationConflict(
+                            herdID: zone.herdID, record: identity, property: property,
+                            local: localGraph, remote: remoteGraph
+                        ), for: zone, shared: shared, generation: generation
                     )
                 }
                 try await transport.suspend(zone, reason: error.localizedDescription)
@@ -622,7 +658,7 @@ actor HerdReplicationPass {
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
         try await transport.send(allowedZones: writable)
         let pending = Set(await transport.outstandingZones().map(\.herdID))
-        return Outcome(pending: pending.union(failures.keys), failures: failures)
+        return pending.union(pendingFailures)
     }
 }
 
@@ -692,13 +728,13 @@ actor HerdReplicationSession {
             let owned = HerdReplicationPass(contextFactory: contextFactory, transport: session.owned, access: access, shared: false)
             let shared = HerdReplicationPass(contextFactory: contextFactory, transport: session.shared, access: access, shared: true)
             do {
-                let outcome = try await owned.synchronize(generation: session.generation)
-                ownedState = outcome.pending.isEmpty ? .complete : .waiting
+                let pending = try await owned.synchronize(generation: session.generation)
+                ownedState = pending.isEmpty ? .complete : .waiting
             } catch is CancellationError { throw CancellationError() }
               catch { ReliabilityLog.persistenceFailure("owned-replication", error: error) }
             do {
-                let outcome = try await shared.synchronize(generation: session.generation)
-                sharedState = outcome.pending.isEmpty ? .complete : .waiting
+                let pending = try await shared.synchronize(generation: session.generation)
+                sharedState = pending.isEmpty ? .complete : .waiting
             } catch is CancellationError { throw CancellationError() }
               catch { ReliabilityLog.persistenceFailure("shared-replication", error: error) }
         } catch is CancellationError {
