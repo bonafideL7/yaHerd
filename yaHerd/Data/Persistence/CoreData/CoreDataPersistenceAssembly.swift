@@ -404,8 +404,12 @@ final class CoreDataPersistenceAssembly {
         )
     }
 
-    static func loadReplication(storeURL: URL) async throws -> CoreDataPersistenceAssembly {
-        CoreDataPersistenceAssembly(persistence: try await CoreDataPersistentContainer.loadReplication(storeURL: storeURL))
+    static func loadReplication(
+        storeURL: URL, authorization: CloudMirroringAuthorization? = nil
+    ) async throws -> CoreDataPersistenceAssembly {
+        CoreDataPersistenceAssembly(persistence: try await CoreDataPersistentContainer.loadReplication(
+            storeURL: storeURL, authorization: authorization
+        ))
     }
 
     static func loadPausedCloudKit(storeURL: URL) async throws -> CoreDataPersistenceAssembly {
