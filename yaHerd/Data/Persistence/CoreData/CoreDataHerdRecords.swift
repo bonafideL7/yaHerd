@@ -52,9 +52,9 @@ enum HerdRecordError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// A complete graph for one Herd, never a partial import or a snapshot of a
-/// different account. Transfer metadata and account authorization are not part
-/// of these domain values.
+/// A complete graph for one Herd, never a partial import. Transfer metadata
+/// and account authorization are checked by the replication caller, not
+/// inferred from these domain values.
 struct HerdRecordGraph: Codable, Equatable, Sendable {
     let herdID: UUID
     let records: [HerdRecord]
@@ -176,7 +176,13 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
 /// commits a transaction, and must not be used to bypass write authorization.
 enum CoreDataHerdRecords {
     static func capture(root: CDHerd, in context: NSManagedObjectContext) throws -> HerdRecordGraph {
+        guard !context.hasChanges, root.managedObjectContext === context else {
+            throw HerdRecordError.invalidGraph
+        }
         let herdID = try root.requiredID()
+        guard try CoreDataLookup().herd(id: herdID, in: context) === root else {
+            throw HerdRecordError.invalidIdentity
+        }
         let objects = try CoreDataLookup().objectsForSharing(root: root, in: context)
         var records: [HerdRecord] = []
         records.reserveCapacity(objects.count)
@@ -225,6 +231,9 @@ enum CoreDataHerdRecords {
             throw HerdRecordError.invalidGraph
         }
         try validate(desired, against: model)
+        guard try CoreDataLookup().herd(id: desired.herdID, in: context) === root else {
+            throw HerdRecordError.invalidIdentity
+        }
         let currentObjects = try CoreDataLookup().objectsForSharing(root: root, in: context)
         let current = HerdRecordGraph.canonical(
             herdID: desired.herdID, records: try currentObjects.map(captureRecord)
@@ -241,6 +250,10 @@ enum CoreDataHerdRecords {
             }
         }
 
+        try checkNewIdentities(
+            desired.records.filter { objects[$0.identity] == nil },
+            herdID: desired.herdID, store: store, context: context
+        )
         do {
             try stage(desired, objects: &objects, store: store, in: context)
         } catch {
@@ -265,11 +278,26 @@ enum CoreDataHerdRecords {
         guard try CoreDataLookup().herd(id: desired.herdID, in: context) == nil else {
             throw HerdRecordError.staleLocalGraph
         }
+        try checkNewIdentities(
+            desired.records.filter { $0.identity != desired.rootIdentity },
+            herdID: desired.herdID, store: store, context: context
+        )
+        var objects: [HerdRecordIdentity: NSManagedObject] = [:]
+        do {
+            try stage(desired, objects: &objects, store: store, in: context)
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    private static func checkNewIdentities(
+        _ records: [HerdRecord], herdID: UUID, store: NSPersistentStore,
+        context: NSManagedObjectContext
+    ) throws {
         // Reject colliding or orphaned records rather than inserting a second
         // copy into this store. Other Herds may legitimately reuse child IDs.
-        let byEntity = Dictionary(grouping: desired.records.filter { $0.identity != desired.rootIdentity }) {
-            $0.identity.entity
-        }
+        let byEntity = Dictionary(grouping: records) { $0.identity.entity }
         for (entity, records) in byEntity {
             let ids = records.map { $0.identity.id as NSUUID }
             for start in stride(from: 0, to: ids.count, by: 256) {
@@ -278,18 +306,11 @@ enum CoreDataHerdRecords {
                 request.affectedStores = [store]
                 request.predicate = NSPredicate(
                     format: "id IN %@ AND (herd == nil OR herd.id == %@)",
-                    batch, desired.herdID as NSUUID
+                    argumentArray: [batch, herdID as NSUUID]
                 )
                 request.fetchLimit = 1
                 guard try context.fetch(request).isEmpty else { throw HerdRecordError.invalidIdentity }
             }
-        }
-        var objects: [HerdRecordIdentity: NSManagedObject] = [:]
-        do {
-            try stage(desired, objects: &objects, store: store, in: context)
-        } catch {
-            context.rollback()
-            throw error
         }
     }
 
