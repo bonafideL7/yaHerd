@@ -2511,6 +2511,9 @@ private struct HerdTransferZoneState: Codable, Equatable, Sendable {
     var pending: [String: HerdTransferPending] = [:]
     var acknowledged: HerdRecordGraph?
     var queuedGraph: HerdRecordGraph?
+    // Confirmed values of an unfinished first publication, including
+    // tombstones. Preserve evidence across local edits and lost send replies.
+    var initialPublicationBase: [String: HerdTransferValue] = [:]
     var removed = false
     var fetched = false
     var mayCreate = false
@@ -2679,24 +2682,53 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         try await verifyAccount()
     }
 
-    /// A failed reconciliation must not fall through to a previously queued
-    /// export. The sole exception is a root-last initial publication whose
-    /// durable payload and already acknowledged children still match.
+    /// Resume root-last publication using the latest local graph, not the
+    /// graph captured before the interruption. The remote children must be
+    /// accounted for by durable evidence of our own previous writes.
     func resumeInitialPublication(_ zone: HerdTransferZone, local: HerdRecordGraph?) throws -> Bool {
-        guard !processing, !stopped, !storageFailure,
+        guard !processing, !stopped, !storageFailure, !scope.shared,
               let entry = state.zones[zone], !entry.removed, !entry.blocked,
               entry.fetched, entry.acknowledged == nil, !entry.pending.isEmpty,
-              let queued = entry.queuedGraph, local == queued,
-              entry.remote.values.allSatisfy({ $0.value.identity.entity != "Herd" }) else { return false }
-        let queuedRecords = try queued.indexedRecords()
-        guard entry.remote.values.allSatisfy({ version in
-            version.value.record == queuedRecords[version.value.identity] && version.value.record != nil
-        }), entry.pending.allSatisfy({ name, pending in
-            pending.value.record == queuedRecords[pending.value.identity] &&
-                pending.value.record != nil &&
-                entry.remote[name]?.changeTag == pending.expectedChangeTag
-        }) else { return false }
-        try updateZone(zone) { $0.failure = nil }
+              let queued = entry.queuedGraph, let local,
+              local.herdID == zone.herdID, queued.herdID == zone.herdID else { return false }
+        let rootName = HerdTransferValue(identity: queued.rootIdentity, record: nil).recordName
+        guard let pendingRoot = entry.pending[rootName],
+              pendingRoot.value.record == (try queued.indexedRecords())[queued.rootIdentity],
+              pendingRoot.expectedChangeTag == nil else { return false }
+
+        if let root = entry.remote[rootName] {
+            // The final send may have reached the server before its reply
+            // was durably recorded. All child writes were acknowledged before
+            // the root became eligible. Use that exact published graph as
+            // the merge ancestor; do not overwrite newer remote edits.
+            guard entry.pending.count == 1, root.value == pendingRoot.value else { return false }
+            try updateZone(zone) {
+                $0.acknowledged = queued
+                $0.queuedGraph = nil
+                $0.pending = [:]
+                $0.initialPublicationBase = [:]
+                $0.failure = nil
+            }
+            return false
+        }
+
+        // Every cached child must be either previously confirmed or an
+        // outstanding write that reached the server before its reply.
+        // Unknown/changed payloads are not ours to overwrite.
+        guard Set(entry.initialPublicationBase.keys).isSubset(of: Set(entry.remote.keys)),
+              entry.remote.allSatisfy({ name, version in
+                  version.value == entry.initialPublicationBase[name] ||
+                      version.value == entry.pending[name]?.value
+              }) else { return false }
+
+        let records = try local.indexedRecords()
+        let pending = try Self.pendingChanges(for: records, against: entry.remote)
+        try updateZone(zone) {
+            $0.initialPublicationBase = entry.remote.mapValues(\.value)
+            $0.pending = pending
+            $0.queuedGraph = local
+            $0.failure = nil
+        }
         return true
     }
 
@@ -2752,33 +2784,41 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                       entry.acknowledged == nil else { throw HerdTransferError.remoteRemoved }
             }
             entry.acknowledged = snapshot.remote
-            var pending: [String: HerdTransferPending] = [:]
-            let previous = entry.remote
-            for record in records.values {
-                let value = HerdTransferValue(identity: record.identity, record: record)
-                if previous[value.recordName]?.value != value {
-                    guard try JSONEncoder().encode(value).count <= Self.maxPayloadBytes else {
-                        throw HerdTransferError.oversizedRecord
-                    }
-                    pending[value.recordName] = HerdTransferPending(
-                        value: value, expectedChangeTag: previous[value.recordName]?.changeTag
-                    )
-                }
-            }
-            for (name, version) in previous where version.value.record != nil && records[version.value.identity] == nil {
-                guard version.value.identity.entity != "Herd" else {
-                    throw HerdTransferError.remoteRemoved
-                }
-                pending[name] = HerdTransferPending(
-                    value: HerdTransferValue(identity: version.value.identity, record: nil),
-                    expectedChangeTag: version.changeTag
-                )
-            }
+            entry.initialPublicationBase = snapshot.remote == nil ? entry.remote.mapValues(\.value) : [:]
+            let pending = try Self.pendingChanges(for: records, against: entry.remote)
             entry.pending = pending
             entry.queuedGraph = pending.isEmpty ? nil : local
             if pending.isEmpty { entry.acknowledged = local }
             entry.failure = nil
         }
+    }
+
+    private static func pendingChanges(
+        for records: [HerdRecordIdentity: HerdRecord],
+        against previous: [String: HerdTransferVersion]
+    ) throws -> [String: HerdTransferPending] {
+        var pending: [String: HerdTransferPending] = [:]
+        for record in records.values {
+            let value = HerdTransferValue(identity: record.identity, record: record)
+            if previous[value.recordName]?.value != value {
+                guard try JSONEncoder().encode(value).count <= maxPayloadBytes else {
+                    throw HerdTransferError.oversizedRecord
+                }
+                pending[value.recordName] = HerdTransferPending(
+                    value: value, expectedChangeTag: previous[value.recordName]?.changeTag
+                )
+            }
+        }
+        for (name, version) in previous where version.value.record != nil && records[version.value.identity] == nil {
+            guard version.value.identity.entity != "Herd" else {
+                throw HerdTransferError.remoteRemoved
+            }
+            pending[name] = HerdTransferPending(
+                value: HerdTransferValue(identity: version.value.identity, record: nil),
+                expectedChangeTag: version.changeTag
+            )
+        }
+        return pending
     }
 
     /// Fetch then reconcile through the caller before any send. A successful
@@ -2966,6 +3006,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             $0.remote[value.recordName] = version
             $0.mayCreate = false
             if isAcknowledgement, $0.pending[value.recordName]?.value == value {
+                if $0.acknowledged == nil, value.identity.entity != "Herd" {
+                    $0.initialPublicationBase[value.recordName] = value
+                }
                 $0.pending.removeValue(forKey: value.recordName)
                 // Once the full outgoing graph is acknowledged, retain its
                 // exact remote baseline for later independent local edits.
@@ -2977,6 +3020,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     // send must still be reconciled into the local database.
                     $0.acknowledged = sent
                     $0.queuedGraph = nil
+                    $0.initialPublicationBase = [:]
                 }
             }
         }
