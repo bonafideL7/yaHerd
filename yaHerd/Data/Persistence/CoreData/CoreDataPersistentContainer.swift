@@ -509,6 +509,7 @@ struct CloudStoreActivity: Equatable, Sendable {
     var setup: Outcome?
     var importing: Outcome?
     var exporting: Outcome?
+    var reconciliationConflicts: [HerdReconciliationConflict] = []
 }
 
 /// Application-facing values only; never expose store UUIDs or server errors.
@@ -3462,6 +3463,8 @@ final class HerdReplicationAccess: Sendable {
         var ledger: Ledger?
         var owned = CloudStoreActivity()
         var shared = CloudStoreActivity()
+        var ownedConflicts: [HerdTransferZone: HerdReconciliationConflict] = [:]
+        var sharedConflicts: [HerdTransferZone: HerdReconciliationConflict] = [:]
         var status: HerdImportState = .waiting
         var olderCloudFormatPresent = false
     }
@@ -3510,6 +3513,8 @@ final class HerdReplicationAccess: Sendable {
             $0.generation &+= 1
             $0.authorized = false
             $0.status = .waiting
+            $0.ownedConflicts.removeAll()
+            $0.sharedConflicts.removeAll()
             if var ledger = $0.ledger {
                 ledger.authorizedOffline = false
                 $0.ledger = ledger
@@ -3612,6 +3617,7 @@ final class HerdReplicationAccess: Sendable {
                 ledger.members[root] = Member(zone: zone, metadata: .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil))
             }
             // Revoke in memory even if writing the permission cache fails.
+            $0.sharedConflicts.removeValue(forKey: zone)
             $0.ledger = ledger
             do {
                 try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -3638,11 +3644,43 @@ final class HerdReplicationAccess: Sendable {
         }
     }
 
+    // Keep conflict evidence until this exact zone reconciles successfully.
+    // A later network failure or partial fetch does not resolve a conflict.
+    func recordConflict(_ conflict: HerdReconciliationConflict?, for zone: HerdTransferZone,
+                        shared: Bool, generation: UInt64) {
+        state.withLock {
+            guard $0.authorized, $0.generation == generation else { return }
+            if shared {
+                $0.sharedConflicts[zone] = conflict
+            } else {
+                $0.ownedConflicts[zone] = conflict
+            }
+        }
+    }
+
+    private static func visibleSharedConflicts(_ state: State) -> [HerdReconciliationConflict] {
+        guard state.authorized, let ledger = state.ledger else { return [] }
+        let readableZones = Set(ledger.members.values.compactMap { member in
+            member.metadata.access == .readOnly || member.metadata.access == .readWrite ? member.zone : nil
+        })
+        return state.sharedConflicts.compactMap { zone, conflict in
+            readableZones.contains(zone) && ledger.sharedZones[zone.herdID] == zone ? conflict : nil
+        }.sorted { $0.herdID.uuidString < $1.herdID.uuidString }
+    }
+
     var activity: CloudStorageActivity {
         state.withLock {
-            CloudStorageActivity(accessState: $0.status, owned: $0.owned, shared: $0.shared,
-                                 accountVerificationDeferred: !$0.authorized,
-                                 olderCloudFormatPresent: $0.olderCloudFormatPresent)
+            var owned = $0.owned
+            var shared = $0.shared
+            if $0.authorized {
+                owned.reconciliationConflicts = $0.ownedConflicts.values.sorted {
+                    $0.herdID.uuidString < $1.herdID.uuidString
+                }
+                shared.reconciliationConflicts = Self.visibleSharedConflicts($0)
+            }
+            return CloudStorageActivity(accessState: $0.status, owned: owned, shared: shared,
+                                        accountVerificationDeferred: !$0.authorized,
+                                        olderCloudFormatPresent: $0.olderCloudFormatPresent)
         }
     }
 
@@ -3652,12 +3690,18 @@ final class HerdReplicationAccess: Sendable {
             guard $0.generation == generation else { return }
             let end = Date()
             $0.olderCloudFormatPresent = olderCloudFormatPresent
-            $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: owned)
-            $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: shared)
-            $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: owned)
-            $0.shared.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: shared)
-            // Owned reads/writes never depend on this remote result.
-            $0.status = owned == .complete && shared == .complete ? .complete : .waiting
+            let ownedState: HerdImportState = $0.ownedConflicts.isEmpty ? owned : .failed
+            let sharedState: HerdImportState = Self.visibleSharedConflicts($0).isEmpty ? shared : .failed
+            $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState)
+            $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState)
+            $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState)
+            $0.shared.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState)
+            // Transfer failures never block authorized local Herd access.
+            if ownedState == .failed || sharedState == .failed {
+                $0.status = .failed
+            } else {
+                $0.status = ownedState == .complete && sharedState == .complete ? .complete : .waiting
+            }
         }
         publish()
     }

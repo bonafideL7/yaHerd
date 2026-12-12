@@ -52,6 +52,39 @@ enum HerdRecordError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// User-facing conflict evidence from an authorized Herd reconciliation.
+struct HerdReconciliationConflict: Equatable, Sendable {
+    let herdID: UUID
+    let herdName: String?
+    let record: HerdRecordIdentity
+    let recordName: String?
+    let property: String
+
+    init(herdID: UUID, record: HerdRecordIdentity, property: String, local: HerdRecordGraph?) {
+        self.herdID = herdID
+        self.record = record
+        self.property = property
+        herdName = Self.name(of: local?.rootIdentity, in: local)
+        recordName = Self.name(of: record, in: local)
+    }
+
+    private static func name(of identity: HerdRecordIdentity?, in graph: HerdRecordGraph?) -> String? {
+        guard let identity, let graph else { return nil }
+        if case .string(let name)? = graph.records.first(where: { $0.identity == identity })?.attributes["name"],
+           !name.isEmpty {
+            return name
+        }
+        if identity.entity == "Animal",
+           let tag = graph.records.first(where: {
+               $0.identity.entity == "AnimalTag" && $0.links["animal"] == .record(identity) &&
+                   $0.attributes["isPrimary"] == .boolean(true) && $0.attributes["isActive"] == .boolean(true)
+           }), case .string(let number)? = tag.attributes["number"], !number.isEmpty {
+            return "Tag " + number
+        }
+        return nil
+    }
+}
+
 /// A complete graph for one Herd, never a partial import. Transfer metadata
 /// and account authorization are checked by the replication caller, not
 /// inferred from these domain values.
@@ -506,6 +539,7 @@ actor HerdReplicationPass {
         for zone in await transport.knownZones() {
             try Task.checkCancellation()
             guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
+            var localGraph: HerdRecordGraph?
             do {
                 guard shared || zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
                 if await transport.isRemoved(zone) {
@@ -520,6 +554,7 @@ actor HerdReplicationPass {
                 }
                 let capture = try await contextFactory.captureReplicationHerd(zone.herdID, shared: shared)
                 let local = capture?.graph
+                localGraph = local
                 if shared, let root = capture?.root {
                     // A cached root must belong to this exact remote zone;
                     // a UUID collision must never grant another owner's data.
@@ -531,6 +566,7 @@ actor HerdReplicationPass {
                 }
 
                 if !shared, try await transport.resumeInitialPublication(zone, local: local) {
+                    access.recordConflict(nil, for: zone, shared: shared, generation: generation)
                     writable.insert(zone)
                     continue
                 }
@@ -566,11 +602,19 @@ actor HerdReplicationPass {
 
                 try access.remember(.init(zone: zone, metadata: membership), root: root, generation: generation)
                 try await transport.queue(local: desired, against: snapshot)
+                access.recordConflict(nil, for: zone, shared: shared, generation: generation)
                 if !shared || membership.access == .readWrite { writable.insert(zone) }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 failures[zone.herdID] = error.localizedDescription
+                if let recordError = error as? HerdRecordError,
+                   case .conflict(let identity, let property) = recordError {
+                    access.recordConflict(
+                        HerdReconciliationConflict(herdID: zone.herdID, record: identity, property: property, local: localGraph),
+                        for: zone, shared: shared, generation: generation
+                    )
+                }
                 try await transport.suspend(zone, reason: error.localizedDescription)
                 ReliabilityLog.persistenceFailure("herd-reconciliation", error: error)
             }

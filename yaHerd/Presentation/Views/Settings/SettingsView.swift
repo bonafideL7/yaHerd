@@ -435,6 +435,33 @@ private struct StorageDiagnosticsView: View {
                 operationRow("Setup", outcome: activity.setup)
                 operationRow("Download (import)", outcome: activity.importing)
                 operationRow("Upload (export)", outcome: activity.exporting)
+                ForEach(activity.reconciliationConflicts, id: \.herdID) { conflict in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(conflict.herdName ?? "Herd " + conflict.herdID.uuidString,
+                              systemImage: "exclamationmark.triangle")
+                        Text(conflict.recordName.map { conflict.record.entity + ": " + $0 } ?? conflict.record.entity)
+                        Text("Record ID: " + conflict.record.id.uuidString)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if conflict.property == "record" {
+                            Text("The record was changed or removed differently on two devices.")
+                        } else if conflict.property == "baseline" {
+                            Text("The device and iCloud versions have no confirmed common starting point.")
+                        } else {
+                            Text("Conflicting changes to " + conflict.property + ".")
+                        }
+                    }
+                    .font(.subheadline)
+                }
+                if !activity.reconciliationConflicts.isEmpty {
+                    Text("Compare the affected record with another authorized device or Herd member. Agree on the correct value and update it using the normal record editor, then retry synchronization. For deletion or missing-history conflicts, confirm the record history with the owner before changing anything. Do not delete records to clear a warning.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Retry Synchronization") {
+                        storageActivity?.retryPendingStorage()
+                    }
+                }
             } else {
                 Text("Store activity unavailable")
                     .foregroundStyle(.secondary)
@@ -543,6 +570,9 @@ private struct StorageStatusPresentation {
         }
         if cloud.accountVerificationDeferred {
             return Self(title: "Waiting for iCloud", guidance: "Available Herd records remain usable on this device. Account verification and synchronization will resume when iCloud is available.", symbol: "icloud.slash", requiresAttention: true)
+        }
+        if [cloud.owned, cloud.shared].compactMap({ $0 }).contains(where: { !$0.reconciliationConflicts.isEmpty }) {
+            return Self(title: "Herd sync conflict", guidance: "Conflicting changes require review in Synchronization Details. Local records are retained and other Herds can continue syncing.", symbol: "exclamationmark.icloud", requiresAttention: true)
         }
         if cloud.olderCloudFormatPresent {
             return Self(title: "Earlier development iCloud format", guidance: "Older native-mirroring zones remain untouched. Owned local records are retained and can synchronize in the new format. Earlier cloud-only records and invitations are not converted automatically.", symbol: "exclamationmark.icloud", requiresAttention: true)
