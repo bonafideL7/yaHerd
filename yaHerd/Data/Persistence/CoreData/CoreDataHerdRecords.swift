@@ -136,7 +136,15 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
                     attributes: try reconcileFields(
                         base: previous.attributes, local: left.attributes, remote: right.attributes,
                         identity: identity
-                    ),
+                    ) { key in
+                        // A revision is an optimistic editor token, not a business
+                        // value. A combined edit invalidates editors on both devices.
+                        guard identity.entity == "Animal", key == "editorRevision",
+                              case .uuid? = previous.attributes[key],
+                              case .uuid? = left.attributes[key],
+                              case .uuid? = right.attributes[key] else { return nil }
+                        return .uuid(UUID())
+                    },
                     links: try reconcileFields(
                         base: previous.links, local: left.links, remote: right.links,
                         identity: identity
@@ -151,7 +159,8 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
 
     private static func reconcileFields<Value: Equatable>(
         base: [String: Value], local: [String: Value], remote: [String: Value],
-        identity: HerdRecordIdentity
+        identity: HerdRecordIdentity,
+        resolveConflict: (String) -> Value? = { _ in nil }
     ) throws -> [String: Value] {
         guard Set(base.keys) == Set(local.keys), Set(local.keys) == Set(remote.keys) else {
             throw HerdRecordError.invalidGraph
@@ -163,6 +172,8 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
             }
             if local[key] == base[key] {
                 result[key] = remote[key]
+            } else if let value = resolveConflict(key) {
+                result[key] = value
             } else {
                 throw HerdRecordError.conflict(identity, key)
             }
