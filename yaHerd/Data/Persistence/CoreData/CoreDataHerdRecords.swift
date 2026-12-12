@@ -461,51 +461,66 @@ enum CoreDataHerdRecords {
     }
 }
 
-/// One executable owned-Herd synchronization pass. The local Core Data
-/// database remains authoritative regardless of transport availability.
-/// A failed or conflicting Herd does not block unrelated Herds.
-actor OwnedHerdReplication {
+/// A synchronization pass reconciles one database scope. The same record
+/// mapper and transaction boundary are used for owned and participant data.
+actor HerdReplicationPass {
     private let contextFactory: CoreDataContextFactory
     private let transport: HerdRecordTransport
-    private var running = false
-    private var stopped = false
+    private let access: HerdReplicationAccess
+    private let shared: Bool
 
-    init(contextFactory: CoreDataContextFactory, transport: HerdRecordTransport) {
+    init(contextFactory: CoreDataContextFactory, transport: HerdRecordTransport, access: HerdReplicationAccess, shared: Bool) {
         self.contextFactory = contextFactory
         self.transport = transport
+        self.access = access
+        self.shared = shared
     }
 
     struct Outcome: Sendable {
-        let imported: Set<UUID>
         let pending: Set<UUID>
         let failures: [UUID: String]
     }
 
-    func synchronize() async throws -> Outcome {
-        guard !running, !stopped else { throw HerdTransferError.unavailable }
-        running = true
-        defer { running = false }
-
-        // Register deliberately created owned local Herds, never shared
-        // roots or a synthetic default created for a pending cloud import.
-        let localIDs = try await contextFactory.ownedReplicationHerdIDs()
-        let known = Set(await transport.knownZones())
-        for id in localIDs {
-            let zone = HerdTransferZone.owned(id)
-            if !known.contains(zone) {
-                try await transport.register(zone, allowCreation: true)
+    func synchronize(generation: UInt64) async throws -> Outcome {
+        if !shared {
+            let localIDs = try await contextFactory.replicationHerdIDs(shared: false)
+            let known = Set(await transport.knownZones())
+            for id in localIDs where !known.contains(.owned(id)) {
+                try await transport.register(.owned(id), allowCreation: true)
             }
         }
         try await transport.fetch()
-        var imported = Set<UUID>()
         var failures: [UUID: String] = [:]
+        var writable = Set<HerdTransferZone>()
         for zone in await transport.knownZones() {
             try Task.checkCancellation()
-            guard !stopped else { throw CancellationError() }
+            guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
             do {
-                guard zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
-                let local = try await contextFactory.captureOwnedReplicationHerd(zone.herdID)
-                if try await transport.resumeInitialPublication(zone, local: local) {
+                guard shared || zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
+                if await transport.isRemoved(zone) {
+                    if shared { try access.removeAccess(to: zone, generation: generation) }
+                    throw HerdTransferError.remoteRemoved
+                }
+
+                let membership = try await transport.membership(zone)
+                if shared, membership.access != .readOnly && membership.access != .readWrite {
+                    try access.removeAccess(to: zone, generation: generation)
+                    throw HerdTransferError.remoteRemoved
+                }
+                let capture = try await contextFactory.captureReplicationHerd(zone.herdID, shared: shared)
+                let local = capture?.graph
+                if shared, let root = capture?.root {
+                    // A cached root must belong to this exact remote zone;
+                    // a UUID collision must never grant another owner's data.
+                    guard access.recordedZone(zone.herdID) == zone else { throw HerdRecordError.invalidIdentity }
+                    if let member = access.recordedMember(root) {
+                        guard member.zone == zone else { throw HerdRecordError.invalidIdentity }
+                        try access.remember(.init(zone: zone, metadata: membership), root: root, generation: generation)
+                    }
+                }
+
+                if !shared, try await transport.resumeInitialPublication(zone, local: local) {
+                    writable.insert(zone)
                     continue
                 }
                 let snapshot = try await transport.snapshot(for: zone)
@@ -513,9 +528,7 @@ actor OwnedHerdReplication {
                 guard snapshot.fetched else { throw HerdTransferError.incompleteRemoteGraph }
                 let desired: HerdRecordGraph
                 switch (local, snapshot.remote, snapshot.acknowledged) {
-                case (let local?, nil, nil):
-                    // New local-only Herd. Only the transport may confirm
-                    // that its zone has never been published.
+                case (let local?, nil, nil) where !shared:
                     desired = local
                 case (nil, let remote?, nil):
                     desired = remote
@@ -524,41 +537,199 @@ actor OwnedHerdReplication {
                 case (let local?, let remote?, nil) where local == remote:
                     desired = local
                 default:
-                    // No common ancestor, a missing previously acknowledged
-                    // root, or an incomplete transfer is not permission to
-                    // overwrite either copy.
-                    throw HerdRecordError.conflict(
-                        HerdRecordIdentity(entity: "Herd", id: zone.herdID), "baseline"
-                    )
+                    throw HerdRecordError.conflict(HerdRecordIdentity(entity: "Herd", id: zone.herdID), "baseline")
                 }
                 try await transport.verifySession()
-                guard !stopped else { throw CancellationError() }
-                if local != desired {
-                    try await contextFactory.applyOwnedReplicationHerd(desired, replacing: local)
-                    imported.insert(zone.herdID)
+                guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
+                if shared {
+                    try access.reserveSharedZone(zone, generation: generation)
                 }
-                // A failed disk commit never acknowledges a remote version.
-                // A later local edit is retained and captured on the next pass.
+                let root: URL
+                if local != desired {
+                    root = try await contextFactory.applyReplicationHerd(
+                        desired, replacing: local, shared: shared, access: access, generation: generation
+                    )
+                } else if let existing = capture?.root {
+                    root = existing
+                } else { throw HerdRecordError.invalidGraph }
+
+                try access.remember(.init(zone: zone, metadata: membership), root: root, generation: generation)
                 try await transport.queue(local: desired, against: snapshot)
+                if !shared || membership.access == .readWrite { writable.insert(zone) }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 failures[zone.herdID] = error.localizedDescription
                 try await transport.suspend(zone, reason: error.localizedDescription)
-                ReliabilityLog.persistenceFailure("owned-herd-reconciliation", error: error)
+                ReliabilityLog.persistenceFailure("herd-reconciliation", error: error)
             }
         }
-
-        // Already durable pending records are also eligible here. This lets
-        // an interrupted root-last publication finish after a cold launch.
-        guard !stopped else { throw CancellationError() }
-        try await transport.send()
+        guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
+        try await transport.send(allowedZones: writable)
         let pending = Set(await transport.outstandingZones().map(\.herdID))
-        return Outcome(imported: imported, pending: pending.union(failures.keys), failures: failures)
+        return Outcome(pending: pending.union(failures.keys), failures: failures)
+    }
+}
+
+/// One session per local runtime. All share operations and synchronization
+/// passes are serialized at this boundary, while local editing stays free.
+actor HerdReplicationSession {
+    private let contextFactory: CoreDataContextFactory
+    private let access: HerdReplicationAccess
+    private struct Active: Sendable {
+        let generation: UInt64
+        let owned: HerdRecordTransport
+        let shared: HerdRecordTransport
+    }
+    private var active: Active?
+    private var busy = false
+    private var stopped = false
+
+    init(contextFactory: CoreDataContextFactory, access: HerdReplicationAccess) {
+        self.contextFactory = contextFactory
+        self.access = access
+    }
+
+    private func prepare() async throws -> Active {
+        guard !stopped else { throw HerdTransferError.unavailable }
+        let generation = access.generation
+        if let active, active.generation == generation, access.isAuthorized(generation) {
+            try await active.owned.verifySession()
+            return active
+        }
+        if let active {
+            await active.owned.stop()
+            await active.shared.stop()
+            self.active = nil
+        }
+        let authorization = try await CloudKitStoreAccountBinding.authorizeReplication(
+            at: access.privateURL, expected: access.initialAuthorization
+        )
+        guard !stopped else { throw CancellationError() }
+        try access.establish(authorization, generation: generation)
+        let projection = access
+        let invalidate: @Sendable () -> Void = {
+            if projection.isAuthorized(generation) { projection.invalidate() }
+        }
+        let owned = try HerdRecordTransport(
+            storeURL: access.privateURL, storeIdentity: access.ownedStoreID, authorization: authorization,
+            shared: false, accountInvalidated: invalidate
+        )
+        let shared = try HerdRecordTransport(
+            storeURL: access.privateURL, storeIdentity: access.sharedStoreID, authorization: authorization,
+            shared: true, accountInvalidated: invalidate
+        )
+        let created = Active(generation: generation, owned: owned, shared: shared)
+        active = created
+        return created
+    }
+
+    func synchronize() async {
+        guard !busy, !stopped else { return }
+        busy = true
+        defer { busy = false }
+        let start = Date()
+        let generation = access.generation
+        var ownedState: HerdImportState = .failed
+        var sharedState: HerdImportState = .failed
+        do {
+            let session = try await prepare()
+            let owned = HerdReplicationPass(contextFactory: contextFactory, transport: session.owned, access: access, shared: false)
+            let shared = HerdReplicationPass(contextFactory: contextFactory, transport: session.shared, access: access, shared: true)
+            do {
+                let outcome = try await owned.synchronize(generation: session.generation)
+                ownedState = outcome.pending.isEmpty ? .complete : .waiting
+            } catch is CancellationError { throw CancellationError() }
+              catch { ReliabilityLog.persistenceFailure("owned-replication", error: error) }
+            do {
+                let outcome = try await shared.synchronize(generation: session.generation)
+                sharedState = outcome.pending.isEmpty ? .complete : .waiting
+            } catch is CancellationError { throw CancellationError() }
+              catch { ReliabilityLog.persistenceFailure("shared-replication", error: error) }
+        } catch is CancellationError {
+            return
+        } catch {
+            if let account = error as? CloudKitStoreAccessError,
+               account == .differentAccount || account == .accountUnavailable { access.invalidate() }
+            ReliabilityLog.persistenceFailure("replication-session", error: error)
+        }
+        let olderOwned = await active?.owned.olderCloudFormatPresent ?? false
+        let olderShared = await active?.shared.olderCloudFormatPresent ?? false
+        access.report(start: start, owned: ownedState, shared: sharedState,
+                      olderCloudFormatPresent: olderOwned || olderShared, generation: generation)
+        contextFactory.historyWakeups?.requestProcessing()
+    }
+
+    private func acquireInteractive() async throws {
+        while busy && !stopped {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard !stopped else { throw HerdTransferError.unavailable }
+        try Task.checkCancellation()
+        busy = true
+    }
+
+    func discover(root: URL) async throws -> HerdShareDiscovery {
+        try await acquireInteractive()
+        defer { busy = false }
+        let session = try await prepare()
+        let id = try await contextFactory.replicationOwnedHerdID(root: root)
+        let zone = HerdTransferZone.owned(id)
+        let metadata = try await session.owned.membership(zone)
+        try access.remember(.init(zone: zone, metadata: metadata), root: root, generation: session.generation)
+        return metadata.access == .owner ? .existing(membership: .complete) : .unshared
+    }
+
+    func prepare(root: URL) async throws -> HerdShareDiscovery {
+        try await acquireInteractive()
+        defer { busy = false }
+        let session = try await prepare()
+        let id = try await contextFactory.replicationOwnedHerdID(root: root)
+        let zone = HerdTransferZone.owned(id)
+        guard let capture = try await contextFactory.captureReplicationHerd(id, shared: false),
+              capture.root == root else { throw HerdRepositoryError.missingHerd }
+        let metadata = try await session.owned.prepareShare(zone, local: capture.graph)
+        try access.remember(.init(zone: zone, metadata: metadata), root: root, generation: session.generation)
+        return .existing(membership: .complete)
+    }
+
+    func manage(root: URL, action: HerdSharingAction) async throws -> HerdSharingRoster {
+        try await acquireInteractive()
+        defer { busy = false }
+        let session = try await prepare()
+        let id = try await contextFactory.replicationOwnedHerdID(root: root)
+        let zone = HerdTransferZone.owned(id)
+        let (roster, metadata) = try await session.owned.manageShare(zone, action: action)
+        try access.remember(.init(zone: zone, metadata: metadata), root: root, generation: session.generation)
+        return roster
+    }
+
+    func accept(_ invitation: HerdInvitation) async throws {
+        try await acquireInteractive()
+        defer { busy = false }
+        let session = try await prepare()
+        _ = try await session.shared.accept(invitation)
+        guard access.isAuthorized(session.generation) else { throw HerdInvitationError.accountUnavailable }
+    }
+
+    func leave(root: URL) async throws {
+        try await acquireInteractive()
+        defer { busy = false }
+        let session = try await prepare()
+        guard let member = access.member(root, generation: session.generation),
+              member.metadata.access == .readOnly || member.metadata.access == .readWrite else {
+            throw HerdInvitationError.invalid
+        }
+        try await session.shared.leave(member.zone)
+        try access.removeAccess(to: member.zone, generation: session.generation)
     }
 
     func stop() async {
         stopped = true
-        await transport.stop()
+        if let active {
+            await active.owned.stop()
+            await active.shared.stop()
+        }
+        active = nil
     }
 }
