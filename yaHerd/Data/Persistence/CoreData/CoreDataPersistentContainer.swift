@@ -2497,6 +2497,7 @@ private struct HerdTransferZoneState: Codable, Equatable, Sendable {
     var removed = false
     var fetched = false
     var mayCreate = false
+    var blocked = false
     var failure: String?
 }
 
@@ -2515,6 +2516,7 @@ struct HerdTransferSnapshot: Sendable {
     let revision: [String: String]
     let removed: Bool
     let fetched: Bool
+    let blocked: Bool
     let failure: String?
 }
 
@@ -2643,8 +2645,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     /// is never silently recreated. A participant can only use an imported
     /// zone whose owner and permission were established by the caller.
     func register(_ zone: HerdTransferZone, allowCreation: Bool) throws {
-        guard !stopped, !storageFailure,
-              scope.shared ? zone.owner != CKCurrentUserDefaultName : zone.owner == CKCurrentUserDefaultName,
+        guard !processing, !stopped, !storageFailure,
+              (scope.shared ? zone.owner != CKCurrentUserDefaultName : zone.owner == CKCurrentUserDefaultName),
               !scope.shared || !allowCreation else { throw HerdTransferError.unavailable }
         try updateZone(zone) {
             guard !$0.removed else { throw HerdTransferError.remoteRemoved }
@@ -2673,7 +2675,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return HerdTransferSnapshot(
             zone: zone, acknowledged: entry.acknowledged, remote: graph,
             revision: entry.remote.mapValues(\.changeTag), removed: entry.removed,
-            fetched: entry.fetched, failure: entry.failure
+            fetched: entry.fetched, blocked: entry.blocked, failure: entry.failure
         )
     }
 
@@ -2683,12 +2685,12 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     func queue(
         local: HerdRecordGraph, against snapshot: HerdTransferSnapshot
     ) throws {
-        guard !stopped, !storageFailure, local.herdID == snapshot.zone.herdID else {
+        guard !processing, !stopped, !storageFailure, local.herdID == snapshot.zone.herdID else {
             throw HerdTransferError.unavailable
         }
         let records = try local.indexedRecords()
         try updateZone(snapshot.zone) { entry in
-            guard !entry.removed, entry.fetched, snapshot.fetched,
+            guard !entry.removed, !entry.blocked, entry.fetched, snapshot.fetched,
                   entry.remote.mapValues(\.changeTag) == snapshot.revision else {
                 throw HerdTransferError.staleVersion
             }
@@ -2734,11 +2736,27 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         let engine = try await verifiedEngine()
         try await engine.fetchChanges()
         try await verifyAccount()
+        // Only a successful per-zone completion establishes a fetched
+        // existing zone. The explicit inventory below establishes absence
+        // for a newly requested owned zone, never for a previously seen one.
+        let database = scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase
+        let available = Set(try await database.allRecordZones().compactMap { HerdTransferZone(zoneID: $0.zoneID) })
+        try await verifyAccount()
         var candidate = state
-        for zone in candidate.zones.keys {
-            if candidate.zones[zone]?.removed == false {
-                candidate.zones[zone]?.fetched = true
+        for zone in available where candidate.zones[zone] == nil {
+            candidate.zones[zone] = HerdTransferZoneState()
+        }
+        for zone in Array(candidate.zones.keys) where !available.contains(zone) {
+            guard var entry = candidate.zones[zone], !entry.removed else { continue }
+            if !scope.shared, entry.mayCreate, entry.remote.isEmpty, entry.acknowledged == nil {
+                entry.fetched = true
+            } else {
+                entry.removed = true
+                entry.fetched = false
+                entry.mayCreate = false
+                entry.failure = "The remote Herd is no longer available."
             }
+            candidate.zones[zone] = entry
         }
         try persist(candidate)
     }
@@ -2750,7 +2768,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         let engine = try await verifiedEngine()
         var zones: [CKSyncEngine.PendingDatabaseChange] = []
         var changes: [CKSyncEngine.PendingRecordZoneChange] = []
-        for (zone, entry) in state.zones where entry.fetched && !entry.removed && entry.failure == nil {
+        for (zone, entry) in state.zones where entry.fetched && !entry.removed && !entry.blocked && entry.failure == nil {
             if !scope.shared, entry.mayCreate, entry.remote.isEmpty, !entry.pending.isEmpty {
                 zones.append(.saveZone(CKRecordZone(zoneID: zone.zoneID)))
             }
@@ -2759,6 +2777,10 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 changes.append(.saveRecord(CKRecord.ID(recordName: name, zoneID: zone.zoneID)))
             }
         }
+        // The application ledger is authoritative. Stale serialized work
+        // must not recreate zones or send edits excluded by reconciliation.
+        engine.state.remove(pendingDatabaseChanges: engine.state.pendingDatabaseChanges)
+        engine.state.remove(pendingRecordZoneChanges: engine.state.pendingRecordZoneChanges)
         engine.state.add(pendingDatabaseChanges: zones)
         engine.state.add(pendingRecordZoneChanges: changes)
         try await engine.sendChanges()
@@ -2790,6 +2812,20 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     guard let zone = HerdTransferZone(zoneID: deletion.zoneID) else { continue }
                     try markRemoved(zone)
                 }
+            case .willFetchRecordZoneChanges(let change):
+                if let zone = HerdTransferZone(zoneID: change.zoneID) {
+                    try updateZone(zone) { $0.fetched = false }
+                }
+            case .didFetchRecordZoneChanges(let change):
+                if let zone = HerdTransferZone(zoneID: change.zoneID) {
+                    try updateZone(zone) {
+                        $0.fetched = change.error == nil && !$0.removed
+                        if change.error?.code == .changeTokenExpired {
+                            $0.blocked = true
+                            $0.failure = "Remote history expired; a complete refresh is required."
+                        }
+                    }
+                }
             case .fetchedRecordZoneChanges(let changes):
                 for modification in changes.modifications {
                     try acceptRemote(modification.record, isAcknowledgement: false)
@@ -2798,7 +2834,10 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     guard let zone = HerdTransferZone(zoneID: deletion.recordID.zoneID) else { continue }
                     // Physical record deletion is not an application tombstone.
                     // Refuse to infer the intent or resurrect missing data.
-                    try updateZone(zone) { $0.failure = "A remote record was removed outside yaHerd." }
+                    try updateZone(zone) {
+                        $0.blocked = true
+                        $0.failure = "A remote record was removed outside yaHerd."
+                    }
                 }
             case .sentRecordZoneChanges(let changes):
                 for saved in changes.savedRecords {
@@ -2813,7 +2852,10 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                         }
                         try updateZone(zone) { $0.failure = "Remote changes require reconciliation." }
                     case .zoneNotFound, .unknownItem, .permissionFailure:
-                        try updateZone(zone) { $0.failure = "The remote Herd or record is unavailable." }
+                        try updateZone(zone) {
+                            $0.blocked = true
+                            $0.failure = "The remote Herd or record is unavailable."
+                        }
                     case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
                          .notAuthenticated, .operationCancelled, .requestRateLimited:
                         break
@@ -2840,11 +2882,11 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     }
 
     private func acceptRemote(_ record: CKRecord, isAcknowledgement: Bool) throws {
-        guard record.recordType == Self.recordType,
-              let zone = HerdTransferZone(zoneID: record.recordID.zoneID),
-              let payload = record["payload"] as? Data,
+        guard let zone = HerdTransferZone(zoneID: record.recordID.zoneID),
+              record.recordType == Self.recordType else { return }
+        guard let payload = record["payload"] as? Data,
               payload.count <= Self.maxPayloadBytes,
-              let changeTag = record.recordChangeTag else { return }
+              let changeTag = record.recordChangeTag else { throw HerdTransferError.invalidState }
         let value = try JSONDecoder().decode(HerdTransferValue.self, from: payload)
         guard value.recordName == record.recordID.recordName,
               value.record?.identity == nil || value.record?.identity == value.identity else {
@@ -2869,6 +2911,15 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             $0.mayCreate = false
             if isAcknowledgement, $0.pending[value.recordName]?.value == value {
                 $0.pending.removeValue(forKey: value.recordName)
+                // Once the full outgoing graph is acknowledged, retain its
+                // exact remote baseline for later independent local edits.
+                if $0.pending.isEmpty {
+                    let graph = HerdRecordGraph.canonical(
+                        herdID: zone.herdID, records: $0.remote.values.compactMap { $0.value.record }
+                    )
+                    _ = try graph.indexedRecords()
+                    $0.acknowledged = graph
+                }
             }
         }
     }
@@ -2879,16 +2930,30 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         guard engine === syncEngine, !stopped, !storageFailure else { return nil }
         do { try await verifyAccount() }
         catch { return nil }
-        let pending = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
-        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { [weak self] recordID in
-            await self?.recordToSend(recordID)
+        // Root-last initial publication: a second device cannot mistake a
+        // partially uploaded set of children for a ready Herd. Bound batches
+        // keep individual requests under CloudKit's operation limits.
+        let eligible = syncEngine.state.pendingRecordZoneChanges.compactMap { change -> CKRecord.ID? in
+            guard context.options.scope.contains(change), case .saveRecord(let id) = change,
+                  let zone = HerdTransferZone(zoneID: id.zoneID), let entry = state.zones[zone],
+                  !entry.blocked, entry.failure == nil, !entry.removed,
+                  let pending = entry.pending[id.recordName],
+                  entry.remote[id.recordName]?.changeTag == pending.expectedChangeTag else { return nil }
+            if pending.value.identity.entity == "Herd", entry.remote[id.recordName] == nil,
+               entry.pending.count > 1 { return nil }
+            return id
         }
+        let records = eligible.prefix(100).compactMap(recordToSend)
+        guard !records.isEmpty, !storageFailure else { return nil }
+        return CKSyncEngine.RecordZoneChangeBatch(
+            recordsToSave: records, recordIDsToDelete: [], atomicByZone: true
+        )
     }
 
     private func recordToSend(_ id: CKRecord.ID) -> CKRecord? {
         guard !stopped, !storageFailure,
               let zone = HerdTransferZone(zoneID: id.zoneID), let entry = state.zones[zone],
-              entry.fetched, !entry.removed, entry.failure == nil,
+              entry.fetched, !entry.removed, !entry.blocked, entry.failure == nil,
               let pending = entry.pending[id.recordName],
               entry.remote[id.recordName]?.changeTag == pending.expectedChangeTag else { return nil }
         do {
