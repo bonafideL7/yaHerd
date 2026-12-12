@@ -276,7 +276,9 @@ private struct StorageActivityView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if storageActivity?.startupStatus?.isChecking == false {
+            if storageActivity?.startupStatus?.isChecking == false ||
+                (storageActivity?.startupStatus == nil && preference.isEnabled &&
+                 storageActivity?.snapshot.cloud != nil) {
                 Button(storageActivity?.startupStatus?.canResumeMirroring == true ? "Resume iCloud Sync" : "Retry iCloud Connection") {
                     storageActivity?.retryPendingStorage()
                 }

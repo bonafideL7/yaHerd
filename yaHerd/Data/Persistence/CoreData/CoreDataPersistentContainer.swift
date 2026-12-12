@@ -1577,6 +1577,27 @@ final class CoreDataPersistentContainer {
                 try detachStores(from: container)
                 throw HerdRecordError.invalidGraph
             }
+            // Never bind an existing unqualified participant cache to a
+            // different account. An interrupted first activation has only
+            // an empty participant store.
+            if !CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL),
+               let sharedStore = stores.first(where: { $0.identifier == sharedID }) {
+                let context = container.newBackgroundContext()
+                let hasRows = try context.performAndWait {
+                    for entity in model.entities {
+                        guard let name = entity.name else { continue }
+                        let request = NSFetchRequest<NSManagedObject>(entityName: name)
+                        request.affectedStores = [sharedStore]
+                        request.fetchLimit = 1
+                        if try !context.fetch(request).isEmpty { return true }
+                    }
+                    return false
+                }
+                if hasRows {
+                    try detachStores(from: container)
+                    throw CloudKitStoreAccessError.unboundMirroredStore
+                }
+            }
             let access = HerdReplicationAccess(privateURL: storeURL, ownedStoreID: ownedID,
                                                sharedStoreID: sharedID, initialAuthorization: replicationAuthorization)
             let wakeups = CoreDataHistoryWakeups()
@@ -2743,11 +2764,13 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private var stopped = false
     private var processing = false
     private var storageFailure = false
+    private let accountInvalidated: @Sendable () -> Void
 
     init(
         storeURL: URL, storeIdentity: String, authorization: CloudMirroringAuthorization,
-        shared: Bool
+        shared: Bool, accountInvalidated: @escaping @Sendable () -> Void = {}
     ) throws {
+        self.accountInvalidated = accountInvalidated
         guard authorization.privateStoreURL == storeURL.standardizedFileURL.resolvingSymlinksInPath(),
               !storeIdentity.isEmpty, authorization.accountDigest.count == 32 else {
             throw HerdTransferError.invalidState
@@ -2794,12 +2817,21 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private func verifyAccount() async throws {
         guard !stopped, !storageFailure else { throw HerdTransferError.unavailable }
         let status = try await cloud.accountStatus()
-        guard status == .available else { throw HerdTransferError.unavailable }
+        if status == .temporarilyUnavailable || status == .couldNotDetermine {
+            throw CloudKitStoreAccessError.accountTemporarilyUnavailable
+        }
+        guard status == .available else {
+            stopped = true
+            accountInvalidated()
+            throw CloudKitStoreAccessError.accountUnavailable
+        }
         let user = try await cloud.userRecordID()
         let digest = Data(SHA256.hash(data: Data(user.recordName.utf8)))
-        guard !stopped, !storageFailure, digest == scope.accountDigest else {
+        guard !stopped, !storageFailure else { throw HerdTransferError.unavailable }
+        guard digest == scope.accountDigest else {
             stopped = true
-            throw HerdTransferError.unavailable
+            accountInvalidated()
+            throw CloudKitStoreAccessError.differentAccount
         }
         try Task.checkCancellation()
     }
@@ -3092,6 +3124,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             return metadata
         } catch let error as CKError where scope.shared && error.code == .permissionFailure {
             return .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil)
+        } catch CoreDataHerdSharingError.publicShareUnsupported where scope.shared {
+            return .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil)
         }
     }
 
@@ -3220,6 +3254,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 // Never rebind or re-upload in response to an account event.
                 // The runtime must create a new verified session if appropriate.
                 stopped = true
+                accountInvalidated()
                 return
             case .stateUpdate(let update):
                 var candidate = state
@@ -3428,6 +3463,8 @@ final class HerdReplicationAccess: Sendable {
         let ownedStoreID: String
         let sharedStoreID: String
         var members: [URL: Member]
+        var sharedZones: [UUID: HerdTransferZone]
+        var authorizedOffline: Bool
     }
 
     private struct State: Sendable {
@@ -3459,7 +3496,8 @@ final class HerdReplicationAccess: Sendable {
            ledger.digest == CloudKitStoreAccountBinding.boundAccountDigest(at: privateURL),
            ledger.ownedStoreID == ownedStoreID, ledger.sharedStoreID == sharedStoreID {
             initial.ledger = ledger
-            initial.authorized = CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL)
+            initial.authorized = ledger.authorizedOffline &&
+                CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL)
         }
         state = Mutex(initial)
     }
@@ -3475,6 +3513,16 @@ final class HerdReplicationAccess: Sendable {
             $0.generation &+= 1
             $0.authorized = false
             $0.status = .waiting
+            if var ledger = $0.ledger {
+                ledger.authorizedOffline = false
+                $0.ledger = ledger
+                do {
+                    try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch {
+                    // A stale authorization file must not survive sign-out.
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
         }
         if notify { publish() }
     }
@@ -3486,10 +3534,13 @@ final class HerdReplicationAccess: Sendable {
                   authorization.accountDigest == CloudKitStoreAccountBinding.boundAccountDigest(at: privateURL) else {
                 throw HerdTransferError.unavailable
             }
-            if $0.ledger?.digest != authorization.accountDigest {
-                $0.ledger = Ledger(digest: authorization.accountDigest,
-                    ownedStoreID: ownedStoreID, sharedStoreID: sharedStoreID, members: [:])
-            }
+            var ledger = $0.ledger ?? Ledger(digest: authorization.accountDigest,
+                ownedStoreID: ownedStoreID, sharedStoreID: sharedStoreID, members: [:],
+                sharedZones: [:], authorizedOffline: false)
+            guard ledger.digest == authorization.accountDigest else { throw HerdTransferError.invalidState }
+            ledger.authorizedOffline = true
+            try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            $0.ledger = ledger
             $0.authorized = true
         }
         publish()
@@ -3518,6 +3569,27 @@ final class HerdReplicationAccess: Sendable {
         state.withLock { $0.ledger?.members[root] }
     }
 
+    func recordedZone(_ herdID: UUID) -> HerdTransferZone? {
+        state.withLock { $0.ledger?.sharedZones[herdID] }
+    }
+
+    // Persist the zone association before the first graph save so a crash
+    // between the Core Data commit and permission publication is recoverable.
+    func reserveSharedZone(_ zone: HerdTransferZone, generation: UInt64) throws {
+        try state.withLock {
+            guard $0.authorized, $0.generation == generation, var ledger = $0.ledger else {
+                throw HerdTransferError.unavailable
+            }
+            if let previous = ledger.sharedZones[zone.herdID] {
+                guard previous == zone else { throw HerdRecordError.invalidIdentity }
+                return
+            }
+            ledger.sharedZones[zone.herdID] = zone
+            try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            $0.ledger = ledger
+        }
+    }
+
     func remember(_ member: Member, root: URL, generation: UInt64) throws {
         try state.withLock {
             guard $0.authorized, $0.generation == generation, var ledger = $0.ledger else {
@@ -3526,6 +3598,7 @@ final class HerdReplicationAccess: Sendable {
             if let previous = ledger.members[root], previous.zone != member.zone {
                 throw HerdRecordError.invalidIdentity
             }
+            if ledger.members[root] == member { return }
             ledger.members[root] = member
             try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             $0.ledger = ledger
@@ -3581,6 +3654,8 @@ final class HerdReplicationAccess: Sendable {
             let end = Date()
             $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: owned)
             $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: shared)
+            $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: owned)
+            $0.shared.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: shared)
             // Owned reads/writes never depend on this remote result.
             $0.status = owned == .complete && shared == .complete ? .complete : .waiting
         }

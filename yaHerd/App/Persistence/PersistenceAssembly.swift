@@ -111,7 +111,7 @@ final class StorageActivityController {
     }
 
     func retryPendingStorage() {
-        guard startupStatus?.isChecking == false else { return }
+        guard startupStatus?.isChecking != true else { return }
         retryStorage()
     }
 

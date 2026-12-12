@@ -512,8 +512,11 @@ actor HerdReplicationPass {
                 if shared, let root = capture?.root {
                     // A cached root must belong to this exact remote zone;
                     // a UUID collision must never grant another owner's data.
-                    guard access.recordedMember(root)?.zone == zone else { throw HerdRecordError.invalidIdentity }
-                    try access.remember(.init(zone: zone, metadata: membership), root: root, generation: generation)
+                    guard access.recordedZone(zone.herdID) == zone else { throw HerdRecordError.invalidIdentity }
+                    if let member = access.recordedMember(root) {
+                        guard member.zone == zone else { throw HerdRecordError.invalidIdentity }
+                        try access.remember(.init(zone: zone, metadata: membership), root: root, generation: generation)
+                    }
                 }
 
                 if !shared, try await transport.resumeInitialPublication(zone, local: local) {
@@ -538,6 +541,9 @@ actor HerdReplicationPass {
                 }
                 try await transport.verifySession()
                 guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
+                if shared {
+                    try access.reserveSharedZone(zone, generation: generation)
+                }
                 let root: URL
                 if local != desired {
                     root = try await contextFactory.applyReplicationHerd(
@@ -596,14 +602,22 @@ actor HerdReplicationSession {
             await active.shared.stop()
             self.active = nil
         }
-        let authorization = try await CloudKitStoreAccountBinding.authorizeReplication(at: access.privateURL)
+        let authorization = try await CloudKitStoreAccountBinding.authorizeReplication(
+            at: access.privateURL, expected: access.initialAuthorization
+        )
         guard !stopped else { throw CancellationError() }
         try access.establish(authorization, generation: generation)
+        let projection = access
+        let invalidate: @Sendable () -> Void = {
+            if projection.isAuthorized(generation) { projection.invalidate() }
+        }
         let owned = try HerdRecordTransport(
-            storeURL: access.privateURL, storeIdentity: access.ownedStoreID, authorization: authorization, shared: false
+            storeURL: access.privateURL, storeIdentity: access.ownedStoreID, authorization: authorization,
+            shared: false, accountInvalidated: invalidate
         )
         let shared = try HerdRecordTransport(
-            storeURL: access.privateURL, storeIdentity: access.sharedStoreID, authorization: authorization, shared: true
+            storeURL: access.privateURL, storeIdentity: access.sharedStoreID, authorization: authorization,
+            shared: true, accountInvalidated: invalidate
         )
         let created = Active(generation: generation, owned: owned, shared: shared)
         active = created
@@ -643,9 +657,17 @@ actor HerdReplicationSession {
         contextFactory.historyWakeups?.requestProcessing()
     }
 
-    func discover(root: URL) async throws -> HerdShareDiscovery {
-        guard !busy, !stopped else { throw CoreDataHerdSharingError.inProgress }
+    private func acquireInteractive() async throws {
+        while busy && !stopped {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard !stopped else { throw HerdTransferError.unavailable }
+        try Task.checkCancellation()
         busy = true
+    }
+
+    func discover(root: URL) async throws -> HerdShareDiscovery {
+        try await acquireInteractive()
         defer { busy = false }
         let session = try await prepare()
         let id = try await contextFactory.replicationOwnedHerdID(root: root)
@@ -656,8 +678,7 @@ actor HerdReplicationSession {
     }
 
     func prepare(root: URL) async throws -> HerdShareDiscovery {
-        guard !busy, !stopped else { throw CoreDataHerdSharingError.inProgress }
-        busy = true
+        try await acquireInteractive()
         defer { busy = false }
         let session = try await prepare()
         let id = try await contextFactory.replicationOwnedHerdID(root: root)
@@ -670,8 +691,7 @@ actor HerdReplicationSession {
     }
 
     func manage(root: URL, action: HerdSharingAction) async throws -> HerdSharingRoster {
-        guard !busy, !stopped else { throw CoreDataHerdSharingError.inProgress }
-        busy = true
+        try await acquireInteractive()
         defer { busy = false }
         let session = try await prepare()
         let id = try await contextFactory.replicationOwnedHerdID(root: root)
@@ -682,8 +702,7 @@ actor HerdReplicationSession {
     }
 
     func accept(_ invitation: HerdInvitation) async throws {
-        guard !busy, !stopped else { throw CoreDataHerdSharingError.inProgress }
-        busy = true
+        try await acquireInteractive()
         defer { busy = false }
         let session = try await prepare()
         _ = try await session.shared.accept(invitation)
@@ -691,8 +710,7 @@ actor HerdReplicationSession {
     }
 
     func leave(root: URL) async throws {
-        guard !busy, !stopped else { throw CoreDataHerdSharingError.inProgress }
-        busy = true
+        try await acquireInteractive()
         defer { busy = false }
         let session = try await prepare()
         guard let member = access.member(root, generation: session.generation),
