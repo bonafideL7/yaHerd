@@ -207,13 +207,24 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
                         base: previous.attributes, local: left.attributes, remote: right.attributes,
                         identity: identity
                     ) { key in
-                        // A revision is an optimistic editor token, not a business
-                        // value. A combined edit invalidates editors on both devices.
-                        guard identity.entity == "Animal", key == "editorRevision",
-                              case .uuid? = previous.attributes[key],
-                              case .uuid? = left.attributes[key],
-                              case .uuid? = right.attributes[key] else { return nil }
-                        return .uuid(UUID())
+                        // A combined edit invalidates editors on both devices.
+                        if identity.entity == "Animal", key == "editorRevision",
+                           case .uuid? = previous.attributes[key],
+                           case .uuid? = left.attributes[key],
+                           case .uuid? = right.attributes[key] {
+                            return .uuid(UUID())
+                        }
+                        // Only these two entities have generated modification
+                        // timestamps. Retain the latest observed timestamp
+                        // without choosing a winner for any business value.
+                        if (identity.entity == "Herd" || identity.entity == "TagColorDefinition"),
+                           key == "updatedAt",
+                           case .date(let baseDate)? = previous.attributes[key],
+                           case .date(let localDate)? = left.attributes[key],
+                           case .date(let remoteDate)? = right.attributes[key] {
+                            return .date(max(baseDate, max(localDate, remoteDate)))
+                        }
+                        return nil
                     },
                     links: try reconcileFields(
                         base: previous.links, local: left.links, remote: right.links,
