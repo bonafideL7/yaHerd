@@ -238,6 +238,9 @@ final class CoreDataHerdRepository: HerdRepository {
                     }
                     try contextFactory.withCommitGate {
                         try contextFactory.authorizeSave(in: context, herdID: nil)
+                        try cancellation.withLock {
+                            if $0 { throw CancellationError() }
+                        }
                         do {
                             try context.save()
                         } catch {
