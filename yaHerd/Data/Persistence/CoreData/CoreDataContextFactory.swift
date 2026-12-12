@@ -19,6 +19,37 @@ final class CoreDataContextFactory: Sendable {
     private let commitGate = Mutex<Void>(())
     private let sharePreparationInProgress = Mutex(false)
     private let nativeOperations = Mutex(0)
+    private let replicationSession = Mutex<HerdReplicationSession?>(nil)
+
+    var replicationAccess: HerdReplicationAccess? {
+        persistence.withLock { $0.replicationAccess }
+    }
+
+    private func session() -> HerdReplicationSession? {
+        guard let access = replicationAccess else { return nil }
+        return replicationSession.withLock {
+            if let existing = $0 { return existing }
+            let created = HerdReplicationSession(contextFactory: self, access: access)
+            $0 = created
+            return created
+        }
+    }
+
+    func synchronizeReplication() async {
+        do {
+            try beginNativeOperation()
+            defer { endNativeOperation() }
+            await session()?.synchronize()
+        } catch { }
+    }
+
+    func stopReplication() async {
+        let session = replicationSession.withLock { value -> HerdReplicationSession? in
+            defer { value = nil }
+            return value
+        }
+        await session?.stop()
+    }
     private let lastLocalSave = Mutex<Date?>(nil)
     private let localSaveObserver = Mutex<(any NSObjectProtocol)?>(nil)
     // Only this running process can claim its own published local saves.
@@ -147,6 +178,12 @@ final class CoreDataContextFactory: Sendable {
     }
 
     func discoverOwnedShare(for selection: HerdSelectionSnapshot) async throws -> HerdShareDiscovery {
+        try beginNativeOperation()
+        defer { endNativeOperation() }
+        if let session = session() {
+            guard let root = selection.rootIdentity else { throw HerdRepositoryError.missingHerd }
+            return try await session.discover(root: root)
+        }
         try validateHerdAccess()
         guard let id = selection.id, let identity = selection.rootIdentity else {
             throw HerdRepositoryError.missingHerd
@@ -172,6 +209,10 @@ final class CoreDataContextFactory: Sendable {
         try beginNativeOperation()
         defer { endNativeOperation() }
         try Task.checkCancellation()
+        if let session = session() {
+            guard let root = selection.rootIdentity else { throw HerdRepositoryError.missingHerd }
+            return try await session.prepare(root: root)
+        }
         try validateHerdAccess()
         guard let id = selection.id, let identity = selection.rootIdentity else {
             throw HerdRepositoryError.missingHerd
@@ -212,6 +253,11 @@ final class CoreDataContextFactory: Sendable {
     func acceptHerdInvitation(_ invitation: HerdInvitation) async throws {
         try beginNativeOperation()
         defer { endNativeOperation() }
+        if let session = session() {
+            try await session.accept(invitation)
+            historyWakeups?.requestProcessing()
+            return
+        }
         try validateHerdAccess()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             do {
@@ -229,7 +275,8 @@ final class CoreDataContextFactory: Sendable {
     }
 
     func importedInvitationRoots(identities: Set<String>, roots: [URL]) throws -> Set<String> {
-        try persistence.withLock {
+        if let access = replicationAccess { return access.invitationIdentities(roots: roots).intersection(identities) }
+        return try persistence.withLock {
             try $0.importedInvitationRoots(identities: identities, roots: roots)
         }
     }
@@ -237,6 +284,11 @@ final class CoreDataContextFactory: Sendable {
     func leaveJoinedHerd(rootIdentity: URL) async throws {
         try beginNativeOperation()
         defer { endNativeOperation() }
+        if let session = session() {
+            try await session.leave(root: rootIdentity)
+            historyWakeups?.requestProcessing()
+            return
+        }
         try validateHerdAccess()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             do {
@@ -256,6 +308,11 @@ final class CoreDataContextFactory: Sendable {
         try beginNativeOperation()
         defer { endNativeOperation() }
         try Task.checkCancellation()
+        if let session = session() {
+            let roster = try await session.manage(root: rootIdentity, action: action)
+            historyWakeups?.requestProcessing()
+            return roster
+        }
         try validateHerdAccess()
         let reserved = sharePreparationInProgress.withLock { active in
             guard !active else { return false }
@@ -331,6 +388,7 @@ final class CoreDataContextFactory: Sendable {
     }
 
     func makeReadContext(expectedHerdRoot: URL? = nil) throws -> NSManagedObjectContext {
+        if let expectedHerdRoot { try validateSelectedHerdAccess(rootIdentity: expectedHerdRoot) }
         let context = try persistence.withLock { container in
             try Self.makePrivateContext(
                 name: "CoreDataReadContext",
@@ -357,15 +415,13 @@ final class CoreDataContextFactory: Sendable {
         try commitGate.withLock { _ in try operation() }
     }
 
-    /// The local store is the source of truth. These methods deliberately
-    /// refuse native mirroring/recovery contexts or participant data.
-    func ownedReplicationStoreIdentity() throws -> String {
+    func replicationStoreIdentity(shared: Bool) throws -> String {
         try validateWritableMode()
-        return try persistence.withLock { try $0.ownedReplicationStoreIdentity() }
+        return try persistence.withLock { try $0.replicationStoreIdentity(shared: shared) }
     }
 
-    func ownedReplicationHerdIDs() async throws -> [UUID] {
-        let identity = try ownedReplicationStoreIdentity()
+    func replicationHerdIDs(shared: Bool) async throws -> [UUID] {
+        let identity = try replicationStoreIdentity(shared: shared)
         let context = try makeReadContext()
         return try await context.perform {
             guard let store = context.persistentStoreCoordinator?.persistentStores.first(where: { $0.identifier == identity }) else {
@@ -380,28 +436,47 @@ final class CoreDataContextFactory: Sendable {
         }
     }
 
-    func captureOwnedReplicationHerd(_ id: UUID) async throws -> HerdRecordGraph? {
-        let identity = try ownedReplicationStoreIdentity()
+    struct ReplicationCapture: Sendable {
+        let graph: HerdRecordGraph
+        let root: URL
+    }
+
+    /// Retained participant records are transport-internal. The caller must
+    /// establish account and exact zone membership before transfer.
+    func captureReplicationHerd(_ id: UUID, shared: Bool) async throws -> ReplicationCapture? {
+        let identity = try replicationStoreIdentity(shared: shared)
         let context = try makeReadContext()
         return try await context.perform {
             try context.setQueryGenerationFrom(.current)
             guard let root = try CoreDataLookup().herd(id: id, in: context) else { return nil }
             guard root.objectID.persistentStore?.identifier == identity else { throw HerdRecordError.invalidGraph }
-            return try CoreDataHerdRecords.capture(root: root, in: context)
+            return ReplicationCapture(graph: try CoreDataHerdRecords.capture(root: root, in: context),
+                                      root: root.objectID.uriRepresentation())
         }
     }
 
-    /// Import against the exact captured local graph. New local saves cannot
-    /// race between its comparison and commit. Existing Core Data optimistic
-    /// conflict checks remain in force for editors staged before the import.
-    func applyOwnedReplicationHerd(
-        _ desired: HerdRecordGraph, replacing expected: HerdRecordGraph?
-    ) async throws {
-        let identity = try ownedReplicationStoreIdentity()
+    func replicationOwnedHerdID(root: URL) async throws -> UUID {
+        let identity = try replicationStoreIdentity(shared: false)
+        let context = try makeReadContext(expectedHerdRoot: root)
+        return try await context.perform {
+            guard let id = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: root),
+                  id.persistentStore?.identifier == identity,
+                  let object = try context.existingObject(with: id) as? CDHerd,
+                  !object.isDeleted else { throw CoreDataHerdSharingError.notOwned }
+            return try object.requiredID()
+        }
+    }
+
+    func applyReplicationHerd(
+        _ desired: HerdRecordGraph, replacing expected: HerdRecordGraph?,
+        shared: Bool, access: HerdReplicationAccess, generation: UInt64
+    ) async throws -> URL {
+        let identity = try replicationStoreIdentity(shared: shared)
         let context = try makeWriteContext()
-        try await context.perform {
+        let root = try await context.perform {
             try self.withCommitGate {
-                guard try self.ownedReplicationStoreIdentity() == identity,
+                guard access.isAuthorized(generation),
+                      try self.replicationStoreIdentity(shared: shared) == identity,
                       let store = context.persistentStoreCoordinator?.persistentStores.first(where: { $0.identifier == identity }) else {
                     throw HerdRecordError.invalidGraph
                 }
@@ -416,17 +491,23 @@ final class CoreDataContextFactory: Sendable {
                     } else {
                         try CoreDataHerdRecords.stageNew(desired, in: store, context: context)
                     }
-                    guard context.hasChanges else { return }
+                    guard let root = try CoreDataLookup().herd(id: desired.herdID, in: context),
+                          access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
                     try self.validateWritableMode()
                     try self.validateHerdAccess()
-                    try context.save()
+                    if context.hasChanges { try context.save() }
+                    guard !root.objectID.isTemporaryID, root.objectID.persistentStore === store else {
+                        throw HerdRecordError.invalidGraph
+                    }
+                    return root.objectID.uriRepresentation()
                 } catch {
                     context.rollback()
                     throw error
                 }
             }
         }
-        NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
+        historyWakeups?.requestProcessing()
+        return root
     }
 
     /// Single application save boundary, called on the context's queue.
@@ -471,6 +552,7 @@ final class CoreDataContextFactory: Sendable {
 
     func makeWriteContext(expectedHerdRoot: URL? = nil) throws -> NSManagedObjectContext {
         try validateWritableMode()
+        if let expectedHerdRoot { try validateSelectedHerdAccess(rootIdentity: expectedHerdRoot) }
         if let expectedHerdRoot, CoreDataPersistentContainer.isDeparted(expectedHerdRoot) {
             throw HerdRepositoryError.missingHerd
         }
