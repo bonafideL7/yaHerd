@@ -267,15 +267,22 @@ enum CoreDataHerdRecords {
         }
         // Reject colliding or orphaned records rather than inserting a second
         // copy into this store. Other Herds may legitimately reuse child IDs.
-        for record in desired.records where record.identity != desired.rootIdentity {
-            let request = NSFetchRequest<NSManagedObject>(entityName: record.identity.entity)
-            request.affectedStores = [store]
-            request.predicate = NSPredicate(
-                format: "id == %@ AND (herd == nil OR herd.id == %@)",
-                record.identity.id as NSUUID, desired.herdID as NSUUID
-            )
-            request.fetchLimit = 1
-            guard try context.fetch(request).isEmpty else { throw HerdRecordError.invalidIdentity }
+        let byEntity = Dictionary(grouping: desired.records.filter { $0.identity != desired.rootIdentity }) {
+            $0.identity.entity
+        }
+        for (entity, records) in byEntity {
+            let ids = records.map { $0.identity.id as NSUUID }
+            for start in stride(from: 0, to: ids.count, by: 256) {
+                let batch = Array(ids[start..<min(start + 256, ids.count)])
+                let request = NSFetchRequest<NSManagedObject>(entityName: entity)
+                request.affectedStores = [store]
+                request.predicate = NSPredicate(
+                    format: "id IN %@ AND (herd == nil OR herd.id == %@)",
+                    batch, desired.herdID as NSUUID
+                )
+                request.fetchLimit = 1
+                guard try context.fetch(request).isEmpty else { throw HerdRecordError.invalidIdentity }
+            }
         }
         var objects: [HerdRecordIdentity: NSManagedObject] = [:]
         do {
@@ -307,7 +314,9 @@ enum CoreDataHerdRecords {
                 guard let attribute = object.entity.attributesByName[name] else {
                     throw HerdRecordError.unsupportedProperty(name)
                 }
-                if object.isInserted || (try self.value(from: object.value(forKey: name), attribute: attribute)) != value {
+                let current: HerdRecordValue? = object.isInserted
+                    ? nil : try self.value(from: object.value(forKey: name), attribute: attribute)
+                if current != value {
                     object.setValue(try foundationValue(value, attribute: attribute), forKey: name)
                 }
             }
