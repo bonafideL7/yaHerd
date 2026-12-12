@@ -181,22 +181,7 @@ enum CoreDataHerdRecords {
         var records: [HerdRecord] = []
         records.reserveCapacity(objects.count)
         for object in objects {
-            let identity = try identity(of: object)
-            var attributes: [String: HerdRecordValue] = [:]
-            var links: [String: HerdRecordLink] = [:]
-            for (name, attribute) in object.entity.attributesByName where name != "id" {
-                attributes[name] = try value(from: object.value(forKey: name), attribute: attribute)
-            }
-            for (name, relationship) in object.entity.relationshipsByName {
-                try validateRelationship(relationship)
-                if relationship.isToMany { continue }
-                if let target = object.value(forKey: name) as? NSManagedObject {
-                    links[name] = .record(try self.identity(of: target))
-                } else {
-                    links[name] = .null
-                }
-            }
-            records.append(HerdRecord(identity: identity, attributes: attributes, links: links))
+            records.append(try captureRecord(object))
         }
         let graph = HerdRecordGraph.canonical(herdID: herdID, records: records)
         guard let model = context.persistentStoreCoordinator?.managedObjectModel else {
@@ -206,7 +191,25 @@ enum CoreDataHerdRecords {
         return graph
     }
 
-    /// Stage a reconciled complete graph into the same owned store. A stale
+    private static func captureRecord(_ object: NSManagedObject) throws -> HerdRecord {
+        var attributes: [String: HerdRecordValue] = [:]
+        var links: [String: HerdRecordLink] = [:]
+        for (name, attribute) in object.entity.attributesByName where name != "id" {
+            attributes[name] = try value(from: object.value(forKey: name), attribute: attribute)
+        }
+        for (name, relationship) in object.entity.relationshipsByName {
+            try validateRelationship(relationship)
+            if relationship.isToMany { continue }
+            if let target = object.value(forKey: name) as? NSManagedObject {
+                links[name] = .record(try identity(of: target))
+            } else {
+                links[name] = .null
+            }
+        }
+        return HerdRecord(identity: try identity(of: object), attributes: attributes, links: links)
+    }
+
+    /// Stage a reconciled complete graph into the same store. A stale
     /// baseline, ambiguous identity or invalid payload cannot overwrite data.
     /// Root creation and deletion, authorization, import authorship, and the
     /// final save are explicit responsibilities of the calling transaction.
@@ -214,7 +217,7 @@ enum CoreDataHerdRecords {
         _ desired: HerdRecordGraph, replacing expected: HerdRecordGraph,
         root: CDHerd, in context: NSManagedObjectContext
     ) throws {
-        guard !context.hasChanges,
+        guard !context.hasChanges, context.parent == nil, root.managedObjectContext === context,
               let store = root.objectID.persistentStore,
               let model = context.persistentStoreCoordinator?.managedObjectModel,
               desired.herdID == expected.herdID,
@@ -222,27 +225,78 @@ enum CoreDataHerdRecords {
             throw HerdRecordError.invalidGraph
         }
         try validate(desired, against: model)
-        let current = try capture(root: root, in: context)
+        let currentObjects = try CoreDataLookup().objectsForSharing(root: root, in: context)
+        let current = HerdRecordGraph.canonical(
+            herdID: desired.herdID, records: try currentObjects.map(captureRecord)
+        )
         guard try current.indexedRecords() == expected.indexedRecords() else {
             throw HerdRecordError.staleLocalGraph
         }
 
-        let desiredRecords = try desired.indexedRecords()
         var objects: [HerdRecordIdentity: NSManagedObject] = [:]
-        for object in try CoreDataLookup().objectsForSharing(root: root, in: context) {
+        for object in currentObjects {
             let key = try identity(of: object)
             guard objects.updateValue(object, forKey: key) == nil else {
                 throw HerdRecordError.invalidIdentity
             }
         }
 
+        do {
+            try stage(desired, objects: &objects, store: store, in: context)
+        } catch {
+            // The context was clean on entry; no unrelated changes are lost.
+            context.rollback()
+            throw error
+        }
+    }
+
+    /// First import requires an explicitly authorized destination and a
+    /// complete graph, never a placeholder for a missing or pending root.
+    static func stageNew(
+        _ desired: HerdRecordGraph, in store: NSPersistentStore,
+        context: NSManagedObjectContext
+    ) throws {
+        guard !context.hasChanges, context.parent == nil,
+              let coordinator = context.persistentStoreCoordinator,
+              coordinator.persistentStores.contains(where: { $0 === store }) else {
+            throw HerdRecordError.invalidGraph
+        }
+        try validate(desired, against: coordinator.managedObjectModel)
+        guard try CoreDataLookup().herd(id: desired.herdID, in: context) == nil else {
+            throw HerdRecordError.staleLocalGraph
+        }
+        // Reject colliding or orphaned records rather than inserting a second
+        // copy into this store. Other Herds may legitimately reuse child IDs.
+        for record in desired.records where record.identity != desired.rootIdentity {
+            let request = NSFetchRequest<NSManagedObject>(entityName: record.identity.entity)
+            request.affectedStores = [store]
+            request.predicate = NSPredicate(
+                format: "id == %@ AND (herd == nil OR herd.id == %@)",
+                record.identity.id as NSUUID, desired.herdID as NSUUID
+            )
+            request.fetchLimit = 1
+            guard try context.fetch(request).isEmpty else { throw HerdRecordError.invalidIdentity }
+        }
+        var objects: [HerdRecordIdentity: NSManagedObject] = [:]
+        do {
+            try stage(desired, objects: &objects, store: store, in: context)
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    private static func stage(
+        _ desired: HerdRecordGraph, objects: inout [HerdRecordIdentity: NSManagedObject],
+        store: NSPersistentStore, in context: NSManagedObjectContext
+    ) throws {
+        let desiredRecords = try desired.indexedRecords()
         // Allocate first so references never require provisional placeholder
         // records, then fill attributes and links in a second pass.
         for record in desired.records where objects[record.identity] == nil {
-            guard let entity = model.entitiesByName[record.identity.entity] else {
-                throw HerdRecordError.invalidGraph
-            }
-            let object = NSManagedObject(entity: entity, insertInto: context)
+            let object = NSEntityDescription.insertNewObject(
+                forEntityName: record.identity.entity, into: context
+            )
             context.assign(object, to: store)
             object.setValue(record.identity.id, forKey: "id")
             objects[record.identity] = object
@@ -253,7 +307,7 @@ enum CoreDataHerdRecords {
                 guard let attribute = object.entity.attributesByName[name] else {
                     throw HerdRecordError.unsupportedProperty(name)
                 }
-                if try self.value(from: object.value(forKey: name), attribute: attribute) != value {
+                if object.isInserted || (try self.value(from: object.value(forKey: name), attribute: attribute)) != value {
                     object.setValue(try foundationValue(value, attribute: attribute), forKey: name)
                 }
             }
@@ -278,8 +332,14 @@ enum CoreDataHerdRecords {
             context.delete(object)
         }
         context.processPendingChanges()
-        guard desired.records.allSatisfy({ objects[$0.identity]?.isDeleted == false }) else {
-            throw HerdRecordError.invalidGraph
+        let stagedObjects = Set(objects.values)
+        guard context.insertedObjects.union(context.updatedObjects).union(context.deletedObjects)
+            .isSubset(of: stagedObjects) else { throw HerdRecordError.invalidGraph }
+        for record in desired.records {
+            guard let object = objects[record.identity], !object.isDeleted,
+                  try captureRecord(object) == record else {
+                throw HerdRecordError.invalidGraph
+            }
         }
     }
 
@@ -287,7 +347,7 @@ enum CoreDataHerdRecords {
         _ = try graph.indexedRecords()
         for record in graph.records {
             guard let entity = model.entitiesByName[record.identity.entity],
-                  entity.attributesByName["id"]?.attributeType == .UUIDAttributeType else {
+                  entity.attributesByName["id"]?.type == .uuid else {
                 throw HerdRecordError.invalidIdentity
             }
             guard Set(record.attributes.keys) == Set(entity.attributesByName.keys).subtracting(["id"]),
@@ -335,20 +395,20 @@ enum CoreDataHerdRecords {
             guard attribute.isOptional else { throw HerdRecordError.invalidValue(attribute.name) }
             return .null
         }
-        switch attribute.attributeType {
-        case .stringAttributeType:
+        switch attribute.type {
+        case .string:
             if let value = raw as? String { return .string(value) }
-        case .UUIDAttributeType:
+        case .uuid:
             if let value = raw as? UUID { return .uuid(value) }
-        case .dateAttributeType:
+        case .date:
             if let value = raw as? Date, value.timeIntervalSinceReferenceDate.isFinite { return .date(value) }
-        case .integer64AttributeType:
+        case .integer64:
             if let value = raw as? NSNumber { return .integer(value.int64Value) }
-        case .doubleAttributeType:
+        case .double:
             if let value = raw as? NSNumber, value.doubleValue.isFinite { return .double(value.doubleValue) }
-        case .booleanAttributeType:
+        case .boolean:
             if let value = raw as? NSNumber { return .boolean(value.boolValue) }
-        case .binaryDataAttributeType:
+        case .binaryData:
             if let value = raw as? Data { return .binary(value) }
         default:
             throw HerdRecordError.unsupportedProperty(attribute.name)
@@ -357,15 +417,15 @@ enum CoreDataHerdRecords {
     }
 
     private static func foundationValue(_ value: HerdRecordValue, attribute: NSAttributeDescription) throws -> Any? {
-        switch (value, attribute.attributeType) {
+        switch (value, attribute.type) {
         case (.null, _) where attribute.isOptional: return nil
-        case (.string(let value), .stringAttributeType): return value
-        case (.uuid(let value), .UUIDAttributeType): return value
-        case (.date(let value), .dateAttributeType) where value.timeIntervalSinceReferenceDate.isFinite: return value
-        case (.integer(let value), .integer64AttributeType): return NSNumber(value: value)
-        case (.double(let value), .doubleAttributeType) where value.isFinite: return NSNumber(value: value)
-        case (.boolean(let value), .booleanAttributeType): return NSNumber(value: value)
-        case (.binary(let value), .binaryDataAttributeType): return value
+        case (.string(let value), .string): return value
+        case (.uuid(let value), .uuid): return value
+        case (.date(let value), .date) where value.timeIntervalSinceReferenceDate.isFinite: return value
+        case (.integer(let value), .integer64): return NSNumber(value: value)
+        case (.double(let value), .double) where value.isFinite: return NSNumber(value: value)
+        case (.boolean(let value), .boolean): return NSNumber(value: value)
+        case (.binary(let value), .binaryData): return value
         default: throw HerdRecordError.invalidValue(attribute.name)
         }
     }
