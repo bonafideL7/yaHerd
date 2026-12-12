@@ -3691,7 +3691,9 @@ final class HerdReplicationAccess: Sendable {
             let end = Date()
             $0.olderCloudFormatPresent = olderCloudFormatPresent
             let ownedState: HerdImportState = $0.ownedConflicts.isEmpty ? owned : .failed
-            let sharedState: HerdImportState = Self.visibleSharedConflicts($0).isEmpty ? shared : .failed
+            // A conflict without a readable cached root is still a failure;
+            // its record details are withheld until that root is authorized.
+            let sharedState: HerdImportState = $0.sharedConflicts.isEmpty ? shared : .failed
             $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState)
             $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState)
             $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState)

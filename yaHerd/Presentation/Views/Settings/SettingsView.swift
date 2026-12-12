@@ -420,7 +420,7 @@ private struct StorageDiagnosticsView: View {
                     } header: {
                         Text("Local Record Integrity")
                     } footer: {
-                        Text("Checks inspect local records across the loaded stores without changing them. They do not confirm that iCloud has converged. Concurrent edits to the same field may overwrite a value on another device; overwritten values are not guaranteed to be recoverable. No automatic repair is performed.")
+                        Text("Checks inspect local records across the loaded stores without changing them. They do not confirm that iCloud has converged. Concurrent edits may require manual reconciliation. These local integrity checks do not resolve transfer conflicts or automatically change records.")
                     }
                 }
                 storeSection(title: "Owned Herds", activity: cloud.owned)
@@ -451,11 +451,15 @@ private struct StorageDiagnosticsView: View {
                         } else {
                             Text("Conflicting changes to " + conflict.property + ".")
                         }
+                        if let local = conflict.localValue, let cloud = conflict.cloudValue {
+                            LabeledContent("On this device", value: local)
+                            LabeledContent("Last downloaded from iCloud", value: cloud)
+                        }
                     }
                     .font(.subheadline)
                 }
                 if !activity.reconciliationConflicts.isEmpty {
-                    Text("Compare the affected record with another authorized device or Herd member. Agree on the correct value and update it using the normal record editor, then retry synchronization. For deletion or missing-history conflicts, confirm the record history with the owner before changing anything. Do not delete records to clear a warning.")
+                    Text("For a field conflict, compare the values and agree with other Herd members on the correct value. Use the normal record editor on this device to match iCloud, or ask an authorized editor on another device to make the agreed correction. Then retry synchronization. For deletion or missing-history conflicts, confirm the record history with the owner before changing anything. Do not delete records to clear a warning.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Button("Retry Synchronization") {
