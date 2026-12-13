@@ -2690,6 +2690,8 @@ private struct HerdTransferZoneState: Codable, Equatable, Sendable {
     var fetched = false
     var mayCreate = false
     var blocked = false
+    // Durable until a fresh engine has completed and validated the whole zone.
+    var refreshRequired: Bool?
     var failure: String?
 }
 
@@ -2748,6 +2750,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private var stopped = false
     private var processing = false
     private var storageFailure = false
+    private var refreshRecords: [HerdTransferZone: [String: HerdTransferVersion]] = [:]
+    private var completedRefreshes: Set<HerdTransferZone> = []
     private(set) var olderCloudFormatPresent = false
     private let accountInvalidated: @Sendable () -> Void
 
@@ -2923,13 +2927,14 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     func outstandingZones() -> Set<HerdTransferZone> {
         Set(state.zones.compactMap { zone, entry in
-            !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched ? zone : nil
+            !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true ? zone : nil
         })
     }
 
     func snapshot(for zone: HerdTransferZone) throws -> HerdTransferSnapshot {
         guard !stopped, !storageFailure,
               let entry = state.zones[zone] else { throw HerdTransferError.unavailable }
+        guard entry.refreshRequired != true else { throw HerdTransferError.incompleteRemoteGraph }
         let records = entry.remote.values.compactMap { $0.value.record }
         let graph: HerdRecordGraph?
         if records.isEmpty {
@@ -3011,9 +3016,24 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     func fetch() async throws {
         guard !processing else { throw HerdTransferError.unavailable }
         processing = true
-        defer { processing = false }
-        let engine = try await verifiedEngine()
-        try await engine.fetchChanges()
+        defer {
+            processing = false
+            refreshRecords = [:]
+            completedRefreshes = []
+        }
+        if !needsFullRefresh {
+            let engine = try await verifiedEngine()
+            do {
+                try await engine.fetchChanges()
+            } catch {
+                guard needsFullRefresh, (error as? CKError)?.code == .changeTokenExpired else { throw error }
+            }
+        }
+        if needsFullRefresh {
+            try await beginFullRefresh()
+            let engine = try await verifiedEngine()
+            try await engine.fetchChanges()
+        }
         try await verifyAccount()
         // Only a successful per-zone completion establishes a fetched
         // existing zone. The explicit inventory below establishes absence
@@ -3032,7 +3052,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         }
         for zone in Array(candidate.zones.keys) where !available.contains(zone) {
             guard var entry = candidate.zones[zone], !entry.removed else { continue }
-            if !scope.shared, entry.mayCreate, entry.remote.isEmpty, entry.acknowledged == nil {
+            if !scope.shared, !entry.blocked, entry.mayCreate, entry.remote.isEmpty, entry.acknowledged == nil {
                 entry.fetched = true
             } else {
                 entry.removed = true
@@ -3040,7 +3060,74 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 entry.mayCreate = false
                 entry.failure = "The remote Herd is no longer available."
             }
+            entry.refreshRequired = nil
             candidate.zones[zone] = entry
+        }
+        for zone in completedRefreshes where available.contains(zone) {
+            guard var entry = candidate.zones[zone], !entry.removed,
+                  entry.refreshRequired == true, let records = refreshRecords[zone] else { continue }
+            // yaHerd deletes through tombstones. A missing previously observed
+            // record is evidence of physical deletion, not an ordinary edit.
+            guard Set(entry.remote.keys).isSubset(of: Set(records.keys)) else {
+                entry.blocked = true
+                entry.refreshRequired = nil
+                entry.failure = "A remote record was removed outside yaHerd."
+                candidate.zones[zone] = entry
+                continue
+            }
+            let live = records.values.compactMap { $0.value.record }
+            let root = HerdRecordIdentity(entity: "Herd", id: zone.herdID)
+            if live.contains(where: { $0.identity == root }) {
+                let graph = HerdRecordGraph.canonical(herdID: zone.herdID, records: live)
+                guard (try? graph.indexedRecords()) != nil else { continue }
+            } else {
+                // Initial publication is root-last. Only durable evidence of
+                // our own unfinished publication can authorize its resumption.
+                let rootName = HerdTransferValue(identity: root, record: nil).recordName
+                guard !scope.shared, entry.acknowledged == nil,
+                      let queued = entry.queuedGraph, queued.herdID == zone.herdID,
+                      entry.pending[rootName]?.expectedChangeTag == nil,
+                      entry.pending[rootName]?.value.record != nil,
+                      Set(entry.initialPublicationBase.keys).isSubset(of: Set(records.keys)),
+                      records.allSatisfy({ name, version in
+                          version.value == entry.initialPublicationBase[name] ||
+                              version.value == entry.pending[name]?.value
+                      }) else { continue }
+            }
+            entry.remote = records
+            entry.fetched = true
+            entry.blocked = false
+            entry.refreshRequired = nil
+            entry.mayCreate = false
+            entry.failure = nil
+            // Keep the acknowledged ancestor, pending writes and publication
+            // evidence. The normal reconciliation pass owns their advancement.
+            candidate.zones[zone] = entry
+        }
+        try persist(candidate)
+    }
+
+    private var needsFullRefresh: Bool {
+        state.zones.values.contains { !$0.removed && $0.refreshRequired == true }
+    }
+
+    private func beginFullRefresh() async throws {
+        // Engine serialization is opaque and database-wide. Retire it
+        // outside delegate callbacks and rebuild every usable zone from a
+        // fresh cursor, without clearing the durable reconciliation ledger.
+        let previous = engine
+        engine = nil
+        await previous?.cancelOperations()
+        try await verifyAccount()
+        var candidate = state
+        candidate.engine = nil
+        for zone in Array(candidate.zones.keys) {
+            guard var entry = candidate.zones[zone], !entry.removed,
+                  !entry.blocked || entry.refreshRequired == true else { continue }
+            entry.refreshRequired = true
+            entry.fetched = false
+            candidate.zones[zone] = entry
+            refreshRecords[zone] = [:]
         }
         try persist(candidate)
     }
@@ -3207,6 +3294,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             candidate.engine = nil
             candidate.zones[zone]?.removed = false
             candidate.zones[zone]?.blocked = false
+            candidate.zones[zone]?.refreshRequired = nil
             candidate.zones[zone]?.fetched = false
             candidate.zones[zone]?.remote = [:]
             candidate.zones[zone]?.failure = nil
@@ -3262,10 +3350,21 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             case .didFetchRecordZoneChanges(let change):
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
                     try updateZone(zone) {
-                        $0.fetched = change.error == nil && !$0.removed
-                        if change.error?.code == .changeTokenExpired {
+                        $0.fetched = change.error == nil && !$0.removed && $0.refreshRequired != true
+                        if change.error?.code == .changeTokenExpired,
+                           !$0.removed, !$0.blocked || $0.refreshRequired == true {
+                            $0.fetched = false
                             $0.blocked = true
+                            $0.refreshRequired = true
                             $0.failure = "Remote history expired; a complete refresh is required."
+                        }
+                    }
+                    if state.zones[zone]?.refreshRequired == true {
+                        if change.error == nil, refreshRecords[zone] != nil {
+                            completedRefreshes.insert(zone)
+                        } else {
+                            completedRefreshes.remove(zone)
+                            refreshRecords.removeValue(forKey: zone)
                         }
                     }
                 }
@@ -3279,6 +3378,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     // Refuse to infer the intent or resurrect missing data.
                     try updateZone(zone) {
                         $0.blocked = true
+                        $0.refreshRequired = nil
                         $0.failure = "A remote record was removed outside yaHerd."
                     }
                 }
@@ -3297,6 +3397,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     case .zoneNotFound, .unknownItem, .permissionFailure:
                         try updateZone(zone) {
                             $0.blocked = true
+                            $0.refreshRequired = nil
                             $0.failure = "The remote Herd or record is unavailable."
                         }
                     case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
@@ -3320,6 +3421,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             $0.removed = true
             $0.mayCreate = false
             $0.fetched = false
+            $0.refreshRequired = nil
             $0.failure = "The remote Herd is no longer available."
         }
     }
@@ -3348,6 +3450,14 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         record.encodeSystemFields(with: coder)
         coder.finishEncoding()
         let version = HerdTransferVersion(value: value, systemFields: coder.encodedData, changeTag: changeTag)
+        if state.zones[zone]?.refreshRequired == true {
+            // Incomplete refreshes never replace the durable remote cache.
+            // An expiration during an ordinary fetch has no staging buffer.
+            if !isAcknowledgement, refreshRecords[zone] != nil {
+                refreshRecords[zone]?[value.recordName] = version
+            }
+            return
+        }
         try updateZone(zone) {
             guard !$0.removed else { throw HerdTransferError.remoteRemoved }
             $0.remote[value.recordName] = version
