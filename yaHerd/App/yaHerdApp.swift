@@ -442,20 +442,8 @@ struct yaHerdApp: App {
         iCloudPreference: ICloudStoragePreference,
         authorization: CloudMirroringAuthorization?, forceOwnedOffline: Bool
     ) async -> AppBootstrapState {
-        // The saved Settings choice is the authorization to adopt the original
-        // local-only store. Connecting to iCloud must never adopt a cache.
-        let allowLocalAdoption = iCloudPreference == .syncLocalData
-        #if DEBUG
-        // The Debug development configuration permits developer commands,
-        // but normal mirroring still requires explicit device-local consent.
-        #if YAHERD_ICLOUD_DEVELOPMENT
-        let developmentMirroringRequested = true
-        #else
-        let developmentMirroringRequested = false
-        #endif
-        #endif
         var attemptedStoreURL: URL?
-        var attemptedMirroring = false
+        var attemptedReplication = false
         do {
             let storeURL = try CoreDataPersistentContainer.defaultStoreURL(
                 separateCloudStore: iCloudPreference.usesSeparateStore
@@ -468,13 +456,33 @@ struct yaHerdApp: App {
             let persistence: CoreDataAppPersistenceAssembly
             let storageMode: AppLaunchStorageMode
             #if DEBUG && YAHERD_ICLOUD_DEVELOPMENT
-            let isSchemaCommand = CloudKitDevelopmentLaunch.hasSchemaCommand(ProcessInfo.processInfo.environment)
-            #else
-            let isSchemaCommand = false
+            if CloudKitDevelopmentLaunch.hasSchemaCommand(ProcessInfo.processInfo.environment) {
+                let initialize = ProcessInfo.processInfo.environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1"
+                do {
+                    try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(
+                        initialize: initialize
+                    )
+                    try CloudKitDevelopmentLaunch.recordValidation()
+                    let message = initialize
+                        ? "Development record schema initialized. Inspect YaHerdRecordV1 and its payload field in the iCloud developer console before deployment. No application Herd store was opened."
+                        : "Development model mapping and account validation succeeded. No schema records were uploaded; server schema deployment is not confirmed."
+                    AppLaunchDiagnostics.record(
+                        actualStorageMode: .cloudKitSchemaValidation
+                    )
+                    NSLog("yaHerd: %@", message)
+                    return .developmentSchemaResult(message)
+                } catch {
+                    let message = "Development schema validation failed: " + error.localizedDescription
+                    AppLaunchDiagnostics.record(
+                        actualStorageMode: .cloudKitDevelopmentBlocked,
+                        startupError: message
+                    )
+                    return .developmentMirroringBlocked(message, storeURL)
+                }
+            }
             #endif
-            // Ordinary enabled launches use an app-owned SQLite stack. No
-            // CloudKit account check or mirroring delegate can gate startup.
-            if iCloudPreference.isEnabled && !isSchemaCommand {
+            // iCloud replication never owns the local SQLite store lifecycle.
+            if iCloudPreference.isEnabled {
                 let bound = CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL)
                 if !bound && authorization == nil && !CloudKitStoreAccountBinding.hasStoreArtifacts(at: storeURL) {
                     // Connecting to another dataset preserves the original
@@ -491,7 +499,7 @@ struct yaHerdApp: App {
                         return .ready(local)
                     }
                 }
-                attemptedMirroring = true
+                attemptedReplication = true
                 let local = try await CoreDataPersistenceAssembly.loadReplication(
                     storeURL: storeURL, authorization: authorization
                 )
@@ -504,7 +512,7 @@ struct yaHerdApp: App {
                 return .ready(makeRuntime(persistence: persistence, storageMode: storageMode,
                                           activePreference: iCloudPreference))
             }
-            if iCloudPreference.isPaused && !isSchemaCommand {
+            if iCloudPreference.isPaused {
                 let assembly: CoreDataPersistenceAssembly
                 if CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL) {
                     assembly = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: storeURL)
@@ -514,81 +522,8 @@ struct yaHerdApp: App {
                 persistence = await resolveReadyHerd(using: assembly)
                 storageMode = .cloudKitPaused
             } else {
-                #if YAHERD_ICLOUD_PRODUCTION
-                if iCloudPreference.isEnabled {
-                    attemptedMirroring = true
-                    persistence = try await openMirroredStores(
-                        at: storeURL, allowLocalAdoption: allowLocalAdoption,
-                        authorization: authorization
-                    )
-                    storageMode = .cloudKitProduction
-                } else {
-                    persistence = try await CoreDataAppPersistenceAssembly.load(at: storeURL)
-                    storageMode = .local
-                }
-                #elseif DEBUG
-                // Explicit schema commands remain independent of user consent;
-                // ordinary development startup stays local until iCloud is enabled.
-                let environment = ProcessInfo.processInfo.environment
-                switch try CloudKitDevelopmentLaunch.resolve(
-                    enabled: developmentMirroringRequested &&
-                        (iCloudPreference.isEnabled ||
-                         CloudKitDevelopmentLaunch.hasSchemaCommand(environment)),
-                    environment: environment
-                ) {
-                case .disabled:
-                    persistence = try await CoreDataAppPersistenceAssembly.load(
-                        at: storeURL
-                    )
-                    storageMode = .local
-                case .schemaValidation(let initialize):
-                    do {
-                        try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(
-                            initialize: initialize
-                        )
-                        try CloudKitDevelopmentLaunch.recordValidation()
-                        let message = initialize
-                            ? "Development record schema initialized. Inspect YaHerdRecordV1 and its payload field in the iCloud developer console before deployment. No application Herd store was opened."
-                            : "Development model mapping and account validation succeeded. No schema records were uploaded; server schema deployment is not confirmed."
-                        AppLaunchDiagnostics.record(
-                            actualStorageMode: .cloudKitSchemaValidation
-                        )
-                        NSLog("yaHerd: %@", message)
-                        return .developmentSchemaResult(message)
-                    } catch {
-                        let message = "Development schema validation failed: " + error.localizedDescription
-                        AppLaunchDiagnostics.record(
-                            actualStorageMode: .cloudKitDevelopmentBlocked,
-                            startupError: message
-                        )
-                        return .developmentMirroringBlocked(message, storeURL)
-                    }
-                case .mirrored(let selectedHerdID):
-                    if !CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL) {
-                        do {
-                            try await CloudKitDevelopmentLaunch.ensureValidated()
-                        } catch {
-                            let message = "iCloud development schema validation failed. Check the signed iCloud account and development container. " + error.localizedDescription
-                            AppLaunchDiagnostics.record(
-                                actualStorageMode: .cloudKitDevelopmentBlocked, startupError: message
-                            )
-                            return .developmentMirroringBlocked(message, storeURL)
-                        }
-                    }
-                    attemptedMirroring = true
-                    persistence = try await openMirroredStores(
-                        at: storeURL, allowLocalAdoption: allowLocalAdoption,
-                        requestedHerdID: selectedHerdID,
-                        authorization: authorization
-                    )
-                    storageMode = .cloudKitDevelopment
-                }
-                #else
-                persistence = try await CoreDataAppPersistenceAssembly.load(
-                    at: storeURL
-                )
+                persistence = try await CoreDataAppPersistenceAssembly.load(at: storeURL)
                 storageMode = .local
-                #endif
             }
             return .ready(Self.makeRuntime(
                 persistence: persistence,
@@ -596,9 +531,9 @@ struct yaHerdApp: App {
                 activePreference: iCloudPreference
             ))
         } catch {
-            // If an attempted mirror could not be authorized, do not discard
+            // If replication storage could not be opened, do not discard
             // the owned local runtime. A corrupt or unbound cache is not adopted.
-            if attemptedMirroring,
+            if attemptedReplication,
                let url = attemptedStoreURL,
                (error as? CloudKitStoreAccessError) != .storeRetirementFailed,
                let offline = try? await openOwnedStoreOffline(
@@ -671,19 +606,6 @@ struct yaHerdApp: App {
         }
     }
 
-
-    @MainActor
-    private static func openMirroredStores(
-        at storeURL: URL, allowLocalAdoption: Bool, requestedHerdID: UUID? = nil,
-        authorization: CloudMirroringAuthorization? = nil
-    ) async throws -> CoreDataAppPersistenceAssembly {
-        let assembly = try await CoreDataPersistenceAssembly.loadCloudKit(
-            storeURL: storeURL, mirroringEnabled: true,
-            allowLocalAdoption: allowLocalAdoption,
-            authorization: authorization
-        )
-        return await resolveReadyHerd(using: assembly, requestedHerdID: requestedHerdID)
-    }
 
     @MainActor
     private static func resolveReadyHerd(
@@ -906,9 +828,6 @@ private struct RunningAppView: View {
                 herdAuthorization.refresh()
                 reconcileInvitations()
             }
-            .onChange(of: storageActivity.snapshot.cloud?.requiresOwnedStoreFallback, initial: true) { _, required in
-                if required == true { restartStorage() }
-            }
             .onChange(of: storageActivity.snapshot.cloud?.accessState) { _, state in
                 herdAuthorization.refresh()
                 if state?.blocksHerdAccess == true {
@@ -979,11 +898,9 @@ private struct RunningAppView: View {
                 herdAuthorization.refresh()
                 guard !runtime.dataAccessMode.isRecoveryMode else { return }
                 herdDirectory.refresh(reportErrors: false)
-                (runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly)?.reverifyDeferredAccount()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
-                    (runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly)?.reverifyDeferredAccount()
                     storageActivity.refresh()
                     herdAuthorization.refresh()
                     if !runtime.dataAccessMode.isRecoveryMode {
@@ -1370,33 +1287,12 @@ private struct StartupStorageFailureView: View {
 }
 
 #if DEBUG
-/// Debug permits development mirroring after user consent.
-/// Schema commands remain explicit developer-only operations.
-enum CloudKitDevelopmentLaunch: Equatable {
-    case disabled
-    case schemaValidation(initialize: Bool)
-    case mirrored(selectedHerdID: UUID?)
+/// Explicit developer-only schema operations and startup diagnostics.
+enum CloudKitDevelopmentLaunch {
 
     static func hasSchemaCommand(_ environment: [String: String]) -> Bool {
         environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1" ||
             environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1"
-    }
-
-    static func resolve(
-        enabled: Bool, environment: [String: String]
-    ) throws -> Self {
-        guard enabled else { return .disabled }
-        let initialize = environment["YAHERD_CREATE_ICLOUD_DEV_SCHEMA"] == "1"
-        if initialize || environment["YAHERD_VALIDATE_ICLOUD_SCHEMA"] == "1" {
-            return .schemaValidation(initialize: initialize)
-        }
-        if let rawHerdID = environment["YAHERD_SELECTED_ICLOUD_HERD_ID"] {
-            guard let selectedHerdID = UUID(uuidString: rawHerdID) else {
-                throw CloudKitDevelopmentLaunchError.invalidSelectedHerdID
-            }
-            return .mirrored(selectedHerdID: selectedHerdID)
-        }
-        return .mirrored(selectedHerdID: nil)
     }
 
     // A successful validation belongs to the exact model and container,
@@ -1410,19 +1306,7 @@ enum CloudKitDevelopmentLaunch: Equatable {
         )
     }
 
-    static func ensureValidated() async throws {
-        let fingerprint = try CoreDataPersistentContainer.developmentSchemaFingerprint()
-        guard UserDefaults.standard.string(forKey: validationKey) != fingerprint else { return }
-        // This is a signed disposable-store dry run after explicit activation.
-        // Never initialize or deploy a schema automatically.
-        try await CoreDataPersistentContainer.runDevelopmentSchemaValidation(initialize: false)
-        try recordValidation()
-    }
-
     static func nonStorageStartupMessage(for error: Error) -> String? {
-        if let configurationError = error as? CloudKitDevelopmentLaunchError {
-            return configurationError.localizedDescription
-        }
         if error as? HerdRepositoryError == .missingHerd {
             return "The selected or default Herd is not available yet. It may still " +
                 "be importing. No replacement Herd was created. Relaunch yaHerd " +
@@ -1452,7 +1336,7 @@ enum CloudKitDevelopmentLaunch: Equatable {
             case .duplicateApplicationID:
                 return "Duplicate application IDs prevent safe Herd selection. " +
                     "No Herd was selected or modified. Resolve the duplicate " +
-                    "identity before using development iCloud mirroring."
+                    "identity before using development iCloud synchronization."
             case .unresolvedHerdStore:
                 return "The selected Herd's owning persistent store could not " +
                     "be resolved. No Herd was selected or modified."
@@ -1464,18 +1348,6 @@ enum CloudKitDevelopmentLaunch: Equatable {
     }
 }
 
-enum CloudKitDevelopmentLaunchError: LocalizedError, Equatable {
-    case invalidSelectedHerdID
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidSelectedHerdID:
-            return "YAHERD_SELECTED_ICLOUD_HERD_ID must be an existing Herd UUID. " +
-                "Use it only with a signed Debug build to select a " +
-                "specific owned or shared Herd. No Herd records were changed."
-        }
-    }
-}
 #endif
 
 /// The same graph readiness policy applies to development and production.

@@ -179,7 +179,7 @@ enum CloudKitStoreAccountBinding {
             sharedURL: privateURL.deletingLastPathComponent()
                 .appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName),
             allowLocalAdoption: allowLocalAdoption, requiresExistingBinding: requiresExistingBinding,
-            updateLocalIdentity: false, preflightOnly: true
+            preflightOnly: true
         ) else { throw CloudKitStoreAccessError.bindingUnavailable }
         return CloudMirroringAuthorization(
             accountDigest: digest, privateStoreURL: privateURL.standardizedFileURL.resolvingSymlinksInPath(),
@@ -237,10 +237,9 @@ enum CloudKitStoreAccountBinding {
             failure.code == CKError.Code.accountTemporarilyUnavailable.rawValue
     }
 
-    static func verifyAndBind(
+    private static func verifyAndBind(
         privateURL: URL, sharedURL: URL, allowLocalAdoption: Bool,
         requiresExistingBinding: Bool = false,
-        updateLocalIdentity: Bool = true,
         preflightOnly: Bool = false,
         expectedAccountDigest: Data? = nil
     ) async throws -> Data? {
@@ -346,11 +345,7 @@ enum CloudKitStoreAccountBinding {
                         accountDigest: digest, localIdentityDigest: localIdentity,
                         localIdentityArchive: localIdentityArchive, environment: environment
                     ))
-                    if updateLocalIdentity {
-                        try installVerifiedLocalEvidence(candidate, at: privateURL)
-                    } else {
-                        return candidate
-                    }
+                    try installVerifiedLocalEvidence(candidate, at: privateURL)
                 } catch {
                     throw CloudKitStoreAccessError.bindingUnavailable
                 }
@@ -374,10 +369,9 @@ enum CloudKitStoreAccountBinding {
         return nil
     }
 
-    /// Called only after exact remote account verification and, for a runtime
-    /// recheck, under the current generation lock. Do not replace a binding
+    /// Called only after exact remote account verification. Do not replace a binding
     /// if either the account digest or local identity has changed.
-    static func installVerifiedLocalEvidence(_ candidate: Data, at privateURL: URL) throws {
+    private static func installVerifiedLocalEvidence(_ candidate: Data, at privateURL: URL) throws {
         let url = bindingURL(for: privateURL)
         let current = try JSONDecoder().decode(Binding.self, from: Data(contentsOf: url))
         let verified = try JSONDecoder().decode(Binding.self, from: candidate)
@@ -486,24 +480,6 @@ struct CloudStoreActivity: Equatable, Sendable {
         var consecutiveFailures: Int = 0
         var lastSuccessfulCompletion: Date? = nil
 
-        func follows(_ previous: Self?) -> Bool {
-            guard let previous else { return true }
-            return startDate > previous.startDate ||
-                (startDate == previous.startDate && previous.endDate == nil && endDate != nil)
-        }
-
-        func retainingDiagnostics(from previous: Self?) -> Self {
-            var result = self
-            result.lastSuccessfulCompletion = previous?.lastSuccessfulCompletion
-            result.consecutiveFailures = previous?.consecutiveFailures ?? 0
-            if state == .complete {
-                result.consecutiveFailures = 0
-                result.lastSuccessfulCompletion = endDate
-            } else if state == .failed || state == .accountUnavailable {
-                result.consecutiveFailures += 1
-            }
-            return result
-        }
     }
 
     var setup: Outcome?
@@ -518,242 +494,12 @@ struct CloudStorageActivity: Equatable, Sendable {
     let owned: CloudStoreActivity?
     let shared: CloudStoreActivity?
     var accountVerificationDeferred = false
-    var requiresOwnedStoreFallback = false
     var olderCloudFormatPresent = false
 }
 
 struct StorageActivitySnapshot: Equatable, Sendable {
     let lastLocalSave: Date?
     let cloud: CloudStorageActivity?
-}
-
-/// Tracks store-qualified setup/import/export outcomes for this container lifetime.
-private final class HerdImportResults: Sendable {
-    private typealias Outcome = CloudStoreActivity.Outcome
-
-    private struct State {
-        var imports: [String: Outcome] = [:]
-        var setup: [String: Outcome] = [:]
-        var exports: [String: Outcome] = [:]
-        var accountChanged = false
-        var accountCheckPending = false
-        var accountCheckRunning = false
-        var accountCheckAllowsLocalAccess = false
-        var accountVerificationDeferred = false
-        var accountCheckGeneration: UInt64 = 0
-        var accountMonitoringEnabled = false
-        var accountMonitoringStopped = false
-        var authenticationOutcomes: [String: Outcome] = [:]
-    }
-
-    private let state = Mutex(State())
-
-    func record(_ event: NSPersistentCloudKitContainer.Event) -> Bool {
-        let outcome: HerdImportState
-        if event.endDate == nil {
-            outcome = .waiting
-        } else if event.succeeded {
-            outcome = .complete
-        } else {
-            outcome = event.error.map { Self.isAuthenticationFailure($0 as NSError) } == true
-                ? .accountUnavailable : .failed
-        }
-        let issue = outcome == .failed
-            ? event.error.flatMap { Self.activityIssue(for: $0 as NSError) }
-            : nil
-        let value = Outcome(
-            startDate: event.startDate, endDate: event.endDate, state: outcome, issue: issue
-        )
-        let storeID = event.storeIdentifier
-        return state.withLock { state in
-            // Export progress is independent of import readiness, but an
-            // explicit authentication failure is evidence of lost access.
-            if event.type == .export {
-                guard value.follows(state.exports[storeID]) else { return false }
-                state.exports[storeID] = value.retainingDiagnostics(from: state.exports[storeID])
-            } else if event.type == .setup {
-                guard value.follows(state.setup[storeID]) else {
-                    return false
-                }
-                state.setup[storeID] = value.retainingDiagnostics(from: state.setup[storeID])
-                if outcome != .complete {
-                    state.imports.removeValue(forKey: storeID)
-                }
-            } else if event.type == .import {
-                guard value.follows(state.imports[storeID]) else { return false }
-                state.imports[storeID] = value.retainingDiagnostics(from: state.imports[storeID])
-            } else {
-                return false
-            }
-            // Only newer completed authentication evidence may replace a
-            // known denial; pending and transient network failures do not.
-            if (outcome == .accountUnavailable || outcome == .complete),
-               value.follows(state.authenticationOutcomes[storeID]) {
-                state.authenticationOutcomes[storeID] = value
-            }
-            return true
-        }
-    }
-
-    /// An account-wide authentication failure can arrive wrapped by Core Data.
-    /// Follow only the causal error chain; per-record partial errors do not
-    /// establish loss of account access.
-    private static func isAuthenticationFailure(_ error: NSError, depth: Int = 0) -> Bool {
-        guard depth < 8 else { return false }
-        if error.domain == CKError.errorDomain {
-            if error.code == CKError.Code.notAuthenticated.rawValue { return true }
-            if error.code == CKError.Code.partialFailure.rawValue { return false }
-        }
-        guard let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError else {
-            return false
-        }
-        return isAuthenticationFailure(underlying, depth: depth + 1)
-    }
-
-    /// Core Data and CloudKit may wrap transfer failures. Classify nested
-    /// errors without exposing item IDs, error payloads or participant data.
-    /// A partial failure never implies an account-wide authorization loss.
-    private static func activityIssue(
-        for error: NSError, depth: Int = 0
-    ) -> CloudStoreActivity.Issue? {
-        guard depth < 8 else { return nil }
-        if error.domain == CKError.errorDomain {
-            switch error.code {
-            case CKError.Code.networkUnavailable.rawValue, CKError.Code.networkFailure.rawValue:
-                return .network
-            case CKError.Code.permissionFailure.rawValue, CKError.Code.notAuthenticated.rawValue:
-                return .permission
-            case CKError.Code.quotaExceeded.rawValue:
-                return .storageQuota
-            case CKError.Code.serviceUnavailable.rawValue, CKError.Code.requestRateLimited.rawValue,
-                 CKError.Code.zoneBusy.rawValue, CKError.Code.accountTemporarilyUnavailable.rawValue:
-                return .service
-            default:
-                break
-            }
-        }
-        var nested: [NSError] = []
-        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
-            nested.append(underlying)
-        }
-        if let partial = error.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error] {
-            nested.append(contentsOf: partial.values.map { $0 as NSError })
-        }
-        if let detailed = error.userInfo[NSDetailedErrorsKey] as? [NSError] {
-            nested.append(contentsOf: detailed)
-        }
-        let issues = nested.compactMap { activityIssue(for: $0, depth: depth + 1) }
-        guard let first = issues.first else { return nil }
-        return issues.allSatisfy { $0 == first } ? first : .multiple
-    }
-
-    func activity(for identifiers: [String]) -> [String: CloudStoreActivity] {
-        state.withLock { state in
-            Dictionary(uniqueKeysWithValues: Set(identifiers).map { id in
-                (id, CloudStoreActivity(
-                    setup: state.setup[id],
-                    importing: state.imports[id],
-                    exporting: state.exports[id]
-                ))
-            })
-        }
-    }
-
-    /// A notification alone is not proof of a different account. Keep local
-    /// access only when the original, previously verified device identity matches.
-    func requestAccountCheck(preserveLocalAccess: Bool, onlyIfDeferred: Bool = false) -> UInt64? {
-        state.withLock {
-            guard !$0.accountChanged, !$0.accountMonitoringStopped else { return nil }
-            if onlyIfDeferred {
-                guard $0.accountMonitoringEnabled, !$0.accountCheckRunning,
-                      $0.accountVerificationDeferred || $0.accountCheckPending else { return nil }
-            }
-            let wasBlocked = $0.accountCheckPending && !$0.accountCheckAllowsLocalAccess
-            $0.accountCheckPending = true
-            $0.accountCheckRunning = $0.accountMonitoringEnabled
-            $0.accountCheckAllowsLocalAccess = preserveLocalAccess && !wasBlocked
-            $0.accountCheckGeneration &+= 1
-            return $0.accountMonitoringEnabled ? $0.accountCheckGeneration : nil
-        }
-    }
-
-    var accountVerificationDeferred: Bool {
-        state.withLock { $0.accountVerificationDeferred || $0.accountCheckPending }
-    }
-
-    var accountCheckInProgress: Bool {
-        state.withLock { $0.accountCheckRunning }
-    }
-
-    var accountCheckGeneration: UInt64 {
-        state.withLock { $0.accountCheckGeneration }
-    }
-
-    /// Enable runtime monitoring only after one uninterrupted startup check.
-    /// Notifications during startup invalidate the candidate, but cannot start
-    /// a competing verification or cause a stale result to authorize a store.
-    func finishInitialAccountCheck(generation: UInt64) -> Bool {
-        state.withLock {
-            guard !$0.accountMonitoringStopped, !$0.accountChanged,
-                  $0.accountCheckGeneration == generation else { return false }
-            $0.accountCheckPending = false
-            $0.accountCheckRunning = false
-            $0.accountCheckAllowsLocalAccess = false
-            $0.accountVerificationDeferred = false
-            $0.accountMonitoringEnabled = true
-            return true
-        }
-    }
-
-    func completeAccountCheck(
-        generation: UInt64, outcome: HerdImportState, temporaryFailure: Bool,
-        matchingLocalIdentity: Bool, verifiedEvidence: Data?, privateURL: URL
-    ) -> Bool {
-        state.withLock {
-            guard !$0.accountMonitoringStopped, !$0.accountChanged,
-                  $0.accountCheckGeneration == generation, $0.accountCheckPending else { return false }
-            if outcome == .complete, let verifiedEvidence {
-                do {
-                    try CloudKitStoreAccountBinding.installVerifiedLocalEvidence(verifiedEvidence, at: privateURL)
-                } catch {
-                    ReliabilityLog.persistenceFailure("icloud-local-identity-recording", error: error)
-                }
-            }
-            $0.accountChanged = outcome == .accountChanged
-            $0.accountCheckRunning = false
-            let retainLocalAccess = temporaryFailure && matchingLocalIdentity && $0.accountCheckAllowsLocalAccess
-            $0.accountCheckPending = outcome != .complete && !retainLocalAccess
-            $0.accountCheckAllowsLocalAccess = retainLocalAccess
-            $0.accountVerificationDeferred = retainLocalAccess
-            return true
-        }
-    }
-
-    func stopAccountMonitoring() {
-        state.withLock { $0.accountMonitoringStopped = true }
-    }
-
-    func importState(for identifiers: [String?]) -> HerdImportState {
-        state.withLock { state in
-            if state.accountChanged { return .accountChanged }
-            if state.accountCheckPending && !state.accountCheckAllowsLocalAccess { return .accountUnavailable }
-            if identifiers.compactMap({ $0 }).contains(where: {
-                state.authenticationOutcomes[$0]?.state == .accountUnavailable
-            }) {
-                return .accountUnavailable
-            }
-            let outcomes: [HerdImportState] = identifiers.map { id in
-                guard let id else { return .waiting }
-                let setup = state.setup[id]?.state
-                if let setup, setup != .complete { return setup }
-                return state.imports[id]?.state ?? .waiting
-            }
-            if outcomes.contains(.accountUnavailable) { return .accountUnavailable }
-            if outcomes.contains(.failed) { return .failed }
-            return !outcomes.isEmpty && outcomes.allSatisfy { $0 == .complete }
-                ? .complete : .waiting
-        }
-    }
 }
 
 final class CoreDataPersistentContainer {
@@ -781,37 +527,9 @@ final class CoreDataPersistentContainer {
     }
 
     private let container: NSPersistentContainer
-    private static let departedRootsPreference = "yaHerd.departedSharedRoots.v1"
-
-    private static func departedRoots() -> [String: String] {
-        UserDefaults.standard.dictionary(forKey: departedRootsPreference) as? [String: String] ?? [:]
-    }
-
-    private static let departureLock = Mutex<Void>(())
-
-    private static func rememberDeparture(root: URL, shareIdentity: String) {
-        departureLock.withLock { _ in
-            var roots = departedRoots()
-            roots[root.absoluteString] = shareIdentity
-            UserDefaults.standard.set(roots, forKey: departedRootsPreference)
-        }
-    }
-
-    private static func clearDeparture(for identity: String) {
-        departureLock.withLock { _ in
-            let roots = departedRoots().filter { $0.value != identity }
-            UserDefaults.standard.set(roots, forKey: departedRootsPreference)
-        }
-    }
-
-    static func isDeparted(_ root: URL) -> Bool {
-        departureLock.withLock { _ in departedRoots()[root.absoluteString] != nil }
-    }
     let accessMode: CoreDataStoreAccessMode
     let storeURL: URL?
-    private let cloudKitEventObserver: (any NSObjectProtocol)?
     private let accountObservers: [any NSObjectProtocol]
-    private let importResults: HerdImportResults?
     let replicationAccess: HerdReplicationAccess?
     let historyWakeups: CoreDataHistoryWakeups?
     private let historyObserver: (any NSObjectProtocol)?
@@ -824,7 +542,6 @@ final class CoreDataPersistentContainer {
     func beginRuntimeReload() {
         isRetiring = true
         replicationAccess?.retire()
-        importResults?.stopAccountMonitoring()
         historyWakeups?.finish()
     }
 
@@ -840,51 +557,20 @@ final class CoreDataPersistentContainer {
         }
     }
 
-    var cloudStoreActivity: [String: CloudStoreActivity] {
-        let identifiers = container.persistentStoreCoordinator.persistentStores.compactMap { store -> String? in
-            store.identifier
-        }
-        return importResults?.activity(for: identifiers) ?? [:]
-    }
-
     var cloudStorageActivity: CloudStorageActivity? {
-        if let replicationAccess { return replicationAccess.activity }
-        guard importResults != nil else { return nil }
-        let stores = container.persistentStoreCoordinator.persistentStores
-        let activitiesByID = cloudStoreActivity
-        func activity(for fileName: String) -> CloudStoreActivity? {
-            guard let store = stores.first(where: { $0.url?.lastPathComponent == fileName }) else {
-                return nil
-            }
-            let identifier: String? = store.identifier
-            guard let identifier else { return nil }
-            return activitiesByID[identifier]
-        }
-        let accessState = herdImportState
-        return CloudStorageActivity(
-            accessState: accessState,
-            owned: activity(for: Self.storeFileName),
-            shared: activity(for: Self.sharedStoreFileName),
-            accountVerificationDeferred: importResults?.accountVerificationDeferred == true,
-            requiresOwnedStoreFallback: !isRetiring && accessState.blocksHerdAccess &&
-                (accessState == .accountChanged || importResults?.accountCheckInProgress == false)
-        )
+        replicationAccess?.activity
     }
 
     var herdImportState: HerdImportState {
         if isRetiring { return .accountUnavailable }
-        if let replicationAccess { return replicationAccess.activity.accessState }
-        guard let importResults else { return .localOnly }
-        return importResults.importState(for: container.persistentStoreCoordinator.persistentStores.map(\.identifier))
+        return replicationAccess?.activity.accessState ?? .localOnly
     }
 
     private init(
         container: NSPersistentContainer,
         accessMode: CoreDataStoreAccessMode,
         storeURL: URL?,
-        cloudKitEventObserver: (any NSObjectProtocol)? = nil,
         accountObservers: [any NSObjectProtocol] = [],
-        importResults: HerdImportResults? = nil,
         replicationAccess: HerdReplicationAccess? = nil,
         historyWakeups: CoreDataHistoryWakeups? = nil,
         historyObserver: (any NSObjectProtocol)? = nil
@@ -892,9 +578,7 @@ final class CoreDataPersistentContainer {
         self.container = container
         self.accessMode = accessMode
         self.storeURL = storeURL
-        self.cloudKitEventObserver = cloudKitEventObserver
         self.accountObservers = accountObservers
-        self.importResults = importResults
         self.replicationAccess = replicationAccess
         self.historyWakeups = historyWakeups
         self.historyObserver = historyObserver
@@ -907,16 +591,12 @@ final class CoreDataPersistentContainer {
     private func removeObservers() {
         guard !observersRemoved else { return }
         observersRemoved = true
-        importResults?.stopAccountMonitoring()
         if let historyObserver {
             NotificationCenter.default.removeObserver(historyObserver)
         }
         historyWakeups?.finish()
         for observer in accountObservers {
             NotificationCenter.default.removeObserver(observer)
-        }
-        if let cloudKitEventObserver {
-            NotificationCenter.default.removeObserver(cloudKitEventObserver)
         }
     }
 
@@ -991,414 +671,6 @@ final class CoreDataPersistentContainer {
             )
         }
         return directory.appendingPathComponent(storeFileName)
-    }
-
-    /// Stage 2 store topology. The existing app continues using its local-only
-    /// loader until Herd-qualified reads and every write path can route to the
-    /// correct store. Constructing descriptions must never move or modify data.
-    static func cloudKitStoreDescriptions(
-        privateStoreURL: URL
-    ) -> [NSPersistentStoreDescription] {
-        let privateStore = NSPersistentStoreDescription(url: privateStoreURL)
-        let sharedStore = NSPersistentStoreDescription(
-            url: privateStoreURL.deletingLastPathComponent()
-                .appendingPathComponent(sharedStoreFileName)
-        )
-
-        func configure(
-            _ description: NSPersistentStoreDescription,
-            scope: CKDatabase.Scope
-        ) {
-            description.type = NSSQLiteStoreType
-            description.shouldAddStoreAsynchronously = true
-            description.shouldMigrateStoreAutomatically = false
-            description.shouldInferMappingModelAutomatically = false
-            description.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
-            description.setOption(
-                true as NSNumber,
-                forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey
-            )
-            let options = NSPersistentCloudKitContainerOptions(
-                containerIdentifier: cloudKitContainerIdentifier
-            )
-            options.databaseScope = scope
-            description.cloudKitContainerOptions = options
-        }
-
-        configure(privateStore, scope: .private)
-        configure(sharedStore, scope: .shared)
-        return [privateStore, sharedStore]
-    }
-
-    /// Loads the existing local SQLite store as the private database and a
-    /// separate shared SQLite store. Not used by app startup until all Herd
-    /// reads and writes are store-qualified.
-    static func loadCloudKit(
-        storeURL: URL,
-        mirroringEnabled: Bool,
-        allowLocalAdoption: Bool = false,
-        authorization: CloudMirroringAuthorization? = nil
-    ) async throws -> CoreDataPersistentContainer {
-        let descriptions = cloudKitStoreDescriptions(privateStoreURL: storeURL)
-        if !mirroringEnabled {
-            descriptions.forEach { $0.cloudKitContainerOptions = nil }
-        }
-        return try await loadCloudKit(
-            storeDescriptions: descriptions, allowLocalAdoption: allowLocalAdoption,
-            authorization: authorization
-        )
-    }
-
-    /// The same dual-store loading path can be exercised with mirroring disabled
-    /// in unsigned simulator tests; production descriptions retain CloudKit options.
-    static func loadCloudKit(
-        storeDescriptions: [NSPersistentStoreDescription],
-        allowLocalAdoption: Bool = false,
-        authorization: CloudMirroringAuthorization? = nil
-    ) async throws -> CoreDataPersistentContainer {
-        guard storeDescriptions.count == 2 else {
-            throw CoreDataPersistenceError.storeLoadFailed(
-                url: nil,
-                description: "Both private and shared persistent store descriptions are required."
-            )
-        }
-
-        // Reject an invalid topology before Core Data opens either store.
-        // Loading two descriptions for the same SQLite file could expose an
-        // existing private Herd through the shared CloudKit database.
-        let privateDescription = storeDescriptions[0]
-        let sharedDescription = storeDescriptions[1]
-        guard privateDescription.type == NSSQLiteStoreType,
-              sharedDescription.type == NSSQLiteStoreType,
-              let privateURL = privateDescription.url, privateURL.isFileURL,
-              let sharedURL = sharedDescription.url, sharedURL.isFileURL,
-              privateURL.standardizedFileURL.resolvingSymlinksInPath()
-                != sharedURL.standardizedFileURL.resolvingSymlinksInPath() else {
-            throw CoreDataPersistenceError.storeLoadFailed(
-                url: sharedDescription.url,
-                description: "Private and shared stores require distinct local SQLite files."
-            )
-        }
-
-        // The second store must be the stable shared sibling of the first.
-        // Distinct file URLs alone cannot prevent reversed private/shared
-        // descriptions from exporting an existing Herd to the wrong database.
-        let expectedSharedURL = privateURL.deletingLastPathComponent()
-            .appendingPathComponent(sharedStoreFileName)
-            .standardizedFileURL.resolvingSymlinksInPath()
-        guard sharedURL.standardizedFileURL.resolvingSymlinksInPath()
-            == expectedSharedURL else {
-            throw CoreDataPersistenceError.storeLoadFailed(
-                url: sharedURL,
-                description: "The shared store must use the configured shared SQLite URL."
-            )
-        }
-
-        let privateOptions = privateDescription.cloudKitContainerOptions
-        let sharedOptions = sharedDescription.cloudKitContainerOptions
-        let localOnly = privateOptions == nil && sharedOptions == nil
-        let cloudKitConfigured =
-            privateOptions?.databaseScope == .private
-            && sharedOptions?.databaseScope == .shared
-            && privateOptions?.containerIdentifier == cloudKitContainerIdentifier
-            && sharedOptions?.containerIdentifier == cloudKitContainerIdentifier
-        guard localOnly || cloudKitConfigured else {
-            throw CoreDataPersistenceError.storeLoadFailed(
-                url: sharedURL,
-                description: "Private and shared CloudKit scopes must both match the configured container."
-            )
-        }
-
-        // Different URLs can still point at one physical SQLite file via hard
-        // links. A private store must never also be attached as a shared store.
-        let fileManager = FileManager.default
-        let privateFilePath = privateURL.standardizedFileURL.resolvingSymlinksInPath().path
-        let sharedFilePath = sharedURL.standardizedFileURL.resolvingSymlinksInPath().path
-        if let privateFileNumber = try? fileManager.attributesOfItem(
-            atPath: privateFilePath
-        )[.systemFileNumber] as? NSNumber,
-           let sharedFileNumber = try? fileManager.attributesOfItem(
-            atPath: sharedFilePath
-           )[.systemFileNumber] as? NSNumber,
-           privateFileNumber == sharedFileNumber {
-            throw CoreDataPersistenceError.storeLoadFailed(
-                url: sharedURL,
-                description: "Private and shared stores must be different physical SQLite files."
-            )
-        }
-
-        let model = try loadModel()
-        let container = NSPersistentCloudKitContainer(
-            name: modelName,
-            managedObjectModel: model
-        )
-        container.persistentStoreDescriptions = storeDescriptions
-
-        // Subscribe before store loading so the first setup/import events are
-        // captured even when the initial import completes before the chooser opens.
-        let importResults = cloudKitConfigured ? HerdImportResults() : nil
-        let historyWakeups = cloudKitConfigured ? CoreDataHistoryWakeups() : nil
-        // Notifications are scoped to this exact coordinator. They are wakeups,
-        // never checkpoint boundaries: each drain checks both store identities.
-        let historyObserver = historyWakeups.map { wakeups in
-            NotificationCenter.default.addObserver(
-                forName: remoteStoreChangeNotification,
-                object: container.persistentStoreCoordinator,
-                queue: nil
-            ) { _ in
-                wakeups.requestProcessing()
-            }
-        }
-        let eventObserver = importResults.map { results in
-            NotificationCenter.default.addObserver(
-                forName: NSPersistentCloudKitContainer.eventChangedNotification,
-                object: container, queue: nil
-            ) { notification in
-                guard let event = notification.userInfo?[
-                    NSPersistentCloudKitContainer.eventNotificationUserInfoKey
-                ] as? NSPersistentCloudKitContainer.Event else { return }
-                // Log native events in both environments, including an
-                // earlier completion arriving after a newer start.
-                CloudKitTransferLog.record(event)
-                let previousAccess = results.importState(for: [event.storeIdentifier])
-                if results.record(event) {
-                    let currentAccess = results.importState(for: [event.storeIdentifier])
-                    NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil)
-                    // Readiness changes (including authorization loss) need
-                    // immediate directory invalidation. Other setup/import
-                    // completions use the coalesced history consumer instead
-                    // of causing another synchronous inventory fetch.
-                    if previousAccess != currentAccess {
-                        NotificationCenter.default.post(name: CoreDataPersistentContainer.herdImportStateChanged, object: nil)
-                    }
-                    // Even a failed import may have committed transactions.
-                    // Ordinary exports do not request a history drain.
-                    if event.type != .export, event.endDate != nil {
-                        historyWakeups?.requestProcessing()
-                    }
-                }
-            }
-        }
-        // Subscribe before checking identity or attaching either store.
-        // Status notifications temporarily gate access; only a verified
-        // different account requires coordinated runtime retirement.
-        let accountObservers = importResults.map {
-            observeAccountChanges(privateURL: privateURL, results: $0, historyWakeups: historyWakeups)
-        } ?? []
-        var storesLoaded = false
-        defer {
-            if !storesLoaded {
-                importResults?.stopAccountMonitoring()
-                if let eventObserver { NotificationCenter.default.removeObserver(eventObserver) }
-                for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
-                if let historyObserver { NotificationCenter.default.removeObserver(historyObserver) }
-                historyWakeups?.finish()
-            }
-        }
-
-        do {
-            if let importResults {
-                try await verifyAccountBeforeAttachment(
-                    privateURL: privateURL, sharedURL: sharedURL, results: importResults,
-                    allowLocalAdoption: allowLocalAdoption,
-                    authorization: authorization
-                )
-            }
-            try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<Void, Error>) in
-                let progress = Mutex(StoreLoadProgress(
-                    continuation: continuation,
-                    remaining: storeDescriptions.count
-                ))
-
-                // Core Data calls this once for each store description. Do not
-                // report success after only the private store has finished loading.
-                container.loadPersistentStores { description, error in
-                    progress.withLock { state in
-                        if let error, state.firstFailure == nil {
-                            state.firstFailure = .storeLoadFailed(
-                                url: description.url,
-                                description: error.localizedDescription
-                            )
-                        }
-                        state.remaining -= 1
-                        guard state.remaining == 0 else { return }
-                        if let failure = state.firstFailure {
-                            state.continuation.resume(throwing: failure)
-                        } else {
-                            state.continuation.resume()
-                        }
-                    }
-                }
-            }
-            // A confirmed different identity during attachment is handled
-            // before the store is made available to any application context.
-            if importResults?.importState(for: []) == .accountChanged {
-                throw CloudKitStoreAccessError.differentAccount
-            }
-        } catch {
-            // All load callbacks have finished. A partially opened topology
-            // must be detached before another coordinator opens its files.
-            do {
-                try detachStores(from: container)
-            } catch {
-                ReliabilityLog.persistenceSaveFailure("partial-store-detach", error: error)
-                throw CloudKitStoreAccessError.storeRetirementFailed
-            }
-            throw error
-        }
-
-        storesLoaded = true
-        if cloudKitConfigured {
-            ReliabilityLog.persistenceEvent(
-                "icloud-mirroring-active",
-                detail: "private-and-shared-stores; watch icloud_transfer events"
-            )
-        }
-        return CoreDataPersistentContainer(
-            container: container,
-            accessMode: .readWrite,
-            storeURL: storeDescriptions[0].url,
-            cloudKitEventObserver: eventObserver,
-            accountObservers: accountObservers,
-            importResults: importResults,
-            historyWakeups: historyWakeups,
-            historyObserver: historyObserver
-        )
-    }
-
-    private static func verifyAccountBeforeAttachment(
-        privateURL: URL, sharedURL: URL, results: HerdImportResults,
-        allowLocalAdoption: Bool, authorization: CloudMirroringAuthorization?
-    ) async throws {
-        // A notification can arrive during the account lookup. Keep startup
-        // verification serial until a result covers the latest notification.
-        // Retry superseded successful or temporary results, not authentication denials.
-        let requiresExistingBinding = authorization?.requiresExistingBinding == true
-        if let authorization {
-            guard authorization.privateStoreURL == privateURL.standardizedFileURL.resolvingSymlinksInPath(),
-                  authorization.allowLocalAdoption == (allowLocalAdoption && !requiresExistingBinding) else {
-                throw CloudKitStoreAccessError.adoptionRequired
-            }
-        }
-        for attempt in 0..<3 {
-            try Task.checkCancellation()
-            let generation = results.accountCheckGeneration
-            // A cached device token is only local evidence. It must not
-            // authorize attaching a native mirroring delegate. The app opens
-            // owned data independently and reaches this path to start sync.
-            do {
-                _ = try await CloudKitStoreAccountBinding.verifyAndBind(
-                    privateURL: privateURL, sharedURL: sharedURL,
-                    allowLocalAdoption: attempt == 0 && allowLocalAdoption && !requiresExistingBinding,
-                    requiresExistingBinding: requiresExistingBinding,
-                    expectedAccountDigest: authorization?.accountDigest
-                )
-            } catch CloudKitStoreAccessError.accountTemporarilyUnavailable
-                where results.accountCheckGeneration != generation {
-                // A new status arrived during the failed lookup. Recheck
-                // the current account rather than losing its recovery event.
-                continue
-            }
-            if results.finishInitialAccountCheck(generation: generation) {
-                ReliabilityLog.persistenceEvent("icloud-account-verified")
-                return
-            }
-            ReliabilityLog.persistenceEvent("icloud-account-startup-recheck", detail: "account notification superseded verification")
-        }
-        ReliabilityLog.persistenceEvent("icloud-account-verification-unavailable", detail: "account status did not stabilize during startup")
-        throw CloudKitStoreAccessError.accountUnavailable
-    }
-
-    private static func publishAccountStatus(historyWakeups: CoreDataHistoryWakeups?) {
-        NotificationCenter.default.post(name: herdImportStateChanged, object: nil)
-        NotificationCenter.default.post(name: storageActivityChanged, object: nil)
-        historyWakeups?.requestProcessing()
-    }
-
-    /// Recheck the same bound account using current CloudKit identity, without
-    /// offline fallback or any new binding. Stale completions cannot reopen
-    /// access after a later notification or runtime retirement.
-    private static func verifyAccountChange(
-        privateURL: URL, results: HerdImportResults, generation: UInt64,
-        historyWakeups: CoreDataHistoryWakeups?
-    ) async {
-        let outcome: HerdImportState
-        var temporaryFailure = false
-        var verifiedEvidence: Data?
-        do {
-            verifiedEvidence = try await CloudKitStoreAccountBinding.verifyAndBind(
-                privateURL: privateURL,
-                sharedURL: privateURL.deletingLastPathComponent().appendingPathComponent(sharedStoreFileName),
-                allowLocalAdoption: false, requiresExistingBinding: true, updateLocalIdentity: false
-            )
-            outcome = .complete
-        } catch CloudKitStoreAccessError.differentAccount {
-            outcome = .accountChanged
-        } catch CloudKitStoreAccessError.accountTemporarilyUnavailable {
-            outcome = .accountUnavailable
-            temporaryFailure = true
-        } catch {
-            outcome = .accountUnavailable
-        }
-        guard results.completeAccountCheck(
-            generation: generation, outcome: outcome, temporaryFailure: temporaryFailure,
-            matchingLocalIdentity: CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL),
-            verifiedEvidence: verifiedEvidence, privateURL: privateURL
-        ) else { return }
-        switch outcome {
-        case .complete:
-            ReliabilityLog.persistenceEvent("icloud-account-reverified")
-        case .accountChanged:
-            ReliabilityLog.persistenceEvent("icloud-account-changed")
-        default:
-            ReliabilityLog.persistenceEvent("icloud-account-verification-unavailable")
-        }
-        // Never remove stores from a notification callback. If identity really
-        // changed, the application runtime retires the stack through its
-        // context/native-operation drain before detaching anything.
-        publishAccountStatus(historyWakeups: historyWakeups)
-    }
-
-    private static func scheduleAccountCheck(
-        privateURL: URL, results: HerdImportResults, historyWakeups: CoreDataHistoryWakeups?,
-        onlyIfDeferred: Bool = false
-    ) {
-        guard let generation = results.requestAccountCheck(
-            preserveLocalAccess: CloudKitStoreAccountBinding.matchesPreviouslyVerifiedLocalIdentity(at: privateURL),
-            onlyIfDeferred: onlyIfDeferred
-        ) else { return }
-        ReliabilityLog.persistenceEvent("icloud-account-verification-started")
-        Task { @concurrent in
-            publishAccountStatus(historyWakeups: historyWakeups)
-            await verifyAccountChange(privateURL: privateURL, results: results,
-                                      generation: generation, historyWakeups: historyWakeups)
-        }
-    }
-
-    /// Called after the UI is available, and on foreground return. Account
-    /// notifications also recheck, including while temporarily unavailable.
-    func reverifyDeferredAccount() {
-        guard !isRetiring, let storeURL,
-              let results = importResults else { return }
-        Self.scheduleAccountCheck(privateURL: storeURL, results: results,
-                                  historyWakeups: historyWakeups, onlyIfDeferred: true)
-    }
-
-    private static func observeAccountChanges(
-        privateURL: URL, results: HerdImportResults,
-        historyWakeups: CoreDataHistoryWakeups? = nil
-    ) -> [any NSObjectProtocol] {
-        let recheck: @Sendable (Notification) -> Void = { _ in
-            scheduleAccountCheck(privateURL: privateURL, results: results, historyWakeups: historyWakeups)
-        }
-        let accountObserver = NotificationCenter.default.addObserver(
-            forName: accountStatusChangedNotification, object: nil, queue: nil, using: recheck
-        )
-        let identityObserver = NotificationCenter.default.addObserver(
-            forName: .NSUbiquityIdentityDidChange, object: nil, queue: nil, using: recheck
-        )
-        return [accountObserver, identityObserver]
     }
 
     private static func detachStores(from container: NSPersistentContainer) throws {
@@ -1605,8 +877,7 @@ final class CoreDataPersistentContainer {
 
     func replicationStoreIdentity(shared: Bool) throws -> String {
         let stores = container.persistentStoreCoordinator.persistentStores
-        guard !isRetiring, accessMode == .readWrite, importResults == nil,
-              !(container is NSPersistentCloudKitContainer) else { throw HerdTransferError.unavailable }
+        guard !isRetiring, accessMode == .readWrite else { throw HerdTransferError.unavailable }
         if let replicationAccess {
             let id = shared ? replicationAccess.sharedStoreID : replicationAccess.ownedStoreID
             guard stores.contains(where: { $0.identifier == id && $0.type == NSSQLiteStoreType }) else {
@@ -1635,42 +906,6 @@ final class CoreDataPersistentContainer {
         return context
     }
 
-    /// Sharing uses the actual configured private store, not the filename or
-    /// a UUID-only lookup. A joined share must never be recreated as owned.
-    private func ownedSharingContainer(for rootID: NSManagedObjectID) throws -> NSPersistentCloudKitContainer {
-        guard accessMode == .readWrite else {
-            throw CoreDataHerdSharingError.readOnly
-        }
-        guard importResults != nil,
-              let mirrored = container as? NSPersistentCloudKitContainer else {
-            throw CoreDataHerdSharingError.notConfigured
-        }
-        guard !herdImportState.blocksHerdAccess else {
-            throw HerdRepositoryError.accountUnavailable
-        }
-        guard let privateURL = storeURL else {
-            throw CoreDataHerdSharingError.notOwned
-        }
-        try Self.validateOwnedShareRoot(rootID, privateURL: privateURL, in: mirrored)
-        return mirrored
-    }
-
-    private static func validateOwnedShareRoot(
-        _ rootID: NSManagedObjectID,
-        privateURL: URL,
-        in mirrored: NSPersistentCloudKitContainer
-    ) throws {
-        guard let store = rootID.persistentStore,
-              !rootID.isTemporaryID,
-              store.url == privateURL,
-              mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store }),
-              mirrored.persistentStoreDescriptions.contains(where: {
-                  $0.url == privateURL && $0.cloudKitContainerOptions?.databaseScope == .private
-              }) else {
-            throw CoreDataHerdSharingError.notOwned
-        }
-    }
-
     /// Verify owned and joined roots using the same store-qualified graph.
     /// Never move, purge, or recreate objects in response to incomplete imports.
     func verifyHerdMembership(rootID: NSManagedObjectID, objectIDs: [NSManagedObjectID]) throws -> HerdGraphVerification {
@@ -1685,441 +920,7 @@ final class CoreDataPersistentContainer {
             }
             return .unavailable
         }
-        guard let mirrored = container as? NSPersistentCloudKitContainer,
-              importResults != nil, !herdImportState.blocksHerdAccess else {
-            return .unavailable
-        }
-        guard let store = rootID.persistentStore,
-              mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store }),
-              let description = mirrored.persistentStoreDescriptions.first(where: { $0.url == store.url }),
-              let options = description.cloudKitContainerOptions,
-              options.containerIdentifier == Self.cloudKitContainerIdentifier,
-              options.databaseScope == .private || options.databaseScope == .shared,
-              objectIDs.contains(rootID),
-              objectIDs.allSatisfy({ !$0.isTemporaryID && $0.persistentStore === store }) else {
-            return .inconsistent
-        }
-        let shares = try mirrored.fetchShares(matching: objectIDs)
-        guard let share = shares[rootID] else {
-            if !shares.isEmpty { return .inconsistent }
-            return options.databaseScope == .private ? .complete : .waitingForMembership(objectIDs.count)
-        }
-        guard let participant = share.currentUserParticipant,
-              participant.acceptanceStatus == .accepted,
-              (options.databaseScope == .private
-                ? participant.role == .owner
-                : participant.role == .privateUser && share.publicPermission == .none) else {
-            return .unavailable
-        }
-        guard shares.values.allSatisfy({ $0.recordID == share.recordID }) else {
-            return .inconsistent
-        }
-        let records = mirrored.recordIDs(for: objectIDs)
-        let missing = objectIDs.filter {
-            shares[$0] == nil || records[$0]?.zoneID != share.recordID.zoneID
-        }.count
-        return missing == 0 ? .complete : .waitingForMembership(missing)
-    }
-
-    /// Only permanent object IDs cross the context/mutex boundary.
-    func inspectOwnedShare(rootID: NSManagedObjectID, objectIDs: [NSManagedObjectID]) throws -> HerdShareDiscovery {
-        let mirrored = try ownedSharingContainer(for: rootID)
-        return try Self.inspectShare(rootID: rootID, ids: objectIDs, in: mirrored).discovery
-    }
-
-    private static func inspectShare(
-        rootID: NSManagedObjectID,
-        ids: [NSManagedObjectID],
-        in mirrored: NSPersistentCloudKitContainer
-    ) throws -> (discovery: HerdShareDiscovery, share: CKShare?) {
-        let shares = try mirrored.fetchShares(matching: ids)
-        let rootShare = shares[rootID]
-        // Refuse to adopt a child from any other share, including a share
-        // for which the root has no locally known association.
-        guard shares.values.allSatisfy({ $0.recordID == rootShare?.recordID }) else {
-            throw CoreDataHerdSharingError.conflictingMembership
-        }
-        guard let rootShare else {
-            return (.unshared, nil)
-        }
-        guard rootShare.currentUserParticipant?.role == .owner,
-              rootShare.currentUserParticipant?.acceptanceStatus == .accepted else {
-            throw CoreDataHerdSharingError.notOwned
-        }
-        // A cache association alone is not proof of zone placement. Inspect
-        // each locally known CloudKit record ID, including recently added
-        // descendants. Missing/still-moving records remain incomplete.
-        let recordIDs = mirrored.recordIDs(for: ids)
-        let missing = ids.filter {
-            shares[$0] == nil || recordIDs[$0]?.zoneID != rootShare.recordID.zoneID
-        }.count
-        return (.existing(membership: missing == 0 ? .complete : .incomplete(missingCount: missing)), rootShare)
-    }
-
-    /// Native sharing migrates the connected graph to one share zone. New
-    /// children maintain a direct Herd relationship and Core Data assigns
-    /// their zone through its mirroring delegate. Reinspect membership when
-    /// preparing a share again; never create a second share for that root.
-    func prepareOwnedShare(
-        herdID: UUID,
-        rootIdentity: URL,
-        completion: @escaping @Sendable (Result<Void, Error>) -> Void
-    ) throws {
-        guard importResults?.accountVerificationDeferred != true else {
-            throw CoreDataHerdSharingError.sharingNetworkUnavailable
-        }
-        // Create and use the context inside the persistence boundary. No
-        // queue-confined managed objects are imported into the mutex region.
-        guard !isRetiring, !herdImportState.blocksHerdAccess else {
-            throw HerdRepositoryError.accountUnavailable
-        }
-        guard let importResults,
-              let mirrored = container as? NSPersistentCloudKitContainer else {
-            throw CoreDataHerdSharingError.notConfigured
-        }
-        guard accessMode == .readWrite else {
-            throw CoreDataHerdSharingError.readOnly
-        }
-        guard let privateURL = storeURL else {
-            throw CoreDataHerdSharingError.notOwned
-        }
-        let context = mirrored.newBackgroundContext()
-        try context.performAndWait {
-            context.userInfo[CoreDataLookup.expectedHerdRootKey] = rootIdentity
-            let lookup = CoreDataLookup()
-            guard let root = try lookup.herd(id: herdID, in: context) else {
-                throw HerdRepositoryError.missingHerd
-            }
-            _ = try root.toSummary()
-            try Self.validateOwnedShareRoot(root.objectID, privateURL: privateURL, in: mirrored)
-            guard !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess else {
-                throw HerdRepositoryError.accountUnavailable
-            }
-            let objects = try lookup.objectsForSharing(root: root, in: context)
-            let existing = try Self.inspectShare(rootID: root.objectID, ids: objects.map(\.objectID), in: mirrored)
-            if case .existing = existing.discovery {
-                // An incomplete cache can reflect unsent children. Do not force
-                // a zone move or recreate a share while mirroring catches up.
-                completion(.success(()))
-                return
-            }
-            // A missing cached share during initial or failed import is not
-            // enough evidence that the Herd has never been shared on another
-            // device. Do not create until the private-store import has completed.
-            guard let store = root.objectID.persistentStore else {
-                throw CoreDataHerdSharingError.notOwned
-            }
-            let identifier: String? = store.identifier
-            guard let identifier,
-                  let activity = importResults.activity(for: [identifier])[identifier],
-                  activity.setup?.state == .complete,
-                  activity.importing?.state == .complete else {
-                throw CoreDataHerdSharingError.awaitingPrivateImport
-            }
-            guard !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess else {
-                throw HerdRepositoryError.accountUnavailable
-            }
-            guard !importResults.accountVerificationDeferred else {
-                throw CoreDataHerdSharingError.sharingNetworkUnavailable
-            }
-            let expectedIDs = Set(objects.map(\.objectID))
-            // A nil share creates a zone without invited participants.
-            // The presentation adapter requires invitation-only permission before opening it.
-            mirrored.share(objects, to: nil) { ids, share, _, error in
-                if let error {
-                    let failure = error as NSError
-                    ReliabilityLog.persistence.error(
-                        "operation=herd-share-create domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-                    )
-                    completion(.failure(CoreDataHerdSharingError.operationFailed))
-                } else if let ids, share != nil, expectedIDs.isSubset(of: ids) {
-                    completion(.success(()))
-                } else {
-                    // Do not purge or create again: a share may already exist.
-                    completion(.failure(CoreDataHerdSharingError.incompleteMembership))
-                }
-            }
-        }
-    }
-
-    /// Accept only into the loaded, configured shared database. The native
-    /// operation, not a locally constructed Herd, establishes membership.
-    func acceptHerdInvitation(
-        _ invitation: HerdInvitation,
-        completion: @escaping @Sendable (Result<Void, HerdInvitationError>) -> Void
-    ) throws {
-        guard accessMode == .readWrite, importResults != nil,
-              let mirrored = container as? NSPersistentCloudKitContainer,
-              let privateURL = storeURL else { throw HerdInvitationError.unavailable }
-        guard !herdImportState.blocksHerdAccess,
-              importResults?.accountVerificationDeferred != true else { throw HerdInvitationError.accountUnavailable }
-        let sharedURL = privateURL.deletingLastPathComponent().appendingPathComponent(Self.sharedStoreFileName)
-        guard let description = mirrored.persistentStoreDescriptions.first(where: {
-            $0.url == sharedURL && $0.cloudKitContainerOptions?.databaseScope == .shared &&
-            $0.cloudKitContainerOptions?.containerIdentifier == Self.cloudKitContainerIdentifier
-        }), let url = description.url,
-        let store = mirrored.persistentStoreCoordinator.persistentStores.first(where: { $0.url == url }) else {
-            throw HerdInvitationError.unavailable
-        }
-        let metadata = invitation.metadata
-        guard metadata.containerIdentifier == Self.cloudKitContainerIdentifier,
-              metadata.share.publicPermission == .none,
-              metadata.participantRole == .privateUser,
-              metadata.participantPermission == .readWrite else { throw HerdInvitationError.invalid }
-        // Repeated deliveries use the same native share identity. A previously
-        // accepted, locally registered share need not be accepted again.
-        let cached = try mirrored.fetchShares(in: store)
-        let wasDeparted = Self.departureLock.withLock { _ in
-            Self.departedRoots().values.contains(invitation.identity)
-        }
-        if !wasDeparted, metadata.participantStatus == .accepted,
-           cached.contains(where: {
-               $0.recordID == metadata.share.recordID &&
-               $0.publicPermission == .none &&
-               $0.currentUserParticipant?.acceptanceStatus == .accepted &&
-               $0.currentUserParticipant?.role == .privateUser &&
-               $0.currentUserParticipant?.permission == .readWrite
-           }) {
-            completion(.success(()))
-            return
-        }
-        guard metadata.participantStatus != .removed else { throw HerdInvitationError.invalid }
-        mirrored.acceptShareInvitations(from: [metadata], into: store) { accepted, error in
-            if let error {
-                let failure = error as NSError
-                ReliabilityLog.persistence.error(
-                    "operation=herd-invitation-accept domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-                )
-                completion(.failure(HerdInvitationError.classify(error)))
-            } else if accepted?.contains(where: { $0.share.recordID == metadata.share.recordID }) == true {
-                Self.clearDeparture(for: invitation.identity)
-                completion(.success(()))
-            } else {
-                completion(.failure(.failed))
-            }
-        }
-    }
-
-    /// Match only actual shared Herd roots from a successful inventory read.
-    func importedInvitationRoots(
-        identities: Set<String>, roots: [URL]
-    ) throws -> Set<String> {
-        guard let mirrored = container as? NSPersistentCloudKitContainer,
-              importResults != nil, !herdImportState.blocksHerdAccess else {
-            throw HerdInvitationError.accountUnavailable
-        }
-        let coordinator = mirrored.persistentStoreCoordinator
-        let ids = roots.compactMap { coordinator.managedObjectID(forURIRepresentation: $0) }
-        let shares = try mirrored.fetchShares(matching: ids)
-        return Set(shares.compactMap { id, share in
-            guard let store = id.persistentStore,
-                  mirrored.persistentStoreDescriptions.contains(where: {
-                      $0.url == store.url && $0.cloudKitContainerOptions?.databaseScope == .shared
-                  }),
-                  share.publicPermission == .none,
-                  share.currentUserParticipant?.acceptanceStatus == .accepted,
-                  share.currentUserParticipant?.role == .privateUser else { return nil }
-            let identity = HerdInvitation.identity(container: Self.cloudKitContainerIdentifier, record: share.recordID)
-            return identities.contains(identity) ? identity : nil
-        })
-    }
-
-    /// Leaving a joined share removes only the current participant's access
-    /// in the shared database. Never delete the owner's private zone.
-    func leaveJoinedHerd(
-        rootIdentity: URL,
-        completion: @escaping @Sendable (Result<Void, Error>) -> Void
-    ) throws {
-        guard importResults?.accountVerificationDeferred != true else {
-            throw CoreDataHerdSharingError.sharingNetworkUnavailable
-        }
-        guard accessMode == .readWrite, importResults != nil,
-              let mirrored = container as? NSPersistentCloudKitContainer,
-              !herdImportState.blocksHerdAccess,
-              let id = mirrored.persistentStoreCoordinator.managedObjectID(forURIRepresentation: rootIdentity),
-              let store = id.persistentStore,
-              mirrored.persistentStoreDescriptions.contains(where: {
-                  $0.url == store.url &&
-                  $0.cloudKitContainerOptions?.databaseScope == .shared &&
-                  $0.cloudKitContainerOptions?.containerIdentifier == Self.cloudKitContainerIdentifier
-              }),
-              let share = try mirrored.fetchShares(matching: [id])[id],
-              let participant = share.currentUserParticipant,
-              participant.role != .owner,
-              participant.acceptanceStatus == .accepted else {
-            throw HerdInvitationError.invalid
-        }
-        let shareIdentity = HerdInvitation.identity(container: Self.cloudKitContainerIdentifier, record: share.recordID)
-        let database = CKContainer(identifier: Self.cloudKitContainerIdentifier).sharedCloudDatabase
-        database.delete(withRecordID: share.recordID) { _, error in
-            if let error {
-                let failure = error as NSError
-                ReliabilityLog.persistence.error(
-                    "operation=herd-leave domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-                )
-                completion(.failure(HerdInvitationError.classify(error)))
-            } else {
-                // Record the successful departure before any inventory refresh
-                // can expose the cached root, including after a process restart.
-                Self.rememberDeparture(root: rootIdentity, shareIdentity: shareIdentity)
-                completion(.success(()))
-            }
-        }
-    }
-
-    /// Withdraw every guest's access without deleting the owner's share zone.
-    /// Keeping the private zone and its object identities intact is intentional.
-    /// Fetch the current server roster for each operation. Never present an
-    /// anonymous invitation or grant administrator privileges. The owner
-    /// may remove participants without deleting the underlying share zone.
-    func manageOwnedSharing(
-        rootIdentity: URL,
-        action: HerdSharingAction,
-        completion: @escaping @Sendable (Result<HerdSharingRoster, Error>) -> Void
-    ) throws {
-        guard let id = container.persistentStoreCoordinator.managedObjectID(forURIRepresentation: rootIdentity),
-              id.entity.name == CDHerd.coreDataEntityName,
-              let store = id.persistentStore else { throw HerdRepositoryError.missingHerd }
-        let mirrored = try ownedSharingContainer(for: id)
-        guard let importResults else { throw CoreDataHerdSharingError.notConfigured }
-        guard !importResults.accountVerificationDeferred else {
-            throw CoreDataHerdSharingError.sharingNetworkUnavailable
-        }
-        guard let share = try mirrored.fetchShares(matching: [id])[id] else {
-            if case .load = action {
-                // The cached absence of a share is conclusive only after the
-                // private store's initial import. Do not claim an empty roster
-                // while an existing share may still be arriving.
-                guard let identifier = store.identifier,
-                      let activity = importResults.activity(for: [identifier])[identifier],
-                      activity.setup?.state == .complete,
-                      activity.importing?.state == .complete else {
-                    throw CoreDataHerdSharingError.awaitingPrivateImport
-                }
-                completion(.success(.empty))
-                return
-            }
-            throw CoreDataHerdSharingError.incompleteMembership
-        }
-        guard share.currentUserParticipant?.role == .owner,
-              share.currentUserParticipant?.acceptanceStatus == .accepted else {
-            throw CoreDataHerdSharingError.notOwned
-        }
-        let cloud = CKContainer(identifier: Self.cloudKitContainerIdentifier)
-        let database = cloud.privateCloudDatabase
-        let isAuthorized: @Sendable () -> Bool = {
-            !importResults.accountVerificationDeferred &&
-                !importResults.importState(for: mirrored.persistentStoreCoordinator.persistentStores.map(\.identifier)).blocksHerdAccess &&
-                mirrored.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store })
-        }
-        let fail: @Sendable (Error) -> Void = { error in
-            let failure = error as NSError
-            ReliabilityLog.persistence.error(
-                "operation=owner-sharing domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-            )
-            if failure.domain == CKError.errorDomain,
-               let code = CKError.Code(rawValue: failure.code) {
-                switch code {
-                case .notAuthenticated:
-                    completion(.failure(HerdRepositoryError.accountUnavailable))
-                case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited, .zoneBusy:
-                    completion(.failure(CoreDataHerdSharingError.sharingNetworkUnavailable))
-                case .permissionFailure:
-                    completion(.failure(CoreDataHerdSharingError.sharingPermissionDenied))
-                case .serverRecordChanged:
-                    completion(.failure(CoreDataHerdSharingError.sharingConflict))
-                default:
-                    completion(.failure(CoreDataHerdSharingError.operationFailed))
-                }
-            } else {
-                completion(.failure(CoreDataHerdSharingError.operationFailed))
-            }
-        }
-        let fetchAndApply: @Sendable (CKShare.Participant?) -> Void = { recipient in
-            guard isAuthorized() else {
-                completion(.failure(HerdRepositoryError.accountUnavailable))
-                return
-            }
-            database.fetch(withRecordID: share.recordID) { record, error in
-                if let error { fail(error); return }
-                guard isAuthorized(), let current = record as? CKShare,
-                      let owner = current.currentUserParticipant,
-                      owner.role == .owner, owner.acceptanceStatus == .accepted else {
-                    completion(.failure(CoreDataHerdSharingError.notOwned))
-                    return
-                }
-                // A public share needs explicit owner remediation, not an
-                // implicit permission change while reading or inviting.
-                guard current.publicPermission == .none else {
-                    completion(.failure(CoreDataHerdSharingError.publicShareUnsupported))
-                    return
-                }
-                let guests = current.participants.filter { $0.role != .owner && $0.acceptanceStatus != .removed }
-                switch action {
-                case .load:
-                    completion(.success(Self.ownerRoster(current)))
-                    return
-                case .invite:
-                    guard let recipient, !recipient.isEqual(owner),
-                          Self.hasNamedSharingIdentity(recipient) else {
-                        completion(.failure(CoreDataHerdSharingError.invalidRecipient))
-                        return
-                    }
-                    guard !guests.contains(where: Self.hasUnsafeSharingRole) else {
-                        completion(.failure(CoreDataHerdSharingError.unsafeParticipant))
-                        return
-                    }
-                    recipient.role = .privateUser
-                    recipient.permission = .readWrite
-                    // Reinviting the same identity is idempotent.
-                    current.addParticipant(recipient)
-                case .remove(let participantID):
-                    guard let guest = guests.first(where: { $0.participantID == participantID }) else {
-                        completion(.success(Self.ownerRoster(current)))
-                        return
-                    }
-                    current.removeParticipant(guest)
-                case .removeAll:
-                    for guest in guests { current.removeParticipant(guest) }
-                }
-                guard isAuthorized() else {
-                    completion(.failure(HerdRepositoryError.accountUnavailable))
-                    return
-                }
-                // Core Data owns the mirrored share cache and exports updates.
-                // Wait for the export before exposing an invitation URL.
-                mirrored.persistUpdatedShare(current, in: store) { _, error in
-                    if let error { fail(error); return }
-                    guard isAuthorized() else {
-                        completion(.failure(HerdRepositoryError.accountUnavailable))
-                        return
-                    }
-                    database.fetch(withRecordID: current.recordID) { record, error in
-                        if let error { fail(error); return }
-                        guard isAuthorized(), let saved = record as? CKShare,
-                              saved.publicPermission == .none,
-                              saved.currentUserParticipant?.role == .owner,
-                              saved.currentUserParticipant?.acceptanceStatus == .accepted else {
-                            completion(.failure(CoreDataHerdSharingError.notOwned))
-                            return
-                        }
-                        completion(.success(Self.ownerRoster(saved)))
-                    }
-                }
-            }
-        }
-        if case .invite(let email) = action {
-            cloud.fetchShareParticipant(withEmailAddress: email) { participant, error in
-                if let error { fail(error); return }
-                guard let participant else {
-                    completion(.failure(CoreDataHerdSharingError.invalidRecipient))
-                    return
-                }
-                fetchAndApply(participant)
-            }
-        } else {
-            fetchAndApply(nil)
-        }
+        return .unavailable
     }
 
     fileprivate static func hasNamedSharingIdentity(_ participant: CKShare.Participant) -> Bool {
@@ -2175,21 +976,8 @@ final class CoreDataPersistentContainer {
             }
             return store
         }
-        if importResults == nil {
-            guard stores.count == 1, let store = stores.first else {
-                throw CoreDataPersistenceError.unscopedMultiStoreWrite
-            }
-            return store
-        }
-        guard let mirrored = container as? NSPersistentCloudKitContainer,
-              let storeURL,
-              let store = stores.first(where: { $0.url == storeURL }),
-              mirrored.persistentStoreDescriptions.contains(where: {
-                  $0.url == storeURL &&
-                  $0.cloudKitContainerOptions?.databaseScope == .private &&
-                  $0.cloudKitContainerOptions?.containerIdentifier == Self.cloudKitContainerIdentifier
-              }), mirrored.canModifyManagedObjects(in: store) else {
-            throw CoreDataPersistenceError.herdWriteNotAuthorized(.unavailable)
+        guard stores.count == 1, let store = stores.first else {
+            throw CoreDataPersistenceError.unscopedMultiStoreWrite
         }
         return store
     }
@@ -2202,7 +990,7 @@ final class CoreDataPersistentContainer {
         }
         if let replicationAccess {
             let coordinator = container.persistentStoreCoordinator
-            guard let rootIdentity, !Self.isDeparted(rootIdentity),
+            guard let rootIdentity,
                   let rootID = coordinator.managedObjectID(forURIRepresentation: rootIdentity),
                   rootID.entity.name == CDHerd.coreDataEntityName,
                   let store = rootID.persistentStore,
@@ -2211,31 +999,6 @@ final class CoreDataPersistentContainer {
                 throw HerdRepositoryError.missingHerd
             }
             return
-        }
-        guard importResults != nil else { return }
-        let coordinator = container.persistentStoreCoordinator
-        guard let rootIdentity, !Self.isDeparted(rootIdentity),
-              let rootID = coordinator.managedObjectID(forURIRepresentation: rootIdentity),
-              rootID.entity.name == CDHerd.coreDataEntityName,
-              let store = rootID.persistentStore,
-              coordinator.persistentStores.contains(where: { $0 === store }),
-              let options = container.persistentStoreDescriptions.first(where: { $0.url == store.url })?.cloudKitContainerOptions,
-              options.containerIdentifier == Self.cloudKitContainerIdentifier else {
-            throw HerdRepositoryError.missingHerd
-        }
-        switch options.databaseScope {
-        case .private:
-            break
-        case .shared:
-            let access = sharingMetadata(for: [rootID])[rootID]?.access
-            guard access == .readOnly || access == .readWrite else {
-                throw HerdRepositoryError.missingHerd
-            }
-        default:
-            throw HerdRepositoryError.missingHerd
-        }
-        guard !herdImportState.blocksHerdAccess else {
-            throw HerdRepositoryError.accountUnavailable
         }
     }
 
@@ -2248,7 +1011,6 @@ final class CoreDataPersistentContainer {
               container.persistentStoreCoordinator.persistentStores.contains(where: { $0 === store }) else {
             return .denied()
         }
-        if Self.isDeparted(rootID.uriRepresentation()) { return .denied(.revoked) }
         if let replicationAccess {
             if store.identifier == replicationAccess.ownedStoreID {
                 return HerdAuthorization(role: .owner, canInsert: true, canUpdate: true, canDelete: true)
@@ -2261,61 +1023,8 @@ final class CoreDataPersistentContainer {
             let writable = access == .readWrite
             return HerdAuthorization(role: .participant, canInsert: writable, canUpdate: writable, canDelete: writable)
         }
-        guard let mirrored = container as? NSPersistentCloudKitContainer, importResults != nil else {
-            guard container.persistentStoreCoordinator.persistentStores.count == 1 else { return .denied() }
-            return HerdAuthorization(role: .owner, canInsert: true, canUpdate: true, canDelete: true)
-        }
-        guard let description = mirrored.persistentStoreDescriptions.first(where: { $0.url == store.url }),
-              let options = description.cloudKitContainerOptions,
-              options.containerIdentifier == Self.cloudKitContainerIdentifier else { return .denied() }
-        let role: HerdAuthorization.Role
-        switch options.databaseScope {
-        case .private:
-            role = .owner
-        case .shared:
-            guard let share = try? mirrored.fetchShares(matching: [rootID])[rootID],
-                  let participant = share.currentUserParticipant else { return .denied() }
-            if participant.acceptanceStatus == .removed { return .denied(.revoked) }
-            guard share.publicPermission == .none,
-                  participant.acceptanceStatus == .accepted, participant.role == .privateUser else { return .denied() }
-            guard participant.permission == .readWrite else { return .denied() }
-            role = .participant
-            // Both callers verify the child's Herd relationship and store
-            // before entering this adapter. A locally saved child may not yet
-            // have a CloudKit record or share association, including after
-            // relaunch while offline. A failed lookup is not that condition.
-            do {
-                let recordShare = try mirrored.fetchShares(matching: [recordID])[recordID]
-                let recordZone = mirrored.recordIDs(for: [recordID])[recordID]?.zoneID
-                if let recordShare, recordShare.recordID != share.recordID {
-                    return .denied()
-                }
-                if let recordZone, recordZone != share.recordID.zoneID {
-                    return .denied()
-                }
-                if recordShare == nil {
-                    guard recordID != rootID, recordZone == nil else { return .denied() }
-                    // No cloud identity exists yet. Inherit the verified
-                    // root's cached write authorization for this local child.
-                    // Once a cloud identity exists, require its own metadata
-                    // and native capabilities instead of using this fallback.
-                    let canWrite = mirrored.canModifyManagedObjects(in: store) &&
-                        mirrored.canUpdateRecord(forManagedObjectWith: rootID)
-                    return HerdAuthorization(
-                        role: role, canInsert: canWrite, canUpdate: canWrite, canDelete: canWrite
-                    )
-                }
-            } catch {
-                return .denied()
-            }
-        default: return .denied()
-        }
-        return HerdAuthorization(
-            role: role,
-            canInsert: mirrored.canModifyManagedObjects(in: store) && mirrored.canUpdateRecord(forManagedObjectWith: rootID),
-            canUpdate: mirrored.canUpdateRecord(forManagedObjectWith: recordID),
-            canDelete: mirrored.canDeleteRecord(forManagedObjectWith: recordID)
-        )
+        guard container.persistentStoreCoordinator.persistentStores.count == 1 else { return .denied() }
+        return HerdAuthorization(role: .owner, canInsert: true, canUpdate: true, canDelete: true)
     }
 
     /// Read only the shares already imported by this container. This does not
@@ -2333,45 +1042,7 @@ final class CoreDataPersistentContainer {
                 return (id, metadata)
             })
         }
-        guard importResults != nil,
-              let mirrored = container as? NSPersistentCloudKitContainer else {
-            return Dictionary(uniqueKeysWithValues: objectIDs.map { ($0, .notConfigured) })
-        }
-        guard !herdImportState.blocksHerdAccess else {
-            return Dictionary(uniqueKeysWithValues: objectIDs.map { ($0, .unavailable) })
-        }
-
-        // Read each store independently so a failed shared-store metadata
-        // lookup cannot hide successfully loaded owned-share information.
-        let groups = Dictionary(grouping: objectIDs, by: { $0.persistentStore })
-        var metadata: [NSManagedObjectID: HerdSharingMetadata] = [:]
-        for (store, ids) in groups {
-            guard store != nil else {
-                for id in ids { metadata[id] = .unavailable }
-                continue
-            }
-            do {
-                let shares = try mirrored.fetchShares(matching: ids)
-                for id in ids {
-                    if Self.isDeparted(id.uriRepresentation()) {
-                        metadata[id] = .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil)
-                    } else {
-                        metadata[id] = shares[id].map(Self.sharingMetadata(for:)) ?? .noCachedShare
-                    }
-                }
-            } catch {
-                let failure = error as NSError
-                ReliabilityLog.persistence.error(
-                    "operation=share-metadata-read domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
-                )
-                for id in ids {
-                    metadata[id] = Self.isDeparted(id.uriRepresentation())
-                        ? .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil)
-                        : .unavailable
-                }
-            }
-        }
-        return metadata
+        return Dictionary(uniqueKeysWithValues: objectIDs.map { ($0, .notConfigured) })
     }
 
     fileprivate static func sharingMetadata(for share: CKShare) -> HerdSharingMetadata {
@@ -2421,56 +1092,6 @@ final class CoreDataPersistentContainer {
         return model
     }
 }
-
-/// Native transfer observations in development and production. Never log
-/// account identifiers, record contents, invitations, or error payloads.
-enum CloudKitTransferLog {
-    static func operationName(
-        for type: NSPersistentCloudKitContainer.EventType
-    ) -> String {
-        switch type {
-        case .setup: "setup"
-        case .export: "upload"
-        case .import: "download"
-        @unknown default: "unknown"
-        }
-    }
-
-    static func status(endDate: Date?, succeeded: Bool) -> String {
-        guard endDate != nil else { return "started" }
-        return succeeded ? "succeeded" : "failed"
-    }
-
-    static func record(_ event: NSPersistentCloudKitContainer.Event) {
-        let action = operationName(for: event.type)
-        let state = status(endDate: event.endDate, succeeded: event.succeeded)
-        let store = event.storeIdentifier
-        let eventID = event.identifier.uuidString
-        let elapsed = event.endDate.map {
-            String(format: "%.1f", max(0, $0.timeIntervalSince(event.startDate)))
-        } ?? "pending"
-
-        if event.endDate != nil, !event.succeeded {
-            let failure = event.error as NSError?
-            let domain = failure?.domain ?? "unknown"
-            let code = failure?.code ?? 0
-            ReliabilityLog.persistence.error(
-                "icloud_transfer action=\(action, privacy: .public) state=failed duration_seconds=\(elapsed, privacy: .public) store=\(store, privacy: .private) event=\(eventID, privacy: .private) error_domain=\(domain, privacy: .public) error_code=\(code)"
-            )
-            #if DEBUG
-            NSLog("yaHerd iCloud %@ failed (error %@/%ld)", action, domain, code)
-            #endif
-        } else {
-            ReliabilityLog.persistence.notice(
-                "icloud_transfer action=\(action, privacy: .public) state=\(state, privacy: .public) duration_seconds=\(elapsed, privacy: .public) store=\(store, privacy: .private) event=\(eventID, privacy: .private)"
-            )
-            #if DEBUG
-            NSLog("yaHerd iCloud %@ %@", action, state)
-            #endif
-        }
-    }
-}
-
 
 /// An immutable native delivery envelope. Metadata is supplied by UIKit and
 /// is never modified, archived, or logged by the app.

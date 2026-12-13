@@ -17,7 +17,6 @@ final class CoreDataContextFactory: Sendable {
     // apply import transaction. No network request or asynchronous wait
     // occurs while this gate is held.
     private let commitGate = Mutex<Void>(())
-    private let sharePreparationInProgress = Mutex(false)
     private let nativeOperations = Mutex(0)
     private let replicationSession = Mutex<HerdReplicationSession?>(nil)
 
@@ -62,10 +61,6 @@ final class CoreDataContextFactory: Sendable {
 
     func beginRuntimeReload() {
         persistence.withLock { $0.beginRuntimeReload() }
-    }
-
-    func reverifyDeferredAccount() {
-        persistence.withLock { $0.reverifyDeferredAccount() }
     }
 
     @concurrent
@@ -156,8 +151,7 @@ final class CoreDataContextFactory: Sendable {
 
     func verifyHerdGraph(for selection: HerdSelectionSnapshot) async throws -> HerdGraphVerification {
         try validateHerdAccess()
-        guard let id = selection.id, let identity = selection.rootIdentity,
-              !CoreDataPersistentContainer.isDeparted(identity) else { return .unavailable }
+        guard let id = selection.id, let identity = selection.rootIdentity else { return .unavailable }
         try validateSelectedHerdAccess(rootIdentity: identity)
         let context = try makeReadContext(expectedHerdRoot: identity)
         let graph = try await context.perform {
@@ -180,125 +174,38 @@ final class CoreDataContextFactory: Sendable {
     func discoverOwnedShare(for selection: HerdSelectionSnapshot) async throws -> HerdShareDiscovery {
         try beginNativeOperation()
         defer { endNativeOperation() }
-        if let session = session() {
-            guard let root = selection.rootIdentity else { throw HerdRepositoryError.missingHerd }
-            return try await session.discover(root: root)
-        }
-        try validateHerdAccess()
-        guard let id = selection.id, let identity = selection.rootIdentity else {
-            throw HerdRepositoryError.missingHerd
-        }
-        let context = try makeReadContext(expectedHerdRoot: identity)
-        let graph = try await context.perform {
-            let lookup = CoreDataLookup()
-            guard let root = try lookup.herd(id: id, in: context) else {
-                throw HerdRepositoryError.missingHerd
-            }
-            _ = try root.toSummary()
-            let objects = try lookup.objectsForSharing(root: root, in: context)
-            return (root.objectID, objects.map(\.objectID))
-        }
-        let result = try persistence.withLock {
-            try $0.inspectOwnedShare(rootID: graph.0, objectIDs: graph.1)
-        }
-        try validateHerdAccess()
-        return result
+        guard let session = session() else { throw CoreDataHerdSharingError.notConfigured }
+        guard let root = selection.rootIdentity else { throw HerdRepositoryError.missingHerd }
+        return try await session.discover(root: root)
     }
 
     func prepareOwnedShare(for selection: HerdSelectionSnapshot) async throws -> HerdShareDiscovery {
         try beginNativeOperation()
         defer { endNativeOperation() }
         try Task.checkCancellation()
-        if let session = session() {
-            guard let root = selection.rootIdentity else { throw HerdRepositoryError.missingHerd }
-            return try await session.prepare(root: root)
-        }
-        try validateHerdAccess()
-        guard let id = selection.id, let identity = selection.rootIdentity else {
-            throw HerdRepositoryError.missingHerd
-        }
-        // Shared by all callers of this factory, including other scenes.
-        // Do not release the reservation merely because a UI task cancels;
-        // the native sharing operation may still be committing a share.
-        let reserved = sharePreparationInProgress.withLock { active in
-            guard !active else { return false }
-            active = true
-            return true
-        }
-        guard reserved else { throw CoreDataHerdSharingError.inProgress }
-        defer { sharePreparationInProgress.withLock { $0 = false } }
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            do {
-                try persistence.withLock {
-                    try $0.prepareOwnedShare(herdID: id, rootIdentity: identity) { result in
-                        continuation.resume(with: result)
-                    }
-                }
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
-        // Native completion is not proof that every current child belongs to
-        // the same zone; re-read a fresh graph and the persisted share cache.
-        try validateHerdAccess()
-        let discovered = try await discoverOwnedShare(for: selection)
-        guard case .existing = discovered else {
-            throw CoreDataHerdSharingError.incompleteMembership
-        }
-        historyWakeups?.requestProcessing()
-        return discovered
+        guard let session = session() else { throw CoreDataHerdSharingError.notConfigured }
+        guard let root = selection.rootIdentity else { throw HerdRepositoryError.missingHerd }
+        return try await session.prepare(root: root)
     }
 
     func acceptHerdInvitation(_ invitation: HerdInvitation) async throws {
         try beginNativeOperation()
         defer { endNativeOperation() }
-        if let session = session() {
-            try await session.accept(invitation)
-            historyWakeups?.requestProcessing()
-            return
-        }
-        try validateHerdAccess()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            do {
-                try persistence.withLock {
-                    try $0.acceptHerdInvitation(invitation) { result in
-                        continuation.resume(with: result.mapError { $0 as Error })
-                    }
-                }
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
-        try validateHerdAccess()
+        guard let session = session() else { throw HerdInvitationError.unavailable }
+        try await session.accept(invitation)
         historyWakeups?.requestProcessing()
     }
 
     func importedInvitationRoots(identities: Set<String>, roots: [URL]) throws -> Set<String> {
-        if let access = replicationAccess { return access.invitationIdentities(roots: roots).intersection(identities) }
-        return try persistence.withLock {
-            try $0.importedInvitationRoots(identities: identities, roots: roots)
-        }
+        guard let access = replicationAccess else { throw HerdInvitationError.accountUnavailable }
+        return access.invitationIdentities(roots: roots).intersection(identities)
     }
 
     func leaveJoinedHerd(rootIdentity: URL) async throws {
         try beginNativeOperation()
         defer { endNativeOperation() }
-        if let session = session() {
-            try await session.leave(root: rootIdentity)
-            historyWakeups?.requestProcessing()
-            return
-        }
-        try validateHerdAccess()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            do {
-                try persistence.withLock {
-                    try $0.leaveJoinedHerd(rootIdentity: rootIdentity) { result in
-                        continuation.resume(with: result)
-                    }
-                }
-            } catch { continuation.resume(throwing: error) }
-        }
+        guard let session = session() else { throw HerdInvitationError.unavailable }
+        try await session.leave(root: rootIdentity)
         historyWakeups?.requestProcessing()
     }
 
@@ -308,37 +215,10 @@ final class CoreDataContextFactory: Sendable {
         try beginNativeOperation()
         defer { endNativeOperation() }
         try Task.checkCancellation()
-        if let session = session() {
-            let roster = try await session.manage(root: rootIdentity, action: action)
-            historyWakeups?.requestProcessing()
-            return roster
-        }
-        try validateHerdAccess()
-        let reserved = sharePreparationInProgress.withLock { active in
-            guard !active else { return false }
-            active = true
-            return true
-        }
-        guard reserved else { throw CoreDataHerdSharingError.inProgress }
-        defer { sharePreparationInProgress.withLock { $0 = false } }
-        let roster = try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<HerdSharingRoster, Error>) in
-            do {
-                try persistence.withLock {
-                    try $0.manageOwnedSharing(rootIdentity: rootIdentity, action: action) { result in
-                        continuation.resume(with: result)
-                    }
-                }
-            } catch { continuation.resume(throwing: error) }
-        }
+        guard let session = session() else { throw CoreDataHerdSharingError.notConfigured }
+        let roster = try await session.manage(root: rootIdentity, action: action)
         historyWakeups?.requestProcessing()
-        try validateHerdAccess()
-        try Task.checkCancellation()
         return roster
-    }
-
-    var cloudStoreActivity: [String: CloudStoreActivity] {
-        persistence.withLock { $0.cloudStoreActivity }
     }
 
     var storageActivity: StorageActivitySnapshot {
@@ -553,9 +433,6 @@ final class CoreDataContextFactory: Sendable {
     func makeWriteContext(expectedHerdRoot: URL? = nil) throws -> NSManagedObjectContext {
         try validateWritableMode()
         if let expectedHerdRoot { try validateSelectedHerdAccess(rootIdentity: expectedHerdRoot) }
-        if let expectedHerdRoot, CoreDataPersistentContainer.isDeparted(expectedHerdRoot) {
-            throw HerdRepositoryError.missingHerd
-        }
         let context = try persistence.withLock { container in
             guard !container.herdImportState.blocksHerdAccess else {
                 throw HerdRepositoryError.accountUnavailable
