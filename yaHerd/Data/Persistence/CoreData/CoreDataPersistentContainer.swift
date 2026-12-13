@@ -3080,14 +3080,15 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             if live.contains(where: { $0.identity == root }) {
                 let graph = HerdRecordGraph.canonical(herdID: zone.herdID, records: live)
                 guard (try? graph.indexedRecords()) != nil else { continue }
-            } else {
+            } else if !(records.isEmpty && !scope.shared && entry.mayCreate && entry.acknowledged == nil) {
                 // Initial publication is root-last. Only durable evidence of
                 // our own unfinished publication can authorize its resumption.
                 let rootName = HerdTransferValue(identity: root, record: nil).recordName
                 guard !scope.shared, entry.acknowledged == nil,
                       let queued = entry.queuedGraph, queued.herdID == zone.herdID,
-                      entry.pending[rootName]?.expectedChangeTag == nil,
-                      entry.pending[rootName]?.value.record != nil,
+                      let pendingRoot = entry.pending[rootName], pendingRoot.expectedChangeTag == nil,
+                      let queuedRoot = (try? queued.indexedRecords())?[root],
+                      pendingRoot.value.record == queuedRoot,
                       Set(entry.initialPublicationBase.keys).isSubset(of: Set(records.keys)),
                       records.allSatisfy({ name, version in
                           version.value == entry.initialPublicationBase[name] ||
@@ -3098,7 +3099,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             entry.fetched = true
             entry.blocked = false
             entry.refreshRequired = nil
-            entry.mayCreate = false
+            if !records.isEmpty { entry.mayCreate = false }
             entry.failure = nil
             // Keep the acknowledged ancestor, pending writes and publication
             // evidence. The normal reconciliation pass owns their advancement.
@@ -3345,6 +3346,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 }
             case .willFetchRecordZoneChanges(let change):
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
+                    completedRefreshes.remove(zone)
                     try updateZone(zone) { $0.fetched = false }
                 }
             case .didFetchRecordZoneChanges(let change):
