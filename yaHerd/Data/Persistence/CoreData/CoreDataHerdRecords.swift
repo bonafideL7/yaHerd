@@ -172,12 +172,28 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
     /// update/delete races fail explicitly instead of dropping a local edit.
     /// Absence denotes deletion only in these complete, validated graphs.
     static func reconcile(
-        base: Self, local: Self, remote: Self
+        base: Self, local: Self, remote: Self,
+        previouslyQueued: Self? = nil,
+        unacknowledged: Set<HerdRecordIdentity> = []
     ) throws -> Self {
         guard base.herdID == local.herdID, local.herdID == remote.herdID else {
             throw HerdRecordError.invalidGraph
         }
-        let baseRecords = try base.indexedRecords()
+        var baseRecords = try base.indexedRecords()
+        if let previouslyQueued {
+            guard previouslyQueued.herdID == base.herdID else { throw HerdRecordError.invalidGraph }
+            let queuedRecords = try previouslyQueued.indexedRecords()
+            // A confirmed save is a newer ancestor for that record even when
+            // another record in the same outgoing graph is still pending.
+            // Retain the old ancestor for unconfirmed writes. The mixed
+            // ancestor is not a graph to import; validate the inputs and the
+            // final merged graph, not this per-record comparison state.
+            let identities = Set(baseRecords.keys).union(queuedRecords.keys)
+            guard unacknowledged.isSubset(of: identities) else { throw HerdRecordError.invalidGraph }
+            for identity in identities where !unacknowledged.contains(identity) {
+                baseRecords[identity] = queuedRecords[identity]
+            }
+        }
         let localRecords = try local.indexedRecords()
         let remoteRecords = try remote.indexedRecords()
         let identities = Set(baseRecords.keys)
@@ -625,7 +641,11 @@ actor HerdReplicationPass {
                 case (nil, let remote?, nil):
                     desired = remote
                 case (let local?, let remote?, let base?):
-                    desired = try HerdRecordGraph.reconcile(base: base, local: local, remote: remote)
+                    desired = try HerdRecordGraph.reconcile(
+                        base: base, local: local, remote: remote,
+                        previouslyQueued: snapshot.previouslyQueued,
+                        unacknowledged: snapshot.unacknowledged
+                    )
                 case (let local?, let remote?, nil) where local == remote:
                     desired = local
                 default:
