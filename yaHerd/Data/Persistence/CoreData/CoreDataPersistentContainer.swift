@@ -1327,6 +1327,8 @@ private struct HerdTransferState: Codable, Sendable {
 struct HerdTransferSnapshot: Sendable {
     let zone: HerdTransferZone
     let acknowledged: HerdRecordGraph?
+    let previouslyQueued: HerdRecordGraph?
+    let unacknowledged: Set<HerdRecordIdentity>
     let remote: HerdRecordGraph?
     let revision: [String: String]
     let removed: Bool
@@ -1463,9 +1465,11 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private func updateZone(
         _ zone: HerdTransferZone, _ update: (inout HerdTransferZoneState) throws -> Void
     ) throws {
-        var candidate = state
-        var entry = candidate.zones[zone] ?? HerdTransferZoneState()
+        let previous = state.zones[zone]
+        var entry = previous ?? HerdTransferZoneState()
         try update(&entry)
+        guard previous != entry else { return }
+        var candidate = state
         candidate.zones[zone] = entry
         try persist(candidate)
     }
@@ -1568,8 +1572,10 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             graph = candidate
         }
         return HerdTransferSnapshot(
-            zone: zone, acknowledged: entry.acknowledged, remote: graph,
-            revision: entry.remote.mapValues(\.changeTag), removed: entry.removed,
+            zone: zone, acknowledged: entry.acknowledged,
+            previouslyQueued: entry.queuedGraph,
+            unacknowledged: Set(entry.pending.values.map(\.value.identity)),
+            remote: graph, revision: entry.remote.mapValues(\.changeTag), removed: entry.removed,
             fetched: entry.fetched, blocked: entry.blocked, failure: entry.failure
         )
     }
@@ -1726,7 +1732,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             // evidence. The normal reconciliation pass owns their advancement.
             candidate.zones[zone] = entry
         }
-        try persist(candidate)
+        if candidate.zones != state.zones { try persist(candidate) }
     }
 
     private var needsFullRefresh: Bool {
@@ -1774,10 +1780,19 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         }
         // The application ledger is authoritative. Stale serialized work
         // must not recreate zones or send edits excluded by reconciliation.
-        engine.state.remove(pendingDatabaseChanges: engine.state.pendingDatabaseChanges)
-        engine.state.remove(pendingRecordZoneChanges: engine.state.pendingRecordZoneChanges)
-        engine.state.add(pendingDatabaseChanges: zones)
-        engine.state.add(pendingRecordZoneChanges: changes)
+        let previousDatabaseChanges = engine.state.pendingDatabaseChanges
+        let previousRecordChanges = engine.state.pendingRecordZoneChanges
+        if !previousDatabaseChanges.isEmpty {
+            engine.state.remove(pendingDatabaseChanges: previousDatabaseChanges)
+        }
+        if !previousRecordChanges.isEmpty {
+            engine.state.remove(pendingRecordZoneChanges: previousRecordChanges)
+        }
+        // The fetch and reconciliation have already completed. Do not start
+        // a send operation when there is no authorized work to transfer.
+        guard !zones.isEmpty || !changes.isEmpty else { return }
+        if !zones.isEmpty { engine.state.add(pendingDatabaseChanges: zones) }
+        if !changes.isEmpty { engine.state.add(pendingRecordZoneChanges: changes) }
         try await engine.sendChanges()
         try await verifyAccount()
         guard !storageFailure else { throw HerdTransferError.invalidState }
