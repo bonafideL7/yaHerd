@@ -8,6 +8,7 @@ import SwiftUI
 struct RecoveryModeView: View {
   @ObservedObject var controller: RecoveryModeController
   @State private var isExporting = false
+  @State private var confirmLocalBackup = false
 
   var body: some View {
     List {
@@ -27,7 +28,7 @@ struct RecoveryModeView: View {
       }
 
       Section("Storage State") {
-        LabeledContent("Active Store", value: "In-memory recovery store")
+        LabeledContent("Active Store", value: controller.context.hasInMemoryStore ? "In-memory recovery store" : "Not opened")
         LabeledContent("Data Mutations", value: "Disabled")
         LabeledContent(
           "Entered Recovery",
@@ -91,16 +92,28 @@ struct RecoveryModeView: View {
           if controller.isPreparingExport {
             Label("Preparing Recovery Export…", systemImage: "hourglass")
           } else {
-            Label("Export Storage and Diagnostics", systemImage: "square.and.arrow.up")
+            Label("Export Diagnostics", systemImage: "square.and.arrow.up")
           }
         }
         .disabled(controller.isPreparingExport)
 
         Text(
-          "Creates a TAR archive with storage diagnostics and Core Data SQLite files and their WAL, SHM, or rollback-journal sidecars. It does not modify the original files. Keep the archive private."
+          "Exports build and file inventory information only. Database records, journals, account bindings and invitation metadata are not included."
         )
         .font(.caption)
         .foregroundStyle(.secondary)
+
+        if controller.canExportLocalBackup {
+          Button {
+            confirmLocalBackup = true
+          } label: {
+            Label("Export Local Database Backup", systemImage: "externaldrive.badge.plus")
+          }
+          .disabled(controller.isPreparingExport || controller.isCheckingPersistentStore)
+          Text("Includes the original local-only database and its journals. These files contain private records; do not share them as diagnostics.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
 
         if let exportErrorMessage = controller.exportErrorMessage {
           Text(exportErrorMessage)
@@ -140,6 +153,15 @@ struct RecoveryModeView: View {
     }
     .navigationTitle("Storage Recovery")
     .navigationBarTitleDisplayMode(.inline)
+    .confirmationDialog("Export private local records?", isPresented: $confirmLocalBackup, titleVisibility: .visible) {
+      Button("Export Local Database") {
+        controller.prepareExport(includeLocalBackup: true)
+        isExporting = controller.exportDocument != nil
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Only export your own local-only database. Keep the archive in a private location. Shared and account-protected stores cannot be exported.")
+    }
     .fileExporter(
       isPresented: $isExporting,
       document: controller.exportDocument,

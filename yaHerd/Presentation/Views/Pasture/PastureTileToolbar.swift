@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct PastureTileToolbar: View {
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     let isManaging: Bool
     let onToggleManageMode: () -> Void
     let onOpenFieldChecks: () -> Void
@@ -23,7 +23,7 @@ struct PastureTileToolbar: View {
                 Button(action: onToggleManageMode) {
                     Label("Manage Pastures", systemImage: "line.3.horizontal.decrease.circle")
                 }
-                .disabled(!dataAccessMode.allowsDataMutations)
+                .disabled(!herdAuthorization.canMutate)
 
                 Divider()
 

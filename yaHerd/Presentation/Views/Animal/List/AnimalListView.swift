@@ -7,6 +7,7 @@ import SwiftUI
 #Preview {
     AnimalListView()
         .environment(AppNavigationState())
+        .environment(AppCurrentHerdSelection())
         .preferredColorScheme(.dark)
 }
 
@@ -17,7 +18,7 @@ struct AnimalListView: View {
     private var pastureReferenceDataReader: any PastureReferenceDataReader { animalDependencies.pastureReferenceReader }
     private var sampleDataSeeder: (any SampleDataSeeding)? { animalDependencies.sampleDataSeeder }
     private var canOfferSampleData: Bool {
-        viewModel.hasLoaded && viewModel.items.isEmpty
+        herdAuthorization.canInsert && viewModel.hasLoaded && viewModel.items.isEmpty
             && viewModel.pastureOptions.isEmpty
             && eligibleSampleDataRevision == animalDependencies.mutationStream.animalRevision
     }
@@ -25,11 +26,12 @@ struct AnimalListView: View {
     // Include the mutation revision: standalone PastureGroup writes can leave
     // both visible arrays empty while changing the Herd's true eligibility.
     private var sampleDataAvailabilityKey: String {
-        "\(viewModel.hasLoaded):\(viewModel.items.isEmpty):\(viewModel.pastureOptions.isEmpty):\(animalDependencies.mutationStream.animalRevision)"
+        "\(viewModel.hasLoaded):\(viewModel.items.isEmpty):\(viewModel.pastureOptions.isEmpty):\(animalDependencies.mutationStream.animalRevision):\(herdAuthorization.canInsert)"
     }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
     @Environment(ApplicationSettings.self) private var applicationSettings
     @Environment(AppNavigationState.self) private var navigation
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
 
     private let viewModel: AnimalListViewModel
     @State private var isSeedingSampleData = false
@@ -46,6 +48,8 @@ struct AnimalListView: View {
     @State private var selectedAnimalIDs: Set<UUID> = []
     @State private var collapsedSectionIDs: Set<String> = []
     @State private var showingPasturePicker = false
+    @State private var batchMoveOriginHerdID: UUID?
+    @State private var batchMoveOriginRevision: UInt64?
     @State private var inlineEntry = AnimalInlineEntryViewModel()
     @State private var isShowingInlineBirthDatePicker = false
     @State private var activeInlineParentPicker: ParentPickerType?
@@ -302,7 +306,7 @@ struct AnimalListView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomOverlay }
         .overlay(alignment: .bottomTrailing) {
-            if showsListActions && dataAccessMode.allowsDataMutations && !isSeedingSampleData && !batchMode && !inlineEntry.isActive {
+            if showsListActions && herdAuthorization.canInsert && !isSeedingSampleData && !batchMode && !inlineEntry.isActive {
                 AnimalListFloatingAddButton(
                     bottomPadding: floatingAddButtonBottomPadding,
                     action: presentAddAnimal
@@ -343,7 +347,8 @@ struct AnimalListView: View {
         } message: {
             Text(viewModel.errorMessage ?? "")
         }
-        .task {
+        .task(id: herdSelection.selectionRevision) {
+            viewModel.configure(selection: herdSelection)
             refreshDerivedState()
             await viewModel.observe(
                 using: repository,
@@ -352,6 +357,23 @@ struct AnimalListView: View {
                 snapshotReader: animalDependencies.listSnapshotReader
             )
         }
+        .onChange(of: herdAuthorization.authorization) { _, _ in
+            if !herdAuthorization.canUpdate {
+                selectedAnimalIDs.removeAll()
+                batchMode = false
+                showingPasturePicker = false
+            }
+        }
+        .onChange(of: herdSelection.selectionRevision) { _, _ in
+            inlineEntry.cancel()
+            selectedAnimalIDs.removeAll()
+            batchMode = false
+            showingPasturePicker = false
+            batchMoveOriginHerdID = nil
+            batchMoveOriginRevision = nil
+            viewModel.configure(selection: herdSelection)
+            refreshDerivedState()
+        }
         // Query precisely the same whole-Herd emptiness predicate as the writer,
         // only after Animal/pasture loading completes. A filtered empty list
         // or a pastures-only/historical-session Herd cannot offer the seed.
@@ -359,7 +381,7 @@ struct AnimalListView: View {
             eligibleSampleDataRevision = nil
             guard viewModel.hasLoaded, viewModel.items.isEmpty,
                   viewModel.pastureOptions.isEmpty, let sampleDataSeeder,
-                  dataAccessMode.allowsDataMutations else { return }
+                  herdAuthorization.canInsert else { return }
             let revision = animalDependencies.mutationStream.animalRevision
             if (try? sampleDataSeeder.canSeedSampleData()) == true,
                !Task.isCancelled,
@@ -426,7 +448,10 @@ struct AnimalListView: View {
     }
 
     private var herdList: some View {
-        AnimalListContentList(
+        // Capture the identity of the loaded rows when their swipe closures
+        // are created; the live selection may change before invocation.
+        let rowSelection = viewModel.loadedSelectionIdentity
+        return AnimalListContentList(
             groupedAnimals: groupedAnimals,
             shouldUseSections: shouldUseSections,
             batchMode: batchMode,
@@ -459,9 +484,22 @@ struct AnimalListView: View {
             onCommitInlineEntryFocusLoss: commitInlineEntryFromFocusLoss,
             onCancelInlineEntry: cancelInlineEntry,
             onOpenInlineDetails: openInlineDetails,
-            usesHardDelete: applicationSettings.hardDeleteAnimals,
-            onPrimarySwipeAction: performPrimarySwipeAction,
-            onRestoreArchivedRecord: restoreArchivedRecord
+            onPrimarySwipeAction: { animal in
+                guard let rowSelection else { return }
+                performPrimarySwipeAction(
+                    for: animal,
+                    originatingHerdID: rowSelection.herdID,
+                    originatingSelectionRevision: rowSelection.revision
+                )
+            },
+            onRestoreArchivedRecord: { animal in
+                guard let rowSelection else { return }
+                restoreArchivedRecord(
+                    animal,
+                    originatingHerdID: rowSelection.herdID,
+                    originatingSelectionRevision: rowSelection.revision
+                )
+            }
         )
     }
 
@@ -526,7 +564,7 @@ struct AnimalListView: View {
             selectedCount: selectedAnimalIDs.count,
             allVisibleAnimalsSelected: allVisibleAnimalsSelected,
             onToggleSelectAllVisible: toggleSelectAllVisible,
-            onMove: { showingPasturePicker = true }
+            onMove: presentBatchMove
         )
     }
 
@@ -555,13 +593,35 @@ struct AnimalListView: View {
         || showArchivedRecordsValue
     }
 
+    private func presentBatchMove() {
+        guard herdAuthorization.canUpdate,
+              let herdID = herdSelection.currentHerdID,
+              !selectedAnimalIDs.isEmpty else { return }
+        batchMoveOriginHerdID = herdID
+        batchMoveOriginRevision = herdSelection.selectionRevision
+        showingPasturePicker = true
+    }
+
     private func moveSelectedAnimals(toPastureID pastureID: UUID?) {
+        guard herdAuthorization.canUpdate,
+              let originHerdID = batchMoveOriginHerdID,
+              let originRevision = batchMoveOriginRevision,
+              herdSelection.currentHerdID == originHerdID,
+              herdSelection.selectionRevision == originRevision else {
+            showingPasturePicker = false
+            return
+        }
+
         viewModel.move(
             ids: Array(selectedAnimalIDs),
             toPastureID: pastureID,
+            originatingHerdID: originHerdID,
+            originatingSelectionRevision: originRevision,
             using: repository,
             pastureRepository: pastureReferenceDataReader
         )
+        batchMoveOriginHerdID = nil
+        batchMoveOriginRevision = nil
         refreshDerivedState()
         selectedAnimalIDs.removeAll()
         batchMode = false
@@ -569,14 +629,26 @@ struct AnimalListView: View {
 
     private func seedSampleData(large: Bool) {
         guard !isSeedingSampleData, canOfferSampleData,
-              dataAccessMode.allowsDataMutations, let sampleDataSeeder else { return }
+              herdAuthorization.canInsert, let sampleDataSeeder,
+              let originatingHerdID = herdSelection.currentHerdID else { return }
+        let originatingSelectionRevision = herdSelection.selectionRevision
         isSeedingSampleData = true
         Task { @MainActor in
             defer { isSeedingSampleData = false }
+            guard herdSelection.currentHerdID == originatingHerdID,
+                  herdSelection.selectionRevision == originatingSelectionRevision else { return }
             do {
                 let inserted = try await (large
-                    ? sampleDataSeeder.seedLargeSampleDataIfNeeded()
-                    : sampleDataSeeder.seedSampleDataIfNeeded())
+                    ? sampleDataSeeder.seedLargeSampleDataIfNeeded(
+                        for: originatingHerdID,
+                        selectionRevision: originatingSelectionRevision
+                    )
+                    : sampleDataSeeder.seedSampleDataIfNeeded(
+                        for: originatingHerdID,
+                        selectionRevision: originatingSelectionRevision
+                    ))
+                guard herdSelection.currentHerdID == originatingHerdID,
+                  herdSelection.selectionRevision == originatingSelectionRevision else { return }
                 if inserted {
                     eligibleSampleDataRevision = nil
                     reload()
@@ -584,6 +656,8 @@ struct AnimalListView: View {
                     viewModel.errorMessage = "Sample data can only be added to an empty herd."
                 }
             } catch {
+                guard herdSelection.currentHerdID == originatingHerdID,
+                  herdSelection.selectionRevision == originatingSelectionRevision else { return }
                 viewModel.errorMessage = error.localizedDescription
             }
         }
@@ -674,20 +748,20 @@ struct AnimalListView: View {
     }
 
     private func beginNewInlineEntry() {
-        guard dataAccessMode.allowsDataMutations, applicationSettings.inlineAnimalEditingEnabled, !batchMode else { return }
+        guard herdAuthorization.canInsert, applicationSettings.inlineAnimalEditingEnabled, !batchMode else { return }
 
         withAnimation(.snappy) {
-            inlineEntry.beginNew()
+            inlineEntry.beginNew(selection: herdSelection)
         }
     }
 
     private func presentAddAnimal() {
-        guard dataAccessMode.allowsDataMutations, !batchMode else { return }
+        guard herdAuthorization.canInsert, !batchMode else { return }
         navigation.present(.addAnimal)
     }
 
     private func beginInlineEditing(_ animal: AnimalSummary) {
-        guard dataAccessMode.allowsDataMutations, applicationSettings.inlineAnimalEditingEnabled, !batchMode else {
+        guard herdAuthorization.canUpdate, applicationSettings.inlineAnimalEditingEnabled, !batchMode else {
             openInlineDetails(animal.id)
             return
         }
@@ -697,7 +771,12 @@ struct AnimalListView: View {
                 throw AnimalValidationError.animalNotFound
             }
             withAnimation(.snappy) {
-                inlineEntry.beginEditing(animal, detail: detail, tagColorLibrary: tagColorLibrary)
+                inlineEntry.beginEditing(
+                    animal,
+                    detail: detail,
+                    tagColorLibrary: tagColorLibrary,
+                    selection: herdSelection
+                )
             }
         } catch {
             viewModel.errorMessage = UserVisibleErrorMessage.make(error)
@@ -726,12 +805,17 @@ struct AnimalListView: View {
     }
 
     private func commitInlineEntry(startNewEntryAfterCreate: Bool) {
+        guard inlineEntry.isEditing ? herdAuthorization.canUpdate : herdAuthorization.canInsert else {
+            viewModel.errorMessage = "This Herd is read-only. Your unsaved animal entry is still available."
+            return
+        }
         do {
             let didCommit = try inlineEntry.commit(
                 startNewEntryAfterCreate: startNewEntryAfterCreate,
                 colors: tagColorLibrary.colors,
                 defaultTagColorID: tagColorLibrary.defaultColorID,
-                using: repository
+                using: repository,
+                selection: herdSelection
             )
 
             if didCommit {
@@ -753,6 +837,10 @@ struct AnimalListView: View {
     }
 
     private func openAnimalEditor(_ animalID: UUID) {
+        guard herdAuthorization.canUpdate else {
+            openInlineDetails(animalID)
+            return
+        }
         guard finishInlineEntryBeforeNavigation() else { return }
         if let onEditAnimal {
             onEditAnimal(animalID)
@@ -774,18 +862,36 @@ struct AnimalListView: View {
         }
     }
 
-    private func performPrimarySwipeAction(for animal: AnimalSummary) {
+    private func performPrimarySwipeAction(
+        for animal: AnimalSummary,
+        originatingHerdID: UUID,
+        originatingSelectionRevision: UInt64
+    ) {
+        guard herdAuthorization.canUpdate else { return }
         viewModel.performPrimarySwipeAction(
             animalID: animal.id,
-            hardDelete: applicationSettings.hardDeleteAnimals,
+            hardDelete: false,
+            originatingHerdID: originatingHerdID,
+            originatingSelectionRevision: originatingSelectionRevision,
             using: repository,
             pastureRepository: pastureReferenceDataReader
         )
         refreshDerivedState()
     }
 
-    private func restoreArchivedRecord(_ animal: AnimalSummary) {
-        viewModel.restore(animalID: animal.id, using: repository, pastureRepository: pastureReferenceDataReader)
+    private func restoreArchivedRecord(
+        _ animal: AnimalSummary,
+        originatingHerdID: UUID,
+        originatingSelectionRevision: UInt64
+    ) {
+        guard herdAuthorization.canUpdate else { return }
+        viewModel.restore(
+            animalID: animal.id,
+            originatingHerdID: originatingHerdID,
+            originatingSelectionRevision: originatingSelectionRevision,
+            using: repository,
+            pastureRepository: pastureReferenceDataReader
+        )
         refreshDerivedState()
     }
 }

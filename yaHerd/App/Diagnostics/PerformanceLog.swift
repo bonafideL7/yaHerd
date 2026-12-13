@@ -62,7 +62,7 @@ enum PerformanceLog {
 
         if failed {
             let errorText = error.map { String(describing: $0) } ?? "unknown error"
-            logger.error("\(operation, privacy: .public) failed in \(elapsedText, privacy: .public) ms: \(errorText, privacy: .public)")
+            logger.error("\(operation, privacy: .public) failed in \(elapsedText, privacy: .public) ms: \(errorText, privacy: .private)")
         } else {
             logger.debug("\(operation, privacy: .public) completed in \(elapsedText, privacy: .public) ms")
         }

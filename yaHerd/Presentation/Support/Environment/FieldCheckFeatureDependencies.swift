@@ -140,6 +140,7 @@ private struct MissingFieldCheckAnimalRepository: AnimalRepository {
     func fetchOffspringDraftSeed(forDamID damID: UUID) throws -> OffspringDraftSeed? { throw missing("Field-check animal offspring reader") }
     func create(input: AnimalInput) throws -> AnimalDetailSnapshot { throw missing("Field-check animal creator") }
     func update(id: UUID, input: AnimalInput) throws -> AnimalDetailSnapshot { throw missing("Field-check animal updater") }
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot { throw AnimalAggregateTransactionError.aggregateNotFound(animalID: id) }
     func delete(ids: [UUID]) throws { throw missing("Field-check animal deleter") }
     func archive(ids: [UUID]) throws { throw missing("Field-check animal archiver") }
     func restore(ids: [UUID]) throws { throw missing("Field-check animal restorer") }

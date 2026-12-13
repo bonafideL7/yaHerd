@@ -130,6 +130,7 @@ private struct MissingAnimalRepository: AnimalRepository {
     func fetchOffspringDraftSeed(forDamID damID: UUID) throws -> OffspringDraftSeed? { throw missing("Animal offspring draft reader") }
     func create(input: AnimalInput) throws -> AnimalDetailSnapshot { throw missing("Animal creator") }
     func update(id: UUID, input: AnimalInput) throws -> AnimalDetailSnapshot { throw missing("Animal updater") }
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot { throw missing("Animal aggregate updater") }
     func delete(ids: [UUID]) throws { throw missing("Animal deleter") }
     func archive(ids: [UUID]) throws { throw missing("Animal archiver") }
     func restore(ids: [UUID]) throws { throw missing("Animal restorer") }

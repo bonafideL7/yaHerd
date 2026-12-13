@@ -13,6 +13,8 @@ struct WorkingCollectAnimalsView: View {
         workingDependencies.animalReferenceQueryReader
     }
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let sessionID: UUID
 
@@ -23,6 +25,7 @@ struct WorkingCollectAnimalsView: View {
     @State private var showingError = false
     @State private var searchText: String = ""
     @State private var isCollecting = false
+    @State private var collectionTask: Task<Void, Never>?
     @State private var isLoading = true
     @State private var loadErrorMessage: String?
     @State private var loadToken = UUID()
@@ -104,7 +107,10 @@ struct WorkingCollectAnimalsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(isCollecting)
             .searchable(text: $searchText, prompt: "Search tag")
-            .task { await load() }
+            .task(id: workingDependencies.mutationStream.workingSessionRevision) {
+                await load(preserveSelection: true)
+            }
+            .onDisappear { collectionTask?.cancel() }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -141,14 +147,15 @@ struct WorkingCollectAnimalsView: View {
     }
 
     @MainActor
-    private func load() async {
+    private func load(preserveSelection: Bool = false) async {
         guard !isCollecting else { return }
+        let priorSelection = preserveSelection ? selectedAnimalIDs : []
         let token = UUID()
         loadToken = token
         isLoading = true
         session = nil
         availableAnimals = []
-        selectedAnimalIDs = []
+        if !preserveSelection { selectedAnimalIDs = [] }
         loadErrorMessage = nil
         errorMessage = nil
         showingError = false
@@ -173,6 +180,7 @@ struct WorkingCollectAnimalsView: View {
             guard token == loadToken else { return }
             session = loadedSession
             availableAnimals = candidates
+            selectedAnimalIDs = priorSelection.intersection(Set(candidates.map(\.id)))
             isLoading = false
         } catch is CancellationError {
             if token == loadToken {
@@ -189,7 +197,8 @@ struct WorkingCollectAnimalsView: View {
     }
 
     private func collectSelected() {
-        guard !isCollecting,
+        guard herdAuthorization.canUpdate,
+              !isCollecting,
               !isLoading,
               !selectedAnimalIDs.isEmpty,
               selectedAnimalIDs.isSubset(of: Set(availableAnimals.map(\.id))),
@@ -197,33 +206,75 @@ struct WorkingCollectAnimalsView: View {
             return
         }
 
+        guard let originatingHerdID = herdSelection.currentHerdID else { return }
         let animalIDs = Array(selectedAnimalIDs)
+        let sourcePastureID = session?.sourcePastureID
         isCollecting = true
-        Task { @MainActor in
-            defer { isCollecting = false }
+        collectionTask = Task { @MainActor in
+            defer {
+                isCollecting = false
+                collectionTask = nil
+            }
 
             do {
-                // A different screen may have collected Animals while this
-                // modal was open. Recheck source/queue identity before write.
-                guard let current = try repository.fetchSessionDetail(id: sessionID),
-                      current.isSourcePastureAvailable,
-                      current.sourcePastureID == session?.sourcePastureID,
-                      Set(animalIDs).isDisjoint(
-                        with: Set(current.queueItems.compactMap(\.animalID))
-                      ) else {
-                    throw WorkingCollectCandidateError.staleSession
-                }
-                try await repository.collectAnimals(
+                let completed = try await WorkingCollectAnimalsMoveAction.execute(
                     sessionID: sessionID,
-                    animalIDs: animalIDs
+                    animalIDs: animalIDs,
+                    sourcePastureID: sourcePastureID,
+                    originatingHerdID: originatingHerdID,
+                    currentHerdSelection: herdSelection,
+                    repository: repository
                 )
+                guard completed else { return }
                 dismiss()
             } catch {
+                guard !Task.isCancelled,
+                      herdSelection.currentHerdID == originatingHerdID else { return }
                 errorMessage = UserVisibleErrorMessage.make(error)
                 alertTitle = "Can’t Save"
                 showingError = true
             }
         }
+    }
+}
+
+/// Binds a deferred collection request to the Herd that owned the visible
+/// selection when Move was tapped. The repository still owns transaction routing.
+@MainActor
+enum WorkingCollectAnimalsMoveAction {
+    static func execute(
+        sessionID: UUID,
+        animalIDs: [UUID],
+        sourcePastureID: UUID?,
+        originatingHerdID: UUID,
+        currentHerdSelection: any CurrentHerdSelectionReading,
+        repository: any WorkingCollectAnimalsRepository
+    ) async throws -> Bool {
+        guard !Task.isCancelled,
+              currentHerdSelection.currentHerdID == originatingHerdID else {
+            return false
+        }
+
+        // The session or roster can change while the picker is open.
+        guard let current = try repository.fetchSessionDetail(id: sessionID),
+              current.isSourcePastureAvailable,
+              current.sourcePastureID == sourcePastureID,
+              Set(animalIDs).isDisjoint(
+                with: Set(current.queueItems.compactMap(\.animalID))
+              ) else {
+            throw WorkingCollectCandidateError.staleSession
+        }
+
+        try Task.checkCancellation()
+        guard currentHerdSelection.currentHerdID == originatingHerdID else {
+            return false
+        }
+        try await repository.collectAnimals(
+            sessionID: sessionID,
+            animalIDs: animalIDs
+        )
+        return !Task.isCancelled
+            && currentHerdSelection.currentHerdID == originatingHerdID
     }
 }
 

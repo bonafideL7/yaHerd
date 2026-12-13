@@ -5,7 +5,7 @@
 import SwiftUI
 
 struct AnimalListToolbarContent: ToolbarContent {
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let sortOrder: AnimalSortOrder
     let batchMode: Bool
@@ -61,7 +61,7 @@ struct AnimalListToolbarContent: ToolbarContent {
                 Button(action: onToggleBatchMode) {
                     Label("Select Animals", systemImage: "checklist")
                 }
-                .disabled(!dataAccessMode.allowsDataMutations)
+                .disabled(!herdAuthorization.canMutate)
 
                 Divider()
 

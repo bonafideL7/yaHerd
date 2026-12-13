@@ -7,6 +7,11 @@ import Foundation
 
 enum AppLaunchStorageMode: String {
     case local
+    case cloudKitDevelopment
+    case cloudKitProduction
+    case cloudKitPaused
+    case cloudKitDevelopmentBlocked
+    case cloudKitSchemaValidation
     case recovery
     case unavailable
 
@@ -14,6 +19,16 @@ enum AppLaunchStorageMode: String {
         switch self {
         case .local:
             "Local"
+        case .cloudKitDevelopment:
+            "iCloud Development"
+        case .cloudKitProduction:
+            "iCloud Production"
+        case .cloudKitPaused:
+            "iCloud Sync Off"
+        case .cloudKitDevelopmentBlocked:
+            "iCloud Development Unavailable"
+        case .cloudKitSchemaValidation:
+            "iCloud Schema Validation"
         case .recovery:
             "Recovery Mode"
         case .unavailable:

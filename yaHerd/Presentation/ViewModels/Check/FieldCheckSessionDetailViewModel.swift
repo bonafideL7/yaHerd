@@ -17,6 +17,7 @@ final class FieldCheckSessionDetailViewModel {
     private(set) var detail: FieldCheckSessionDetailSnapshot?
     private(set) var quickAnimalTypeCountsDraft: [AnimalType: Int] = [:]
     private(set) var notesDraft = ""
+    private var notesBaseline = ""
     private(set) var isCompletingSession = false
     var errorMessage: String?
     var hasLoaded = false
@@ -33,45 +34,63 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         using repository: any FieldCheckSessionDetailRepository,
         mutationStream: any ApplicationMutationStreaming,
-        didLoad: @escaping @MainActor () -> Void = {}
+        didLoad: @escaping @MainActor () -> Void = {},
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
+        guard mayContinue() else { return }
         startObservingIfNeeded(
             sessionID: sessionID,
             using: repository,
             mutationStream: mutationStream,
-            didLoad: didLoad
+            didLoad: didLoad,
+            mayContinue: mayContinue
         )
-        _ = load(sessionID: sessionID, using: repository)
+        _ = load(sessionID: sessionID, using: repository, mayContinue: mayContinue)
         await mutationObservationTask?.value
     }
 
     @discardableResult
-    func load(sessionID: UUID, using repository: any FieldCheckSessionDetailRepository) -> Bool {
-        startObservingIfNeeded(sessionID: sessionID, using: repository)
+    func load(
+        sessionID: UUID,
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
+    ) -> Bool {
+        guard mayContinue() else { return false }
+        startObservingIfNeeded(sessionID: sessionID, using: repository, mayContinue: mayContinue)
         defer { hasLoaded = true }
 
         do {
             let loadedDetail = try repository.fetchSessionDetail(id: sessionID)
+            guard mayContinue() else { return false }
             detail = loadedDetail
             notesDraft = loadedDetail?.notes ?? ""
+            notesBaseline = notesDraft
             syncQuickCountDraftFromLoadedDetailIfIdle()
             errorMessage = nil
             markCurrentRevision(using: repository)
             return true
         } catch {
+            guard mayContinue() else { return false }
             errorMessage = UserVisibleErrorMessage.make(error)
             return false
         }
     }
 
     @discardableResult
-    func refresh(sessionID: UUID, using repository: any FieldCheckSessionDetailRepository) -> Bool {
-        startObservingIfNeeded(sessionID: sessionID, using: repository)
+    func refresh(
+        sessionID: UUID,
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
+    ) -> Bool {
+        guard mayContinue() else { return false }
+        startObservingIfNeeded(sessionID: sessionID, using: repository, mayContinue: mayContinue)
 
         do {
             let previousDetail = detail
             let loadedDetail = try repository.fetchSessionDetail(id: sessionID)
+            guard mayContinue() else { return false }
             if let loadedDetail {
+                let hadUnsavedNotes = normalizedNotes(notesDraft) != normalizedNotes(notesBaseline)
                 notesDraft = DraftRefreshPolicy.reconciledValue(
                     draft: notesDraft,
                     previouslyLoadedValue: previousDetail?.notes,
@@ -79,15 +98,38 @@ final class FieldCheckSessionDetailViewModel {
                     isSameRecord: previousDetail?.id == loadedDetail.id,
                     normalize: { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 )
+                if !hadUnsavedNotes || normalizedNotes(notesDraft) == normalizedNotes(loadedDetail.notes) {
+                    notesBaseline = loadedDetail.notes
+                }
             }
             detail = loadedDetail
             syncQuickCountDraftFromLoadedDetailIfIdle()
-            errorMessage = nil
+            if let loadedDetail, normalizedNotes(notesDraft) != normalizedNotes(loadedDetail.notes),
+               normalizedNotes(notesBaseline) != normalizedNotes(loadedDetail.notes) {
+                errorMessage = "Session notes changed on another device. Your draft is retained; review the current notes before saving."
+            } else {
+                errorMessage = nil
+            }
             return true
         } catch {
+            guard mayContinue() else { return false }
             errorMessage = UserVisibleErrorMessage.make(error)
             return false
         }
+    }
+
+    func invalidateForHerdChange() {
+        mutationObservationTask?.cancel()
+        mutationObservationTask = nil
+        observedSessionID = nil
+        lastLoadedRevision = 0
+        detail = nil
+        quickAnimalTypeCountsDraft = [:]
+        notesDraft = ""
+        notesBaseline = ""
+        isCompletingSession = false
+        errorMessage = nil
+        hasLoaded = false
     }
 
     func countProjection(
@@ -107,9 +149,11 @@ final class FieldCheckSessionDetailViewModel {
 
     private func performOrderedMutation(
         allowsDuringCompletion: Bool = false,
+        mayContinue: @escaping @MainActor () -> Bool = { true },
         _ operation: @escaping @MainActor () async -> Bool
     ) async -> Bool {
-        guard allowsDuringCompletion || !isCompletingSession else {
+        guard (allowsDuringCompletion || !isCompletingSession),
+              mayContinue() else {
             return false
         }
 
@@ -129,6 +173,8 @@ final class FieldCheckSessionDetailViewModel {
                 return false
             }
 
+            // Selection may change while an earlier write is suspended.
+            guard !Task.isCancelled, mayContinue() else { return false }
             return await operation()
         }
 
@@ -164,25 +210,38 @@ final class FieldCheckSessionDetailViewModel {
         isCompletingSession = false
     }
 
+    private func normalizedNotes(_ notes: String) -> String {
+        notes.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func persistNotesOperation(
         sessionID: UUID,
-        using repository: any FieldCheckSessionDetailRepository
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async -> Bool {
+        guard mayContinue() else { return false }
         guard let detail else {
             return true
         }
 
-        let normalizedDraft = notesDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedSaved = detail.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalizedDraft != normalizedSaved else {
+        let draft = notesDraft
+        guard normalizedNotes(draft) != normalizedNotes(detail.notes) else {
             return true
         }
 
         do {
-            try await repository.updateNotes(sessionID: sessionID, notes: notesDraft)
+            guard let current = try repository.fetchSessionDetail(id: sessionID),
+                  normalizedNotes(current.notes) == normalizedNotes(notesBaseline) else {
+                errorMessage = "Session notes changed or the session was removed. Your draft is retained; reopen the check before saving."
+                return false
+            }
+            try await repository.updateNotes(sessionID: sessionID, notes: draft, expectedNotes: current.notes)
+            guard mayContinue() else { return false }
+            notesBaseline = draft
             refresh(sessionID: sessionID, using: repository)
             return true
         } catch {
+            guard mayContinue() else { return false }
             errorMessage = UserVisibleErrorMessage.make(error)
             return false
         }
@@ -191,12 +250,24 @@ final class FieldCheckSessionDetailViewModel {
     @discardableResult
     func persistNotes(
         sessionID: UUID,
+        originatingHerdID: UUID,
+        originatingSelectionRevision: UInt64,
+        currentHerdSelection: any CurrentHerdSelectionReading,
         using repository: any FieldCheckSessionDetailRepository
     ) async -> Bool {
-        await performOrderedMutation {
+        let selectionIsUnchanged: @MainActor () -> Bool = {
+            currentHerdSelection.currentHerdID == originatingHerdID
+                && currentHerdSelection.selectionRevision == originatingSelectionRevision
+        }
+        guard selectionIsUnchanged() else {
+            return false
+        }
+
+        return await performOrderedMutation(mayContinue: selectionIsUnchanged) {
             await self.persistNotesOperation(
                 sessionID: sessionID,
-                using: repository
+                using: repository,
+                mayContinue: selectionIsUnchanged
             )
         }
     }
@@ -204,13 +275,16 @@ final class FieldCheckSessionDetailViewModel {
     func updateQuickAnimalTypeCounts(
         sessionID: UUID,
         counts: [AnimalType: Int],
-        using repository: any FieldCheckSessionDetailRepository
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) {
         guard !isCompletingSession,
-              detail?.isCompleted == false else {
+              detail?.isCompleted == false,
+              mayContinue() else {
             return
         }
 
+        let expectedCounts = quickAnimalTypeCountsDraft
         quickAnimalTypeCountsDraft = counts
         pendingQuickAnimalTypeCounts = counts
 
@@ -221,30 +295,50 @@ final class FieldCheckSessionDetailViewModel {
         quickCountMutationTask = Task { @MainActor in
             await drainQuickAnimalTypeCountUpdates(
                 sessionID: sessionID,
-                using: repository
+                expectedCounts: expectedCounts,
+                using: repository,
+                mayContinue: mayContinue
             )
         }
     }
 
     private func drainQuickAnimalTypeCountUpdates(
         sessionID: UUID,
-        using repository: any FieldCheckSessionDetailRepository
+        expectedCounts: [AnimalType: Int],
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool
     ) async -> Bool {
+        var baseline = expectedCounts
         do {
             while let counts = pendingQuickAnimalTypeCounts {
+                // The repository resolves the selected Herd per write. An old
+                // queue must not send another mutation after selection changes.
+                guard !Task.isCancelled, mayContinue() else {
+                    pendingQuickAnimalTypeCounts = nil
+                    quickCountMutationTask = nil
+                    return false
+                }
                 pendingQuickAnimalTypeCounts = nil
-                try await repository.updateQuickAnimalTypeCounts(
+                baseline = try await repository.updateQuickAnimalTypeCounts(
                     sessionID: sessionID,
-                    counts: counts
+                    counts: counts,
+                    expectedCounts: baseline
                 )
             }
 
+            let canPublish = !Task.isCancelled && mayContinue()
             quickCountMutationTask = nil
+            guard canPublish else {
+                pendingQuickAnimalTypeCounts = nil
+                return false
+            }
             _ = refresh(sessionID: sessionID, using: repository)
             return true
         } catch {
             pendingQuickAnimalTypeCounts = nil
             quickCountMutationTask = nil
+            // An old session cannot overwrite the new Herd's error state.
+            guard !Task.isCancelled, mayContinue() else { return false }
             let message = UserVisibleErrorMessage.make(error)
             _ = refresh(sessionID: sessionID, using: repository)
             errorMessage = message
@@ -264,18 +358,21 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         animalCheckID: UUID,
         isCounted: Bool,
-        using repository: any FieldCheckSessionDetailRepository
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.setAnimalCheckCounted(
                     sessionID: sessionID,
                     animalCheckID: animalCheckID,
                     isCounted: isCounted
                 )
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -286,18 +383,21 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         animalCheckID: UUID,
         isMissing: Bool,
-        using repository: any FieldCheckSessionDetailRepository
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.setAnimalCheckMissing(
                     sessionID: sessionID,
                     animalCheckID: animalCheckID,
                     isMissing: isMissing
                 )
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -307,18 +407,21 @@ final class FieldCheckSessionDetailViewModel {
     func addTrackedAnimalToSession(
         sessionID: UUID,
         animalID: UUID,
-        using repository: any FieldCheckSessionDetailRepository
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async -> Bool {
-        await performOrderedMutation {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.addTrackedAnimalToSession(
                     sessionID: sessionID,
                     animalID: animalID,
                     checkedAt: .now
                 )
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -328,14 +431,17 @@ final class FieldCheckSessionDetailViewModel {
     func addFinding(
         sessionID: UUID,
         input: FieldCheckFindingInput,
-        using repository: any FieldCheckSessionDetailRepository
-    ) async {
-        _ = await performOrderedMutation {
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.addFinding(sessionID: sessionID, input: input)
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -346,18 +452,23 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         input: FieldCheckFindingInput,
-        using repository: any FieldCheckSessionDetailRepository
-    ) async {
-        _ = await performOrderedMutation {
+        expected: FieldCheckFindingSnapshot,
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.updateFinding(
                     sessionID: sessionID,
                     findingID: findingID,
-                    input: input
+                    input: input,
+                    expected: expected
                 )
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -368,18 +479,23 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         status: FieldCheckFindingStatus,
-        using repository: any FieldCheckSessionDetailRepository
+        expected: FieldCheckFindingSnapshot,
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.updateFindingStatus(
                     sessionID: sessionID,
                     findingID: findingID,
-                    status: status
+                    status: status,
+                    expected: expected
                 )
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -389,17 +505,22 @@ final class FieldCheckSessionDetailViewModel {
     func deleteFinding(
         sessionID: UUID,
         findingID: UUID,
-        using repository: any FieldCheckSessionDetailRepository
+        expected: FieldCheckFindingSnapshot,
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await repository.deleteFinding(
                     sessionID: sessionID,
-                    findingID: findingID
+                    findingID: findingID,
+                    expected: expected
                 )
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -408,8 +529,10 @@ final class FieldCheckSessionDetailViewModel {
 
     func completeSession(
         sessionID: UUID,
+        review: FieldCheckCompletionReview,
         using repository: any FieldCheckSessionDetailRepository,
-        completionAlreadyAccepted: Bool = false
+        completionAlreadyAccepted: Bool = false,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
         if completionAlreadyAccepted {
             guard isCompletingSession else {
@@ -422,20 +545,25 @@ final class FieldCheckSessionDetailViewModel {
         }
 
         defer { endSessionCompletion() }
+        guard mayContinue() else { return }
 
-        _ = await performOrderedMutation(allowsDuringCompletion: true) {
+        _ = await performOrderedMutation(allowsDuringCompletion: true, mayContinue: mayContinue) {
             guard await self.persistNotesOperation(
                 sessionID: sessionID,
-                using: repository
+                using: repository,
+                mayContinue: mayContinue
             ) else {
                 return false
             }
 
+            guard mayContinue() else { return false }
             do {
-                try await repository.completeSession(id: sessionID)
+                try await repository.completeSession(id: sessionID, review: review)
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -444,14 +572,18 @@ final class FieldCheckSessionDetailViewModel {
 
     func reopenSession(
         sessionID: UUID,
-        using repository: any FieldCheckSessionDetailRepository
+        expectedCompletedAt: Date,
+        using repository: any FieldCheckSessionDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
-                try await repository.reopenSession(id: sessionID)
+                try await repository.reopenSession(id: sessionID, expectedCompletedAt: expectedCompletedAt)
+                guard mayContinue() else { return false }
                 self.refresh(sessionID: sessionID, using: repository)
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -462,8 +594,10 @@ final class FieldCheckSessionDetailViewModel {
         sessionID: UUID,
         using repository: any FieldCheckSessionDetailRepository,
         mutationStream explicitMutationStream: (any ApplicationMutationStreaming)? = nil,
-        didLoad: @escaping @MainActor () -> Void = {}
+        didLoad: @escaping @MainActor () -> Void = {},
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) {
+        guard mayContinue() else { return }
         if observedSessionID != sessionID {
             mutationObservationTask?.cancel()
             mutationObservationTask = nil
@@ -486,8 +620,8 @@ final class FieldCheckSessionDetailViewModel {
                 for: .fieldChecks,
                 after: startingRevision
             ) {
-                guard !Task.isCancelled, let self else { return }
-                if self.refresh(sessionID: sessionID, using: repository) {
+                guard !Task.isCancelled, mayContinue(), let self else { return }
+                if self.refresh(sessionID: sessionID, using: repository, mayContinue: mayContinue) {
                     self.lastLoadedRevision = revision
                     didLoad()
                 }
@@ -513,6 +647,20 @@ final class FieldCheckAnimalDetailViewModel {
     var preparedOffspringEditor: PreparedAnimalEditor?
     var errorMessage: String?
     var hasLoaded = false
+
+    /// A mounted Field Check animal detail may outlive its navigation route.
+    /// Its cached records remain private to the selection that opened it.
+    func isOriginatingSelectionCurrent(
+        _ selection: any CurrentHerdSelectionReading,
+        originatingHerdID: UUID?,
+        originatingSelectionRevision: UInt64?
+    ) -> Bool {
+        guard let originatingHerdID, let originatingSelectionRevision else {
+            return false
+        }
+        return selection.currentHerdID == originatingHerdID
+            && selection.selectionRevision == originatingSelectionRevision
+    }
 
     var animalCheck: FieldCheckAnimalCheckSnapshot? {
         guard let animalID = animalDetail?.id else { return nil }
@@ -565,8 +713,10 @@ final class FieldCheckAnimalDetailViewModel {
     }
 
     private func performOrderedMutation(
+        mayContinue: @escaping @MainActor () -> Bool = { true },
         _ operation: @escaping @MainActor () async -> Bool
     ) async -> Bool {
+        guard !Task.isCancelled, mayContinue() else { return false }
         let predecessor = orderedMutationTail
         orderedMutationSequence &+= 1
         let sequence = orderedMutationSequence
@@ -576,6 +726,7 @@ final class FieldCheckAnimalDetailViewModel {
                !(await predecessor.value) {
                 return false
             }
+            guard !Task.isCancelled, mayContinue() else { return false }
             return await operation()
         }
 
@@ -594,17 +745,19 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         isCounted: Bool,
         animalRepository: any AnimalDetailRepository,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
         guard let animalCheckID = animalCheck?.id else { return }
 
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.setAnimalCheckCounted(
                     sessionID: sessionID,
                     animalCheckID: animalCheckID,
                     isCounted: isCounted
                 )
+                guard mayContinue() else { return false }
                 self.refresh(
                     animalID: animalID,
                     sessionID: sessionID,
@@ -613,6 +766,7 @@ final class FieldCheckAnimalDetailViewModel {
                 )
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -624,17 +778,19 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         isMissing: Bool,
         animalRepository: any AnimalDetailRepository,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
         guard let animalCheckID = animalCheck?.id else { return }
 
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.setAnimalCheckMissing(
                     sessionID: sessionID,
                     animalCheckID: animalCheckID,
                     isMissing: isMissing
                 )
+                guard mayContinue() else { return false }
                 self.refresh(
                     animalID: animalID,
                     sessionID: sessionID,
@@ -643,6 +799,7 @@ final class FieldCheckAnimalDetailViewModel {
                 )
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -652,18 +809,21 @@ final class FieldCheckAnimalDetailViewModel {
     func addTrackedAnimalToSession(
         animalID: UUID,
         sessionID: UUID,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async throws {
         var operationError: Error?
-        let succeeded = await performOrderedMutation {
+        let succeeded = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.addTrackedAnimalToSession(
                     sessionID: sessionID,
                     animalID: animalID,
                     checkedAt: self.dateProvider.now
                 )
+                guard mayContinue() else { return false }
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 operationError = error
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
@@ -680,14 +840,16 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         input: FieldCheckFindingInput,
         animalRepository: any AnimalDetailRepository,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
-    ) async {
-        _ = await performOrderedMutation {
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.addFinding(
                     sessionID: sessionID,
                     input: input
                 )
+                guard mayContinue() else { return false }
                 self.refresh(
                     animalID: animalID,
                     sessionID: sessionID,
@@ -696,6 +858,7 @@ final class FieldCheckAnimalDetailViewModel {
                 )
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -707,16 +870,20 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         input: FieldCheckFindingInput,
+        expected: FieldCheckFindingSnapshot,
         animalRepository: any AnimalDetailRepository,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
-    ) async {
-        _ = await performOrderedMutation {
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.updateFinding(
                     sessionID: sessionID,
                     findingID: findingID,
-                    input: input
+                    input: input,
+                    expected: expected
                 )
+                guard mayContinue() else { return false }
                 self.refresh(
                     animalID: animalID,
                     sessionID: sessionID,
@@ -725,6 +892,7 @@ final class FieldCheckAnimalDetailViewModel {
                 )
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -736,16 +904,20 @@ final class FieldCheckAnimalDetailViewModel {
         sessionID: UUID,
         findingID: UUID,
         status: FieldCheckFindingStatus,
+        expected: FieldCheckFindingSnapshot,
         animalRepository: any AnimalDetailRepository,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.updateFindingStatus(
                     sessionID: sessionID,
                     findingID: findingID,
-                    status: status
+                    status: status,
+                    expected: expected
                 )
+                guard mayContinue() else { return false }
                 self.refresh(
                     animalID: animalID,
                     sessionID: sessionID,
@@ -754,6 +926,7 @@ final class FieldCheckAnimalDetailViewModel {
                 )
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -764,15 +937,19 @@ final class FieldCheckAnimalDetailViewModel {
         animalID: UUID,
         sessionID: UUID,
         findingID: UUID,
+        expected: FieldCheckFindingSnapshot,
         animalRepository: any AnimalDetailRepository,
-        fieldCheckRepository: any FieldCheckAnimalDetailRepository
+        fieldCheckRepository: any FieldCheckAnimalDetailRepository,
+        mayContinue: @escaping @MainActor () -> Bool = { true }
     ) async {
-        _ = await performOrderedMutation {
+        _ = await performOrderedMutation(mayContinue: mayContinue) {
             do {
                 try await fieldCheckRepository.deleteFinding(
                     sessionID: sessionID,
-                    findingID: findingID
+                    findingID: findingID,
+                    expected: expected
                 )
+                guard mayContinue() else { return false }
                 self.refresh(
                     animalID: animalID,
                     sessionID: sessionID,
@@ -781,6 +958,7 @@ final class FieldCheckAnimalDetailViewModel {
                 )
                 return true
             } catch {
+                guard mayContinue() else { return false }
                 self.errorMessage = UserVisibleErrorMessage.make(error)
                 return false
             }
@@ -809,12 +987,27 @@ final class FieldCheckTrackedAnimalPickerViewModel {
     var errorMessage: String?
 
     @ObservationIgnored private var loadToken = UUID()
+    @ObservationIgnored private var loadedHerdID: UUID?
+    @ObservationIgnored private var loadedSelectionRevision: UInt64?
+
+    func hasCurrentCandidates(
+        for selection: AppCurrentHerdSelection,
+        originatingSelectionRevision: UInt64
+    ) -> Bool {
+        hasLoaded
+            && loadedHerdID != nil
+            && loadedHerdID == selection.currentHerdID
+            && loadedSelectionRevision == originatingSelectionRevision
+            && selection.selectionRevision == originatingSelectionRevision
+    }
 
     /// Read the complete eligible cohort from one pinned Core Data generation.
     /// Do not publish any candidates until that snapshot has succeeded.
     func load(
         for session: FieldCheckSessionDetailSnapshot,
-        using reader: (any AnimalReferenceQueryReading)?
+        using reader: (any AnimalReferenceQueryReading)?,
+        selection: AppCurrentHerdSelection,
+        originatingSelectionRevision: UInt64
     ) async {
         guard !isSubmittingSelection else { return }
         let token = UUID()
@@ -824,6 +1017,15 @@ final class FieldCheckTrackedAnimalPickerViewModel {
         hasLoaded = false
         loadErrorMessage = nil
         errorMessage = nil
+        loadedHerdID = nil
+        loadedSelectionRevision = nil
+
+        // An old picker must not start a new query against a different Herd.
+        guard let originatingHerdID = selection.currentHerdID,
+              selection.selectionRevision == originatingSelectionRevision else {
+            isLoading = false
+            return
+        }
 
         guard let destinationPastureID = session.pastureID,
               !session.isPastureArchived,
@@ -853,6 +1055,11 @@ final class FieldCheckTrackedAnimalPickerViewModel {
             let snapshot = try await reader.fetchAnimalReferenceSnapshot(matching: query)
             try Task.checkCancellation()
             guard loadToken == token else { return }
+            guard selection.currentHerdID == originatingHerdID,
+                  selection.selectionRevision == originatingSelectionRevision else {
+                isLoading = false
+                return
+            }
 
             // Retain the original picker rules as a presentation-level safety
             // boundary, independent of the M9 query's filtering.
@@ -862,6 +1069,8 @@ final class FieldCheckTrackedAnimalPickerViewModel {
                     && $0.pastureID != destinationPastureID
                     && !checkedIDs.contains($0.id)
             }
+            loadedHerdID = originatingHerdID
+            loadedSelectionRevision = originatingSelectionRevision
             hasLoaded = true
             isLoading = false
         } catch is CancellationError {
@@ -871,13 +1080,23 @@ final class FieldCheckTrackedAnimalPickerViewModel {
         } catch {
             guard loadToken == token else { return }
             isLoading = false
+            guard selection.currentHerdID == originatingHerdID,
+                  selection.selectionRevision == originatingSelectionRevision else { return }
             loadErrorMessage = UserVisibleErrorMessage.make(error)
             errorMessage = loadErrorMessage
         }
     }
 
-    func beginSelectionSubmission() -> Bool {
-        guard !isSubmittingSelection, hasLoaded, !isLoading else {
+    func beginSelectionSubmission(
+        selection: AppCurrentHerdSelection,
+        originatingSelectionRevision: UInt64
+    ) -> Bool {
+        guard !isSubmittingSelection,
+              !isLoading,
+              hasCurrentCandidates(
+                  for: selection,
+                  originatingSelectionRevision: originatingSelectionRevision
+              ) else {
             return false
         }
         isSubmittingSelection = true

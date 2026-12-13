@@ -5,7 +5,7 @@
 import SwiftUI
 
 struct AnimalListEmptyStateContainer: View {
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
 
     let configuration: AnimalListEmptyStateConfiguration
     let hasItems: Bool
@@ -29,7 +29,7 @@ struct AnimalListEmptyStateContainer: View {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if allowsInlineEditing && dataAccessMode.allowsDataMutations && !isSeedingSampleData {
+                    if allowsInlineEditing && herdAuthorization.canMutate && !isSeedingSampleData {
                         onStartInlineEntry()
                     }
                 }

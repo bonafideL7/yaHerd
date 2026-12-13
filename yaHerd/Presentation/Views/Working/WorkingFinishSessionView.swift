@@ -3,7 +3,8 @@ import SwiftUI
 struct WorkingFinishSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workingSessionFeatureDependencies) private var workingDependencies
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
     private var repository: any WorkingFinishSessionRepository {
@@ -14,7 +15,11 @@ struct WorkingFinishSessionView: View {
         workingDependencies.pastureReferenceReader
     }
 
+    private let originatingHerdID: UUID
+    private let originatingSelectionRevision: UInt64
+
     @StateObject private var viewModel: WorkingFinishSessionViewModel
+    @State private var savedExceptions: [UUID: WorkingFinishDestinationDraft.Exception] = [:]
     @State private var exceptionAnimalIDs: Set<UUID> = []
     @State private var exceptionDestinationIDs: [UUID: UUID] = [:]
     @State private var showingExceptionPicker = false
@@ -23,7 +28,9 @@ struct WorkingFinishSessionView: View {
     @State private var showingError = false
     @State private var isFinishing = false
 
-    init(sessionID: UUID) {
+    init(sessionID: UUID, originatingHerdID: UUID, originatingSelectionRevision: UInt64) {
+        self.originatingHerdID = originatingHerdID
+        self.originatingSelectionRevision = originatingSelectionRevision
         _viewModel = StateObject(
             wrappedValue: WorkingFinishSessionViewModel(
                 sessionID: sessionID,
@@ -31,6 +38,11 @@ struct WorkingFinishSessionView: View {
                 pastureRepository: EmptyPastureRepository()
             )
         )
+    }
+
+    private var isViewingOriginatingHerd: Bool {
+        herdSelection.currentHerdID == originatingHerdID
+            && herdSelection.selectionRevision == originatingSelectionRevision
     }
 
     private var session: WorkingSessionDetailSnapshot? {
@@ -50,8 +62,11 @@ struct WorkingFinishSessionView: View {
     }
 
     private var liveSourcePastureID: UUID? {
-        guard let session, session.isSourcePastureAvailable else { return nil }
-        return session.sourcePastureID
+        guard let session, session.isSourcePastureAvailable,
+              let sourceID = session.sourcePastureID,
+              !viewModel.hasLoadedPastureOptions ||
+                viewModel.pastures.contains(where: { $0.id == sourceID }) else { return nil }
+        return sourceID
     }
 
     private var liveSourcePastureName: String? {
@@ -70,7 +85,9 @@ struct WorkingFinishSessionView: View {
 
     private var canFinish: Bool {
         guard !isFinishing,
-              dataAccessMode.allowsDataMutations,
+              isViewingOriginatingHerd,
+              herdAuthorization.canMutate,
+              viewModel.sessionLoadState == .ready,
               viewModel.hasLoadedPastureOptions,
               let session,
               session.status == .active,
@@ -78,22 +95,39 @@ struct WorkingFinishSessionView: View {
             return false
         }
 
-        if requiresExplicitDestinationForEveryItem {
-            return orderedItems.allSatisfy { item in
-                exceptionAnimalIDs.contains(item.id)
-                    && exceptionDestinationIDs[item.id] != nil
-            }
+        let queueIDs = Set(orderedItems.map(\.id))
+        let destinationIDs = Set(otherPastures.map(\.id))
+        guard exceptionAnimalIDs.isSubset(of: queueIDs),
+              !requiresExplicitDestinationForEveryItem || exceptionAnimalIDs == queueIDs else {
+            return false
         }
-
-        return exceptionAnimalIDs.allSatisfy {
-            exceptionDestinationIDs[$0] != nil
+        return exceptionAnimalIDs.allSatisfy { itemID in
+            guard let destinationID = exceptionDestinationIDs[itemID] else { return false }
+            return destinationIDs.contains(destinationID)
         }
     }
 
     private var finishStatusText: String? {
-        guard let session else { return "Loading session…" }
+        guard isViewingOriginatingHerd else {
+            return "The selected Herd changed. Reopen the session to continue."
+        }
+        guard let session else {
+            switch viewModel.sessionLoadState {
+            case .loading:
+                return "Loading session…"
+            case .missing:
+                return "This session is not available in the selected Herd. Retry to check again."
+            case .failed:
+                return "Session details could not be read. Retry before finishing."
+            case .ready:
+                return "This session is not available."
+            }
+        }
         guard session.status == .active else {
             return "This session is already completed."
+        }
+        if let restriction = herdAuthorization.writeRestrictionMessage {
+            return "\(restriction) This session cannot be completed."
         }
         guard viewModel.hasLoadedPastureOptions else {
             return "Pasture destinations couldn’t be loaded. Retry before finishing."
@@ -129,17 +163,33 @@ struct WorkingFinishSessionView: View {
     var body: some View {
         NavigationStack {
             Form {
-                summarySection
-                defaultDestinationSection
+                if isViewingOriginatingHerd {
+                    switch viewModel.sessionLoadState {
+                    case .loading:
+                        ProgressView("Loading session…")
+                            .frame(maxWidth: .infinity)
+                    case .missing, .failed:
+                        sessionLoadRecoverySection
+                    case .ready:
+                        summarySection
+                        defaultDestinationSection
 
-                if viewModel.needsPastureOptionsRetry {
-                    pastureLoadRecoverySection
-                }
+                        if viewModel.needsPastureOptionsRetry {
+                            pastureLoadRecoverySection
+                        }
 
-                exceptionSection
+                        exceptionSection
 
-                if !unfinishedItems.isEmpty {
-                    unfinishedSection
+                        if !unfinishedItems.isEmpty {
+                            unfinishedSection
+                        }
+                    }
+                } else {
+                    ContentUnavailableView(
+                        "Working Session Unavailable",
+                        systemImage: "arrow.left.arrow.right",
+                        description: Text("The selected Herd changed. Reopen the session to continue.")
+                    )
                 }
             }
             .navigationTitle("Finish Session")
@@ -152,32 +202,30 @@ struct WorkingFinishSessionView: View {
                 }
             }
             .task {
+                guard isViewingOriginatingHerd else { return }
                 viewModel.configure(
                     workingRepository: repository,
                     pastureRepository: pastureRepository
                 )
-                viewModel.load()
-                if viewModel.errorMessage != nil {
-                    showingError = true
-                }
-                seedExceptions()
+                reloadSession()
             }
-            .onChange(of: viewModel.session?.id) { _, _ in
-                seedExceptions(force: true)
+            .onChange(of: workingDependencies.mutationStream.workingSessionRevision) { _, _ in
+                reloadSession()
             }
-            .onChange(of: viewModel.hasLoadedPastureOptions) { _, loaded in
-                if loaded {
-                    revalidateExceptionDestinationsAgainstLivePastures()
-                }
-            }
-            .onChange(of: exceptionAnimalIDs) { _, _ in
-                synchronizeExceptionDestinations()
+            .onChange(of: herdSelection.selectionRevision) { _, _ in
+                guard !isViewingOriginatingHerd else { return }
+                showingExceptionPicker = false
+                showingUnfinishedConfirmation = false
+                showingError = false
+                dismiss()
             }
             .sheet(isPresented: $showingExceptionPicker) {
-                WorkingFinishExceptionSelectionView(
-                    items: orderedItems,
-                    selection: $exceptionAnimalIDs
-                )
+                if isViewingOriginatingHerd {
+                    WorkingFinishExceptionSelectionView(
+                        items: orderedItems,
+                        selection: exceptionSelectionBinding
+                    )
+                }
             }
             .confirmationDialog(
                 "Finish With Unworked Animals?",
@@ -193,11 +241,13 @@ struct WorkingFinishSessionView: View {
                 Text(unfinishedConfirmationMessage)
             }
             .safeAreaInset(edge: .bottom) {
-                WorkingFinishSessionActionBar(
-                    isEnabled: canFinish,
-                    statusText: finishStatusText,
-                    onFinish: finishTapped
-                )
+                if isViewingOriginatingHerd {
+                    WorkingFinishSessionActionBar(
+                        isEnabled: canFinish,
+                        statusText: finishStatusText,
+                        onFinish: finishTapped
+                    )
+                }
             }
             .alert("Can’t Finish Session", isPresented: $showingError) {
                 Button("OK", role: .cancel) {}
@@ -205,7 +255,8 @@ struct WorkingFinishSessionView: View {
                 Text(errorMessage ?? viewModel.errorMessage ?? "Unknown error")
             }
             .onChange(of: viewModel.errorMessage) { _, newValue in
-                if newValue != nil {
+                if newValue != nil && isViewingOriginatingHerd &&
+                   viewModel.sessionLoadState != .failed {
                     showingError = true
                 }
             }
@@ -264,27 +315,24 @@ struct WorkingFinishSessionView: View {
 
     private var exceptionSection: some View {
         Section {
-            Button {
-                showingExceptionPicker = true
-            } label: {
-                HStack {
-                    Label(
-                        requiresExplicitDestinationForEveryItem
-                            ? "Choose Destinations for Animals"
-                            : "Choose Animals Moving Elsewhere",
-                        systemImage: "arrow.triangle.branch"
-                    )
-                    Spacer()
-                    Text("\(exceptionAnimalIDs.count)")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+            if !requiresExplicitDestinationForEveryItem {
+                Button {
+                    showingExceptionPicker = true
+                } label: {
+                    HStack {
+                        Label("Choose Animals Moving Elsewhere", systemImage: "arrow.triangle.branch")
+                        Spacer()
+                        Text("\(exceptionAnimalIDs.count)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
+                .disabled(
+                    orderedItems.isEmpty
+                        || otherPastures.isEmpty
+                        || isFinishing
+                )
             }
-            .disabled(
-                orderedItems.isEmpty
-                    || otherPastures.isEmpty
-                    || isFinishing
-            )
 
             if selectedExceptionItems.isEmpty {
                 Text(
@@ -317,10 +365,32 @@ struct WorkingFinishSessionView: View {
         }
     }
 
+    private var sessionLoadRecoverySection: some View {
+        Section {
+            if viewModel.sessionLoadState == .missing {
+                Text("This Working session is not available in the selected Herd. It may still be importing or may have been removed.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Working session details could not be read. Retry after the Herd finishes importing.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                reloadSession()
+            } label: {
+                Label("Retry Loading Session", systemImage: "arrow.clockwise")
+            }
+        } header: {
+            Text("Session Unavailable")
+        }
+    }
+
     private var pastureLoadRecoverySection: some View {
         Section {
             Button {
+                guard isViewingOriginatingHerd, !isFinishing else { return }
                 viewModel.retryPastureOptions()
+                reconcileExceptions()
             } label: {
                 Label("Retry Loading Pastures", systemImage: "arrow.clockwise")
             }
@@ -356,80 +426,87 @@ struct WorkingFinishSessionView: View {
         }
     }
 
-    private func seedExceptions(force: Bool = false) {
-        guard let session else { return }
-        if !force && !exceptionAnimalIDs.isEmpty { return }
-
-        let livePastureIDs = Set(viewModel.pastures.map(\.id))
-        let pastureOptionsAreAuthoritative = viewModel.hasLoadedPastureOptions
-
-        if requiresExplicitDestinationForEveryItem {
-            exceptionAnimalIDs = Set(session.queueItems.map(\.id))
-            exceptionDestinationIDs = Dictionary(
-                uniqueKeysWithValues: session.queueItems.compactMap { item in
-                    guard let destinationID = item.destinationPastureID,
-                          !pastureOptionsAreAuthoritative || livePastureIDs.contains(destinationID) else {
-                        return nil
-                    }
-                    return (item.id, destinationID)
-                }
-            )
+    private func reloadSession() {
+        guard isViewingOriginatingHerd, !isFinishing else { return }
+        let previousSession = session
+        viewModel.load()
+        if previousSession != session {
+            // The unworked-animal confirmation described an older snapshot.
+            showingUnfinishedConfirmation = false
+        }
+        guard viewModel.sessionLoadState == .ready else {
+            // An unavailable read is not a new session. Keep the draft and its
+            // last successful baseline; prevent changes through an empty picker.
+            showingExceptionPicker = false
+            showingUnfinishedConfirmation = false
             return
         }
-
-        let existingExceptions = session.queueItems.filter { item in
-            guard let destinationID = item.destinationPastureID else { return false }
-            return destinationID != liveSourcePastureID
+        reconcileExceptions()
+        if viewModel.errorMessage != nil {
+            showingError = true
         }
+    }
 
-        exceptionAnimalIDs = Set(existingExceptions.map(\.id))
-        exceptionDestinationIDs = Dictionary(
-            uniqueKeysWithValues: existingExceptions.compactMap { item in
-                guard let destinationID = item.destinationPastureID,
-                      !pastureOptionsAreAuthoritative || livePastureIDs.contains(destinationID) else {
-                    return nil
+    private func reconcileExceptions() {
+        guard isViewingOriginatingHerd,
+              viewModel.sessionLoadState == .ready, let session else { return }
+
+        let reconciled = WorkingFinishDestinationDraft.reconcile(
+            queueItems: session.queueItems,
+            sourcePastureID: liveSourcePastureID,
+            validDestinations: viewModel.hasLoadedPastureOptions
+                ? Set(otherPastures.map(\.id)) : nil,
+            savedExceptions: savedExceptions,
+            selectedIDs: exceptionAnimalIDs,
+            destinations: exceptionDestinationIDs
+        )
+        savedExceptions = reconciled.savedExceptions
+        exceptionAnimalIDs = reconciled.selectedIDs
+        exceptionDestinationIDs = reconciled.destinations
+        if requiresExplicitDestinationForEveryItem || !viewModel.hasLoadedPastureOptions {
+            showingExceptionPicker = false
+        }
+    }
+
+    private var exceptionSelectionBinding: Binding<Set<UUID>> {
+        Binding(
+            get: { exceptionAnimalIDs },
+            set: { selection in
+                guard isViewingOriginatingHerd, viewModel.sessionLoadState == .ready,
+                      viewModel.hasLoadedPastureOptions, !isFinishing else { return }
+                let liveIDs = Set(orderedItems.map(\.id))
+                let nextSelection = requiresExplicitDestinationForEveryItem
+                    ? liveIDs : selection.intersection(liveIDs)
+                let added = nextSelection.subtracting(exceptionAnimalIDs)
+                exceptionDestinationIDs = exceptionDestinationIDs.filter {
+                    nextSelection.contains($0.key)
                 }
-                return (item.id, destinationID)
+                let validDestinations = Set(otherPastures.map(\.id))
+                for item in orderedItems where added.contains(item.id) {
+                    if let destinationID = item.destinationPastureID,
+                       validDestinations.contains(destinationID) {
+                        exceptionDestinationIDs[item.id] = destinationID
+                    }
+                }
+                exceptionAnimalIDs = nextSelection
             }
         )
-    }
-
-    private func synchronizeExceptionDestinations() {
-        exceptionDestinationIDs = exceptionDestinationIDs.filter {
-            exceptionAnimalIDs.contains($0.key)
-        }
-
-        let livePastureIDs = Set(viewModel.pastures.map(\.id))
-        for item in selectedExceptionItems
-            where exceptionDestinationIDs[item.id] == nil
-        {
-            if let existingDestination = item.destinationPastureID,
-               existingDestination != liveSourcePastureID,
-               (!viewModel.hasLoadedPastureOptions || livePastureIDs.contains(existingDestination)) {
-                exceptionDestinationIDs[item.id] = existingDestination
-            }
-        }
-    }
-
-    private func revalidateExceptionDestinationsAgainstLivePastures() {
-        guard viewModel.hasLoadedPastureOptions else { return }
-
-        let livePastureIDs = Set(viewModel.pastures.map(\.id))
-        exceptionDestinationIDs = exceptionDestinationIDs.filter {
-            exceptionAnimalIDs.contains($0.key) && livePastureIDs.contains($0.value)
-        }
-        synchronizeExceptionDestinations()
     }
 
     private func destinationBinding(for itemID: UUID) -> Binding<UUID?> {
         Binding(
             get: { exceptionDestinationIDs[itemID] },
-            set: { exceptionDestinationIDs[itemID] = $0 }
+            set: { destinationID in
+                guard isViewingOriginatingHerd, viewModel.sessionLoadState == .ready,
+                      viewModel.hasLoadedPastureOptions, !isFinishing,
+                      exceptionAnimalIDs.contains(itemID) else { return }
+                exceptionDestinationIDs[itemID] = destinationID
+            }
         )
     }
 
     private func completeSession() {
-        guard !isFinishing, let session, canFinish else { return }
+        guard !isFinishing, canFinish, isViewingOriginatingHerd, let session else { return }
 
         let assignments = orderedItems.map { item in
             let destinationPastureID = exceptionAnimalIDs.contains(item.id)
@@ -447,12 +524,23 @@ struct WorkingFinishSessionView: View {
             defer { isFinishing = false }
 
             do {
-                try await CompleteWorkingSessionUseCase(repository: repository).execute(
-                    sessionID: session.id,
-                    assignments: assignments
-                )
+                guard try await viewModel.finishSession(
+                    assignments: assignments,
+                    expected: session,
+                    originatingHerdID: originatingHerdID,
+                    originatingSelectionRevision: originatingSelectionRevision,
+                    currentHerdSelection: herdSelection,
+                    repository: repository
+                ) else { return }
                 dismiss()
             } catch {
+                guard !Task.isCancelled,
+                      herdSelection.currentHerdID == originatingHerdID,
+                      herdSelection.selectionRevision == originatingSelectionRevision else { return }
+                // Mutation notifications received while finishing were deferred.
+                // Re-read and reconcile the existing destination draft before retry.
+                isFinishing = false
+                reloadSession()
                 errorMessage = UserVisibleErrorMessage.make(error)
                 showingError = true
             }

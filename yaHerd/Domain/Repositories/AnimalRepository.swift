@@ -130,7 +130,11 @@ protocol AnimalDetailRepository:
     AnimalTagUpdating,
     AnimalTagPromoting,
     AnimalTagRetiring
-{}
+{
+    func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws
+    func resolvePrimaryTagConflict(expected: AnimalDetailSnapshot, primaryTagID: UUID?) throws -> AnimalDetailSnapshot
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot
+}
 
 @MainActor
 protocol AnimalRepository:
@@ -156,4 +160,15 @@ struct PregnancyCheckInput: Hashable {
     var estimatedDaysPregnant: Int?
     var dueDate: Date?
     var sireAnimalID: UUID?
+}
+
+// Non-production implementations must fail closed unless they support reviewed deletion.
+extension AnimalDetailRepository {
+    func resolvePrimaryTagConflict(expected: AnimalDetailSnapshot, primaryTagID: UUID?) throws -> AnimalDetailSnapshot {
+        throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+    }
+
+    func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws {
+        throw AnimalAggregateTransactionError.staleRevision(animalID: expected.id)
+    }
 }

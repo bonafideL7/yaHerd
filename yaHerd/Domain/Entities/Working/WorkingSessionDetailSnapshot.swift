@@ -162,3 +162,22 @@ struct WorkingSessionDetailSnapshot: Identifiable, Hashable {
         queueItems.filter { $0.status == .done }.count
     }
 }
+
+// A destructive lifecycle review includes all session-owned history, not only
+// the queue projection displayed on the session screen.
+nonisolated struct WorkingSessionLifecycleReview: Hashable, Sendable {
+    let herdID: UUID
+    let summary: WorkingSessionSummary
+    let detail: WorkingSessionDetailSnapshot
+    let records: Set<WorkingSessionOwnedRecord>
+    let activeAnimalIDs: Set<UUID>
+}
+
+nonisolated enum WorkingSessionOwnedRecord: Hashable, Sendable {
+    case queueLinks(id: UUID, animalID: UUID?, collectedFromID: UUID?, destinationID: UUID?)
+    case treatment(id: UUID, date: Date?, itemID: UUID?, name: String?, given: Bool,
+                   amount: Double?, unit: String?, route: String?, animalSnapshotID: UUID?, animalID: UUID?)
+    case health(id: UUID, date: Date?, treatment: String?, notes: String?, animalID: UUID?)
+    case pregnancy(id: UUID, date: Date?, result: String?, technician: String?,
+                   estimatedDays: Int?, dueDate: Date?, animalID: UUID?, sireID: UUID?)
+}

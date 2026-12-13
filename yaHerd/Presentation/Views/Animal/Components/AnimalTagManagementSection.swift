@@ -131,8 +131,23 @@ struct DraftAnimalTagManagementSection: View {
         draftTags.filter { !$0.isActive }
     }
 
+    private var hasPrimaryConflict: Bool {
+        (!activeTags.isEmpty && activeTags.filter(\.isPrimary).count != 1) ||
+            inactiveTags.contains(where: \.isPrimary)
+    }
+
     var body: some View {
         Section {
+            if hasPrimaryConflict {
+                if activeTags.isEmpty {
+                    Label("Retired tags cannot be primary.", systemImage: "exclamationmark.triangle")
+                    Button("Clear retired primary flags") {
+                        draftTags = AnimalTagDraftEditor.clearRetiredPrimaryFlags(in: draftTags)
+                    }
+                } else {
+                    Label("Conflicting primary tags. Choose the correct active tag as primary before saving.", systemImage: "exclamationmark.triangle")
+                }
+            }
             ForEach(activeTags) { tag in
                 activeTagRow(for: tag)
             }
@@ -178,7 +193,7 @@ struct DraftAnimalTagManagementSection: View {
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if !tag.isPrimary {
+            if !tag.isPrimary || hasPrimaryConflict {
                 Button {
                     actions.onPromote(tag.id)
                 } label: {

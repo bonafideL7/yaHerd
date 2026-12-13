@@ -38,24 +38,24 @@ CLASSES = {
 
 # name:type:required. Only absence or incompatible mutation fails; additive fields pass.
 ATTRIBUTE_CONTRACT = {
-    "Herd": "id:UUID:R,name:String:R,createdAt:Date:R,updatedAt:Date:R",
-    "TagColorDefinition": "id:UUID:R,name:String:R,prefix:String:R,red:Double:R,green:Double:R,blue:Double:R,alpha:Double:R,sortOrder:Integer 64:R,isHidden:Boolean:R,isDefault:Boolean:R,createdAt:Date:R,updatedAt:Date:R",
-    "AnimalStatusReference": "id:UUID:R,name:String:R,baseStatusRawValue:String:R",
-    "PastureGroup": "id:UUID:R,name:String:R,grazeDays:Integer 64:R,restDays:Integer 64:R",
-    "Pasture": "id:UUID:R,name:String:R,sortOrder:Integer 64:R,acreage:Double:O,usableAcreage:Double:O,targetAcresPerHead:Double:O,lastGrazedDate:Date:O",
-    "Animal": "id:UUID:R,editorRevision:UUID:R,name:String:R,sexRawValue:String:R,birthDate:Date:R,statusRawValue:String:R,saleDate:Date:O,salePrice:Double:O,reasonSold:String:O,deathDate:Date:O,causeOfDeath:String:O,isArchived:Boolean:R,archivedAt:Date:O,archiveReason:String:O,distinguishingFeaturesData:Binary:R",
-    "AnimalTag": "id:UUID:R,number:String:R,isPrimary:Boolean:R,isActive:Boolean:R,assignedAt:Date:R,removedAt:Date:O",
-    "MovementRecord": "id:UUID:R,date:Date:R,fromPastureIDSnapshot:UUID:O,fromPastureNameSnapshot:String:O,toPastureIDSnapshot:UUID:O,toPastureNameSnapshot:String:O",
-    "StatusRecord": "id:UUID:R,date:Date:R,oldStatusRawValue:String:R,newStatusRawValue:String:R",
-    "HealthRecord": "id:UUID:R,date:Date:R,treatment:String:R,notes:String:O",
-    "PregnancyCheck": "id:UUID:R,date:Date:R,resultRawValue:String:R,technician:String:O,estimatedDaysPregnant:Integer 64:O,dueDate:Date:O",
-    "FieldCheckSession": "id:UUID:R,startedAt:Date:R,completedAt:Date:O,notes:String:R,expectedHeadCountSnapshot:Integer 64:R,quickCowCount:Integer 64:R,quickHeiferCount:Integer 64:R,quickCalfCount:Integer 64:R,quickBullCount:Integer 64:R,quickSteerCount:Integer 64:R,pastureIDSnapshot:UUID:R,pastureNameSnapshot:String:R,pastureArchivedAt:Date:O",
-    "FieldCheckAnimalCheck": "id:UUID:R,animalIDSnapshot:UUID:R,rosterTagNumberSnapshot:String:R,rosterTagColorIDSnapshot:UUID:O,damRosterTagNumberSnapshot:String:O,damRosterTagColorIDSnapshot:UUID:O,animalNameSnapshot:String:R,animalSexRawValueSnapshot:String:R,animalTypeRawValueSnapshot:String:R,wasExpectedAtStart:Boolean:R,countedAt:Date:O,missingConfirmedAt:Date:O",
-    "FieldCheckFinding": "id:UUID:R,recordedAt:Date:R,typeRawValue:String:R,severityRawValue:String:R,statusRawValue:String:R,note:String:R,animalIDSnapshot:UUID:O,animalDisplayTagNumberSnapshot:String:O,animalDisplayTagColorIDSnapshot:UUID:O,animalNameSnapshot:String:O,pastureNameSnapshot:String:R",
-    "WorkingTreatmentTemplate": "id:UUID:R,name:String:R,itemsData:Binary:R",
-    "WorkingSession": "id:UUID:R,date:Date:R,statusRawValue:String:R,treatmentTemplateNameSnapshot:String:R,plannedTreatmentsData:Binary:R,sourcePastureIDSnapshot:UUID:R,sourcePastureNameSnapshot:String:R",
-    "WorkingQueueItem": "id:UUID:R,statusRawValue:String:R,completedAt:Date:O,animalIDSnapshot:UUID:R,animalTagNumberSnapshot:String:R,animalTagColorIDSnapshot:UUID:O,animalNameSnapshot:String:R,animalSexRawValueSnapshot:String:R,animalDamDisplayTagNumberSnapshot:String:O,animalDamDisplayTagColorIDSnapshot:UUID:O,collectedFromPastureIDSnapshot:UUID:O,collectedFromPastureNameSnapshot:String:O,destinationPastureIDSnapshot:UUID:O,destinationPastureNameSnapshot:String:O",
-    "WorkingTreatmentRecord": "id:UUID:R,date:Date:R,treatmentItemID:UUID:R,itemNameSnapshot:String:R,given:Boolean:R,doseAmount:Double:O,doseUnitRawValue:String:O,administrationRouteRawValue:String:O,animalIDSnapshot:UUID:R",
+    "Herd": "id:UUID:O,name:String:O,createdAt:Date:O,updatedAt:Date:O",
+    "TagColorDefinition": "id:UUID:O,name:String:O,prefix:String:R,red:Double:R,green:Double:R,blue:Double:R,alpha:Double:R,sortOrder:Integer 64:R,isHidden:Boolean:R,isDefault:Boolean:R,createdAt:Date:O,updatedAt:Date:O",
+    "AnimalStatusReference": "id:UUID:O,name:String:O,baseStatusRawValue:String:O",
+    "PastureGroup": "id:UUID:O,name:String:O,grazeDays:Integer 64:R,restDays:Integer 64:R",
+    "Pasture": "id:UUID:O,name:String:O,sortOrder:Integer 64:R,acreage:Double:O,usableAcreage:Double:O,targetAcresPerHead:Double:O,lastGrazedDate:Date:O",
+    "Animal": "id:UUID:O,editorRevision:UUID:O,name:String:R,sexRawValue:String:R,birthDate:Date:O,statusRawValue:String:O,saleDate:Date:O,salePrice:Double:O,reasonSold:String:O,deathDate:Date:O,causeOfDeath:String:O,isArchived:Boolean:R,archivedAt:Date:O,archiveReason:String:O,distinguishingFeaturesData:Binary:O",
+    "AnimalTag": "id:UUID:O,number:String:O,isPrimary:Boolean:R,isActive:Boolean:R,assignedAt:Date:O,removedAt:Date:O",
+    "MovementRecord": "id:UUID:O,date:Date:O,fromPastureIDSnapshot:UUID:O,fromPastureNameSnapshot:String:O,toPastureIDSnapshot:UUID:O,toPastureNameSnapshot:String:O",
+    "StatusRecord": "id:UUID:O,date:Date:O,oldStatusRawValue:String:O,newStatusRawValue:String:O",
+    "HealthRecord": "id:UUID:O,date:Date:O,treatment:String:O,notes:String:O",
+    "PregnancyCheck": "id:UUID:O,date:Date:O,resultRawValue:String:O,technician:String:O,estimatedDaysPregnant:Integer 64:O,dueDate:Date:O",
+    "FieldCheckSession": "id:UUID:O,startedAt:Date:O,completedAt:Date:O,notes:String:R,expectedHeadCountSnapshot:Integer 64:R,quickCowCount:Integer 64:R,quickHeiferCount:Integer 64:R,quickCalfCount:Integer 64:R,quickBullCount:Integer 64:R,quickSteerCount:Integer 64:R,pastureIDSnapshot:UUID:O,pastureNameSnapshot:String:R,pastureArchivedAt:Date:O",
+    "FieldCheckAnimalCheck": "id:UUID:O,animalIDSnapshot:UUID:O,rosterTagNumberSnapshot:String:R,rosterTagColorIDSnapshot:UUID:O,damRosterTagNumberSnapshot:String:O,damRosterTagColorIDSnapshot:UUID:O,animalNameSnapshot:String:R,animalSexRawValueSnapshot:String:R,animalTypeRawValueSnapshot:String:O,wasExpectedAtStart:Boolean:R,countedAt:Date:O,missingConfirmedAt:Date:O",
+    "FieldCheckFinding": "id:UUID:O,recordedAt:Date:O,typeRawValue:String:O,severityRawValue:String:O,statusRawValue:String:O,note:String:R,animalIDSnapshot:UUID:O,animalDisplayTagNumberSnapshot:String:O,animalDisplayTagColorIDSnapshot:UUID:O,animalNameSnapshot:String:O,pastureNameSnapshot:String:O",
+    "WorkingTreatmentTemplate": "id:UUID:O,name:String:O,itemsData:Binary:O",
+    "WorkingSession": "id:UUID:O,date:Date:O,statusRawValue:String:O,treatmentTemplateNameSnapshot:String:R,plannedTreatmentsData:Binary:O,sourcePastureIDSnapshot:UUID:O,sourcePastureNameSnapshot:String:O",
+    "WorkingQueueItem": "id:UUID:O,statusRawValue:String:O,completedAt:Date:O,animalIDSnapshot:UUID:O,animalTagNumberSnapshot:String:R,animalTagColorIDSnapshot:UUID:O,animalNameSnapshot:String:R,animalSexRawValueSnapshot:String:R,animalDamDisplayTagNumberSnapshot:String:O,animalDamDisplayTagColorIDSnapshot:UUID:O,collectedFromPastureIDSnapshot:UUID:O,collectedFromPastureNameSnapshot:String:O,destinationPastureIDSnapshot:UUID:O,destinationPastureNameSnapshot:String:O",
+    "WorkingTreatmentRecord": "id:UUID:O,date:Date:O,treatmentItemID:UUID:O,itemNameSnapshot:String:O,given:Boolean:R,doseAmount:Double:O,doseUnitRawValue:String:O,administrationRouteRawValue:String:O,animalIDSnapshot:UUID:O",
 }
 
 INDEX_CONTRACT = {
@@ -76,23 +76,23 @@ INDEX_CONTRACT = {
 
 # name:destination:required-or-optional:one-or-many:delete-rule:inverse
 RELATIONSHIP_CONTRACT = {
-    "TagColorDefinition": "herd:Herd:R:1:Nullify:tagColors,tags:AnimalTag:O:M:Nullify:color",
-    "AnimalStatusReference": "herd:Herd:R:1:Nullify:statusReferences,animals:Animal:O:M:Nullify:statusReference",
-    "PastureGroup": "herd:Herd:R:1:Nullify:pastureGroups,pastures:Pasture:O:M:Nullify:group",
-    "Pasture": "herd:Herd:R:1:Nullify:pastures,group:PastureGroup:O:1:Nullify:pastures,animals:Animal:O:M:Nullify:currentPasture,workingSourceSessions:WorkingSession:O:M:Nullify:sourcePasture,workingCollectedQueueItems:WorkingQueueItem:O:M:Nullify:collectedFromPasture,workingDestinationQueueItems:WorkingQueueItem:O:M:Nullify:destinationPasture,fieldCheckSessions:FieldCheckSession:O:M:Nullify:pasture",
-    "Animal": "herd:Herd:R:1:Nullify:animals,statusReference:AnimalStatusReference:O:1:Nullify:animals,currentPasture:Pasture:O:1:Nullify:animals,sire:Animal:O:1:Nullify:sireOffspring,sireOffspring:Animal:O:M:Nullify:sire,dam:Animal:O:1:Nullify:damOffspring,damOffspring:Animal:O:M:Nullify:dam,activeWorkingSession:WorkingSession:O:1:Nullify:activeAnimals,tags:AnimalTag:O:M:Cascade:animal,movementRecords:MovementRecord:O:M:Cascade:animal,statusRecords:StatusRecord:O:M:Cascade:animal,healthRecords:HealthRecord:O:M:Cascade:animal,pregnancyChecks:PregnancyCheck:O:M:Cascade:animal,pregnancyChecksAsSire:PregnancyCheck:O:M:Nullify:sire,fieldCheckAnimalChecks:FieldCheckAnimalCheck:O:M:Nullify:animal,fieldCheckFindings:FieldCheckFinding:O:M:Nullify:animal,workingQueueItems:WorkingQueueItem:O:M:Nullify:animal,workingTreatmentRecords:WorkingTreatmentRecord:O:M:Nullify:animal",
-    "AnimalTag": "herd:Herd:R:1:Nullify:animalTags,color:TagColorDefinition:O:1:Nullify:tags,animal:Animal:R:1:Nullify:tags",
-    "MovementRecord": "herd:Herd:R:1:Nullify:movementRecords,animal:Animal:R:1:Nullify:movementRecords",
-    "StatusRecord": "herd:Herd:R:1:Nullify:statusRecords,animal:Animal:R:1:Nullify:statusRecords",
-    "HealthRecord": "herd:Herd:R:1:Nullify:healthRecords,animal:Animal:R:1:Nullify:healthRecords,workingSession:WorkingSession:O:1:Nullify:healthRecords",
-    "PregnancyCheck": "herd:Herd:R:1:Nullify:pregnancyChecks,animal:Animal:R:1:Nullify:pregnancyChecks,sire:Animal:O:1:Nullify:pregnancyChecksAsSire,workingSession:WorkingSession:O:1:Nullify:pregnancyChecks",
-    "FieldCheckSession": "herd:Herd:R:1:Nullify:fieldCheckSessions,pasture:Pasture:O:1:Nullify:fieldCheckSessions,animalChecks:FieldCheckAnimalCheck:O:M:Cascade:session,findings:FieldCheckFinding:O:M:Cascade:session",
-    "FieldCheckAnimalCheck": "herd:Herd:R:1:Nullify:fieldCheckAnimalChecks,animal:Animal:O:1:Nullify:fieldCheckAnimalChecks,session:FieldCheckSession:R:1:Nullify:animalChecks",
-    "FieldCheckFinding": "herd:Herd:R:1:Nullify:fieldCheckFindings,animal:Animal:O:1:Nullify:fieldCheckFindings,session:FieldCheckSession:R:1:Nullify:findings",
-    "WorkingTreatmentTemplate": "herd:Herd:R:1:Nullify:workingTreatmentTemplates",
-    "WorkingSession": "herd:Herd:R:1:Nullify:workingSessions,sourcePasture:Pasture:O:1:Nullify:workingSourceSessions,activeAnimals:Animal:O:M:Nullify:activeWorkingSession,queueItems:WorkingQueueItem:O:M:Cascade:session,treatmentRecords:WorkingTreatmentRecord:O:M:Cascade:session,healthRecords:HealthRecord:O:M:Cascade:workingSession,pregnancyChecks:PregnancyCheck:O:M:Cascade:workingSession",
-    "WorkingQueueItem": "herd:Herd:R:1:Nullify:workingQueueItems,collectedFromPasture:Pasture:O:1:Nullify:workingCollectedQueueItems,destinationPasture:Pasture:O:1:Nullify:workingDestinationQueueItems,animal:Animal:O:1:Nullify:workingQueueItems,session:WorkingSession:R:1:Nullify:queueItems",
-    "WorkingTreatmentRecord": "herd:Herd:R:1:Nullify:workingTreatmentRecords,animal:Animal:O:1:Nullify:workingTreatmentRecords,session:WorkingSession:R:1:Nullify:treatmentRecords",
+    "TagColorDefinition": "herd:Herd:O:1:Nullify:tagColors,tags:AnimalTag:O:M:Nullify:color",
+    "AnimalStatusReference": "herd:Herd:O:1:Nullify:statusReferences,animals:Animal:O:M:Nullify:statusReference",
+    "PastureGroup": "herd:Herd:O:1:Nullify:pastureGroups,pastures:Pasture:O:M:Nullify:group",
+    "Pasture": "herd:Herd:O:1:Nullify:pastures,group:PastureGroup:O:1:Nullify:pastures,animals:Animal:O:M:Nullify:currentPasture,workingSourceSessions:WorkingSession:O:M:Nullify:sourcePasture,workingCollectedQueueItems:WorkingQueueItem:O:M:Nullify:collectedFromPasture,workingDestinationQueueItems:WorkingQueueItem:O:M:Nullify:destinationPasture,fieldCheckSessions:FieldCheckSession:O:M:Nullify:pasture",
+    "Animal": "herd:Herd:O:1:Nullify:animals,statusReference:AnimalStatusReference:O:1:Nullify:animals,currentPasture:Pasture:O:1:Nullify:animals,sire:Animal:O:1:Nullify:sireOffspring,sireOffspring:Animal:O:M:Nullify:sire,dam:Animal:O:1:Nullify:damOffspring,damOffspring:Animal:O:M:Nullify:dam,activeWorkingSession:WorkingSession:O:1:Nullify:activeAnimals,tags:AnimalTag:O:M:Cascade:animal,movementRecords:MovementRecord:O:M:Cascade:animal,statusRecords:StatusRecord:O:M:Cascade:animal,healthRecords:HealthRecord:O:M:Cascade:animal,pregnancyChecks:PregnancyCheck:O:M:Cascade:animal,pregnancyChecksAsSire:PregnancyCheck:O:M:Nullify:sire,fieldCheckAnimalChecks:FieldCheckAnimalCheck:O:M:Nullify:animal,fieldCheckFindings:FieldCheckFinding:O:M:Nullify:animal,workingQueueItems:WorkingQueueItem:O:M:Nullify:animal,workingTreatmentRecords:WorkingTreatmentRecord:O:M:Nullify:animal",
+    "AnimalTag": "herd:Herd:O:1:Nullify:animalTags,color:TagColorDefinition:O:1:Nullify:tags,animal:Animal:O:1:Nullify:tags",
+    "MovementRecord": "herd:Herd:O:1:Nullify:movementRecords,animal:Animal:O:1:Nullify:movementRecords",
+    "StatusRecord": "herd:Herd:O:1:Nullify:statusRecords,animal:Animal:O:1:Nullify:statusRecords",
+    "HealthRecord": "herd:Herd:O:1:Nullify:healthRecords,animal:Animal:O:1:Nullify:healthRecords,workingSession:WorkingSession:O:1:Nullify:healthRecords",
+    "PregnancyCheck": "herd:Herd:O:1:Nullify:pregnancyChecks,animal:Animal:O:1:Nullify:pregnancyChecks,sire:Animal:O:1:Nullify:pregnancyChecksAsSire,workingSession:WorkingSession:O:1:Nullify:pregnancyChecks",
+    "FieldCheckSession": "herd:Herd:O:1:Nullify:fieldCheckSessions,pasture:Pasture:O:1:Nullify:fieldCheckSessions,animalChecks:FieldCheckAnimalCheck:O:M:Cascade:session,findings:FieldCheckFinding:O:M:Cascade:session",
+    "FieldCheckAnimalCheck": "herd:Herd:O:1:Nullify:fieldCheckAnimalChecks,animal:Animal:O:1:Nullify:fieldCheckAnimalChecks,session:FieldCheckSession:O:1:Nullify:animalChecks",
+    "FieldCheckFinding": "herd:Herd:O:1:Nullify:fieldCheckFindings,animal:Animal:O:1:Nullify:fieldCheckFindings,session:FieldCheckSession:O:1:Nullify:findings",
+    "WorkingTreatmentTemplate": "herd:Herd:O:1:Nullify:workingTreatmentTemplates",
+    "WorkingSession": "herd:Herd:O:1:Nullify:workingSessions,sourcePasture:Pasture:O:1:Nullify:workingSourceSessions,activeAnimals:Animal:O:M:Nullify:activeWorkingSession,queueItems:WorkingQueueItem:O:M:Cascade:session,treatmentRecords:WorkingTreatmentRecord:O:M:Cascade:session,healthRecords:HealthRecord:O:M:Cascade:workingSession,pregnancyChecks:PregnancyCheck:O:M:Cascade:workingSession",
+    "WorkingQueueItem": "herd:Herd:O:1:Nullify:workingQueueItems,collectedFromPasture:Pasture:O:1:Nullify:workingCollectedQueueItems,destinationPasture:Pasture:O:1:Nullify:workingDestinationQueueItems,animal:Animal:O:1:Nullify:workingQueueItems,session:WorkingSession:O:1:Nullify:queueItems",
+    "WorkingTreatmentRecord": "herd:Herd:O:1:Nullify:workingTreatmentRecords,animal:Animal:O:1:Nullify:workingTreatmentRecords,session:WorkingSession:O:1:Nullify:treatmentRecords",
 }
 
 try:
@@ -337,8 +337,15 @@ for name, entity in entities.items():
 
     attributes = {item.get("name"): item for item in entity.findall("attribute")}
     identifier = attributes.get("id")
-    if identifier is None or identifier.get("attributeType") != "UUID" or identifier.get("optional") != "NO":
-        failures.append(f"{name}: id must be a required UUID")
+    # Missing imported UUIDs must remain nullable until domain validation.
+    expected_optional = True
+    if (
+        identifier is None
+        or identifier.get("attributeType") != "UUID"
+        or (identifier.get("optional") == "YES") != expected_optional
+    ):
+        requirement = "optional" if expected_optional else "required"
+        failures.append(f"{name}: id must be an {requirement} UUID")
 
     indexes = {index.get("name"): index for index in entity.findall("fetchIndex")}
     id_index = indexes.get("by_id")
@@ -378,11 +385,11 @@ for name, entity in entities.items():
         if (
             herd is None
             or herd.get("destinationEntity") != "Herd"
-            or herd.get("optional") != "NO"
+            or herd.get("optional") not in ("YES", "NO")
             or herd.get("maxCount") != "1"
             or herd.get("deletionRule") != "Nullify"
         ):
-            failures.append(f"{name}: must have required Nullify Herd scope")
+            failures.append(f"{name}: must have a Nullify Herd scope")
         elif herd_entity is not None:
             inverse = next(
                 (item for item in herd_entity.findall("relationship") if item.get("name") == herd.get("inverseName")),

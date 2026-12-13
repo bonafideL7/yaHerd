@@ -4,7 +4,8 @@ struct PastureTileListView: View {
     @Environment(\.pastureFeatureDependencies) private var pastureDependencies
     private var repository: any PastureListManagingRepository { pastureDependencies.listRepository }
     private var deletionCommand: any PastureDeletionPerforming { pastureDependencies.deletionCommand }
-    @Environment(\.appDataAccessMode) private var dataAccessMode
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
 
     private let model: PastureTileListViewModel
     @Binding private var isManaging: Bool
@@ -115,7 +116,7 @@ struct PastureTileListView: View {
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottomTrailing) {
-            if dataAccessMode.allowsDataMutations && !isManaging && !model.isDeletingPastures {
+            if herdAuthorization.canInsert && !isManaging && !model.isDeletingPastures {
                 PastureAddButton(onAddPasture: model.requestAddPasture)
                     .padding(.trailing, 24)
                     .padding(.bottom, 12)
@@ -133,14 +134,21 @@ struct PastureTileListView: View {
         ) {
             if let pasture = model.pasturePendingDeletion {
                 Button("Delete \(pasture.name)", role: .destructive) {
+                    guard herdAuthorization.canDelete,
+                          let originatingHerdID = model.pendingDeletionHerdID,
+                          let originatingSelectionRevision = model.pendingDeletionSelectionRevision else { return }
                     Task { @MainActor in
                         await model.deletePasture(
                             id: pasture.id,
                             deletionCommand: deletionCommand,
-                            orderingRepository: repository
+                            orderingRepository: repository,
+                            selection: herdSelection,
+                            originatingHerdID: originatingHerdID,
+                            originatingSelectionRevision: originatingSelectionRevision
                         )
                     }
                 }
+                .disabled(!herdAuthorization.canDelete)
             }
 
             Button("Cancel", role: .cancel) {}
@@ -151,7 +159,11 @@ struct PastureTileListView: View {
                 Text("Historical pasture checks will remain available under Archived Pastures.")
             }
         }
-        .task {
+        .onChange(of: herdAuthorization.authorization) { _, _ in
+            if !herdAuthorization.canUpdate { isManaging = false }
+        }
+        .task(id: herdSelection.selectionRevision) {
+            model.configure(selection: herdSelection)
             await model.observe(
                 using: repository,
                 mutationStream: pastureDependencies.mutationStream
@@ -166,23 +178,45 @@ struct PastureTileListView: View {
 
     @ViewBuilder
     private func pastureContent(draggedPasture: Binding<PastureSummary?>) -> some View {
-        if !model.hasLoaded {
+        let originatingSelectionRevision = herdSelection.selectionRevision
+        if !model.hasLoaded || !model.isCurrentHerdSelection {
             initialContentView
         } else if model.items.isEmpty {
-            PastureEmptyStateView(onAddPasture: model.requestAddPasture)
+            PastureEmptyStateView(onAddPasture: { if herdAuthorization.canInsert { model.requestAddPasture() } })
         } else if isManaging {
             PastureManageGrid(
                 items: model.items,
                 draggedPasture: draggedPasture,
-                onDelete: model.requestDelete,
-                onBeginDrag: model.beginDragging,
+                onDelete: { pasture in
+                    guard herdAuthorization.canDelete else { return }
+                    model.requestDelete(
+                        pasture,
+                        originatingSelectionRevision: originatingSelectionRevision
+                    )
+                },
+                onBeginDrag: { pasture in
+                    guard herdAuthorization.canUpdate else { return }
+                    model.beginDragging(
+                        pasture,
+                        originatingSelectionRevision: originatingSelectionRevision
+                    )
+                },
                 onMove: { source, destination in
+                    guard herdAuthorization.canUpdate else { return }
                     withAnimation(.snappy) {
-                        model.moveDraggedPasture(from: source, to: destination)
+                        model.moveDraggedPasture(
+                            from: source,
+                            to: destination,
+                            originatingSelectionRevision: originatingSelectionRevision
+                        )
                     }
                 },
                 onCommitMove: {
-                    model.commitDragOrder(using: repository)
+                    guard herdAuthorization.canUpdate else { return }
+                    model.commitDragOrder(
+                        using: repository,
+                        originatingSelectionRevision: originatingSelectionRevision
+                    )
                 }
             )
         } else if filteredItems.isEmpty {
@@ -226,7 +260,7 @@ struct PastureTileListView: View {
     }
 
     private func toggleManageMode() {
-        guard dataAccessMode.allowsDataMutations || isManaging else { return }
+        guard herdAuthorization.canUpdate || isManaging else { return }
         withAnimation(.snappy) {
             isManaging.toggle()
         }

@@ -63,6 +63,29 @@ protocol WorkingQueueItemEditSaving {
         inSessionID sessionID: UUID,
         input: WorkingSessionAnimalEditInput
     ) async throws
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws
+}
+
+struct StaleWorkingEditorError: LocalizedError {
+    var errorDescription: String? {
+        "This animal or working session changed or was removed. Your draft is retained; reopen the editor before saving or deleting work."
+    }
+}
+
+extension WorkingQueueItemEditSaving {
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        throw StaleWorkingEditorError()
+    }
 }
 
 @MainActor
@@ -71,10 +94,15 @@ protocol WorkingSessionTreatmentUpdating {
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
     ) async throws
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws
 }
 
 @MainActor
 extension WorkingSessionTreatmentUpdating {
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws {
+        throw StaleWorkingEditorError()
+    }
+
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
@@ -108,11 +136,38 @@ extension WorkingPrimaryTagReplacing {
 @MainActor
 protocol WorkingQueueItemDataDeleting {
     func deleteWorkData(forQueueItemID queueItemID: UUID, inSessionID sessionID: UUID) async throws
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws
+}
+
+extension WorkingQueueItemDataDeleting {
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        throw StaleWorkingEditorError()
+    }
 }
 
 @MainActor
 protocol WorkingSessionDeleting {
     func deleteSession(id: UUID) async throws
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview?
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws
+}
+
+extension WorkingSessionDeleting {
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        throw StaleWorkingSessionError()
+    }
+
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        throw StaleWorkingSessionError()
+    }
 }
 
 @MainActor
@@ -121,15 +176,33 @@ protocol WorkingSessionCompleting {
         id: UUID,
         assignments: [WorkingQueueDestinationAssignment]
     ) async throws
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws
+}
+
+struct StaleWorkingSessionError: LocalizedError {
+    var errorDescription: String? {
+        "This working session changed or was removed. Review the current session before continuing."
+    }
+}
+
+extension WorkingSessionCompleting {
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws {
+        throw StaleWorkingSessionError()
+    }
 }
 
 @MainActor
 protocol WorkingSessionReopening {
     func reopenSession(id: UUID) async throws
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws
 }
 
 @MainActor
 extension WorkingSessionReopening {
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        throw StaleWorkingSessionError()
+    }
+
     func reopenSession(id: UUID) async throws {
         throw WorkingRepositoryError.sessionReopenUnavailable
     }
@@ -144,6 +217,19 @@ protocol WorkingTreatmentTemplateCreating {
 @MainActor
 protocol WorkingTreatmentTemplateUpdating {
     func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem]) throws
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws
+}
+
+struct StaleTreatmentTemplateEditError: LocalizedError {
+    var errorDescription: String? {
+        "This treatment set changed or was removed. Your draft is retained; reopen it before saving."
+    }
+}
+
+extension WorkingTreatmentTemplateUpdating {
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        throw StaleTreatmentTemplateEditError()
+    }
 }
 
 @MainActor

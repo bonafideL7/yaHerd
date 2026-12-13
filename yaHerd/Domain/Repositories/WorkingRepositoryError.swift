@@ -23,6 +23,7 @@ enum WorkingRepositoryError: LocalizedError, Equatable {
     case sessionAlreadyFinished
     case duplicateQueueItemAssignments
     case assignmentSetDoesNotMatchSession
+    case conflictingSessionMembership
 
     var errorDescription: String? {
         switch self {
@@ -70,6 +71,8 @@ enum WorkingRepositoryError: LocalizedError, Equatable {
             return "A destination was provided more than once for the same animal."
         case .assignmentSetDoesNotMatchSession:
             return "Destination assignments must match every animal in the working session."
+        case .conflictingSessionMembership:
+            return "This working session has conflicting or incomplete animal membership. Allow iCloud to synchronize and review the session before trying again."
         }
     }
 }

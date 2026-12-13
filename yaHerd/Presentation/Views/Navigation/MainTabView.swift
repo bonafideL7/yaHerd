@@ -6,37 +6,44 @@ import UIKit
 struct MainTabView: View {
     @Environment(AppNavigationState.self) private var navigation
     @Environment(ApplicationSettings.self) private var applicationSettings
+    @Environment(AppCurrentHerdSelection.self) private var herdSelection
+
+    private var hasSelectedHerd: Bool { herdSelection.currentHerdID != nil }
 
     var body: some View {
-        @Bindable var navigation = navigation
-        TabView(selection: $navigation.selectedTab) {
+        TabView(selection: Binding<AppTab>(
+            get: { hasSelectedHerd ? navigation.selectedTab : .home },
+            set: { if hasSelectedHerd { navigation.selectedTab = $0 } }
+        )) {
             Tab("Home", systemImage: "house", value: AppTab.home) {
                 HomeTabRootView()
             }
 
-            if applicationSettings.isDashboardEnabled {
-                Tab("Dashboard", systemImage: "rectangle.3.group", value: AppTab.dashboard) {
-                    DashboardTabRootView()
+            if hasSelectedHerd {
+                if applicationSettings.isDashboardEnabled {
+                    Tab("Dashboard", systemImage: "rectangle.3.group", value: AppTab.dashboard) {
+                        DashboardTabRootView()
+                    }
                 }
-            }
 
-            Tab(value: AppTab.herd) {
-                HerdTabRootView(tab: .herd)
-            } label: {
-                Label {
-                    Text("YaHerd")
-                } icon: {
-                    yaherdTabIcon
+                Tab(value: AppTab.herd) {
+                    HerdTabRootView(tab: .herd)
+                } label: {
+                    Label {
+                        Text("YaHerd")
+                    } icon: {
+                        yaherdTabIcon
+                    }
                 }
-            }
 
-            Tab("Search", systemImage: "magnifyingglass", value: AppTab.search, role: .search) {
-                HerdTabRootView(tab: .search)
+                Tab("Search", systemImage: "magnifyingglass", value: AppTab.search, role: .search) {
+                    HerdTabRootView(tab: .search)
+                }
             }
         }
         .tabViewSearchActivation(.searchTabSelection)
         .yaherdTabBarMinimizeBehavior()
-        .yaherdTabViewBottomAccessory(isVisible: navigation.showsAnimalListAccessory) {
+        .yaherdTabViewBottomAccessory(isVisible: hasSelectedHerd && navigation.showsAnimalListAccessory) {
             HerdTabBottomAccessory()
         }
         .appNavigationPresentations()

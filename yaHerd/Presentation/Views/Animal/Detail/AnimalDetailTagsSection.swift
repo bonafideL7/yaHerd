@@ -8,9 +8,20 @@ struct AnimalDetailTagsSection: View {
     @EnvironmentObject private var tagColorLibrary: TagColorLibraryStore
 
     let detail: AnimalDetailSnapshot
+    var onResolvePrimary: ((UUID?) -> Void)? = nil
 
     var body: some View {
         Section("Tags") {
+            if detail.hasPrimaryTagConflict {
+                if detail.activeTags.isEmpty {
+                    Label("Retired tags cannot be primary.", systemImage: "exclamationmark.triangle")
+                    if let onResolvePrimary {
+                        Button("Clear Retired Primary Flags") { onResolvePrimary(nil) }
+                    }
+                } else {
+                    Label("Primary tag conflict. Choose the correct active tag to resolve it.", systemImage: "exclamationmark.triangle")
+                }
+            }
             if detail.activeTags.isEmpty {
                 Text("No active tags")
                     .foregroundStyle(.secondary)
@@ -19,6 +30,9 @@ struct AnimalDetailTagsSection: View {
                     tagRow(for: tag)
                         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                         .alignmentGuide(.listRowSeparatorTrailing) { d in d.width }
+                    if detail.hasPrimaryTagConflict, let onResolvePrimary {
+                        Button("Make \(tag.normalizedNumber) Primary") { onResolvePrimary(tag.id) }
+                    }
                 }
             }
 

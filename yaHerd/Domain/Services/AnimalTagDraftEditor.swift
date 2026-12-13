@@ -105,6 +105,11 @@ enum AnimalTagDraftEditor {
         return promoteTag(in: retiredTags, tagID: firstActiveID)
     }
 
+    static func clearRetiredPrimaryFlags(in tags: [AnimalTagSnapshot]) -> [AnimalTagSnapshot] {
+        guard !tags.contains(where: \.isActive) else { return tags }
+        return clearPrimary(in: tags)
+    }
+
     static func primaryTag(in tags: [AnimalTagSnapshot]) -> AnimalTagSnapshot? {
         tags.first { $0.isActive && $0.isPrimary }
     }

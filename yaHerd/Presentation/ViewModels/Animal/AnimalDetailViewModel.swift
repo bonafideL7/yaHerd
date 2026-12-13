@@ -18,6 +18,45 @@ final class AnimalDetailViewModel {
     var pendingScrollTarget: AnimalEditorScrollTarget?
     var preparedOffspringEditor: PreparedAnimalEditor?
 
+    @ObservationIgnored private var editingBaseline: AnimalDetailSnapshot?
+    @ObservationIgnored private var editingHerdID: UUID?
+    @ObservationIgnored private var editingSelectionRevision: UInt64?
+    @ObservationIgnored private var viewingHerdID: UUID?
+    @ObservationIgnored private var viewingSelectionRevision: UInt64?
+    @ObservationIgnored private var hasCapturedViewingSelection = false
+
+    func captureViewingSelection(_ selection: AppCurrentHerdSelection) {
+        guard !hasCapturedViewingSelection else { return }
+        hasCapturedViewingSelection = true
+        viewingHerdID = selection.currentHerdID
+        viewingSelectionRevision = selection.selectionRevision
+    }
+
+    func isViewingSelectionCurrent(_ selection: AppCurrentHerdSelection) -> Bool {
+        guard let viewingHerdID, let viewingSelectionRevision else { return false }
+        return selection.currentHerdID == viewingHerdID
+            && selection.selectionRevision == viewingSelectionRevision
+    }
+
+    /// Retained detail views may not present a record from an obsolete Herd selection.
+    func presentationDetail(for selection: AppCurrentHerdSelection) -> AnimalDetailSnapshot? {
+        guard isViewingSelectionCurrent(selection) else { return nil }
+        return detail
+    }
+
+    var viewingSelectionIdentity: (herdID: UUID, revision: UInt64)? {
+        guard let viewingHerdID, let viewingSelectionRevision else { return nil }
+        return (viewingHerdID, viewingSelectionRevision)
+    }
+
+    private func validateViewingSelection(_ selection: AppCurrentHerdSelection) -> Bool {
+        guard isViewingSelectionCurrent(selection) else {
+            errorMessage = "The selected Herd changed. Reopen this animal before making changes."
+            return false
+        }
+        return true
+    }
+
     func load(
         animalID: UUID,
         using repository: any AnimalDetailRepository,
@@ -30,6 +69,11 @@ final class AnimalDetailViewModel {
         do {
             let loadedDetail = try repository.fetchAnimalDetail(id: animalID)
             detail = loadedDetail
+            errorMessage = nil
+            if isEditing, let baseline = editingBaseline,
+               loadedDetail.map({ Self.editableValuesChanged(from: baseline, to: $0) }) != false {
+                errorMessage = "This animal changed or was removed. Your draft is retained; cancel editing and reopen it before saving."
+            }
             preparedOffspringEditor = try PrepareOffspringDraftUseCase(repository: repository).execute(forDamID: animalID)
             if let loadedDetail, !isEditing {
                 form.populate(from: loadedDetail)
@@ -40,8 +84,18 @@ final class AnimalDetailViewModel {
         }
     }
 
-    func beginEditing() {
-        guard let detail else { return }
+    var hasUnsavedEdits: Bool {
+        guard let baseline = editingBaseline ?? detail else { return false }
+        return form.draft.hasChanges(comparedTo: baseline) ||
+            draftTags != (baseline.activeTags + baseline.inactiveTags)
+    }
+
+    func beginEditing(selection: AppCurrentHerdSelection) {
+        guard validateViewingSelection(selection),
+              let detail, let herdID = selection.currentHerdID else { return }
+        editingBaseline = detail
+        editingHerdID = herdID
+        editingSelectionRevision = selection.selectionRevision
         form.populate(from: detail)
         draftTags = detail.activeTags + detail.inactiveTags
         pendingScrollTarget = nil
@@ -49,6 +103,9 @@ final class AnimalDetailViewModel {
     }
 
     func cancelEditing() {
+        editingBaseline = nil
+        editingHerdID = nil
+        editingSelectionRevision = nil
         guard let detail else {
             draftTags = []
             pendingScrollTarget = nil
@@ -61,16 +118,36 @@ final class AnimalDetailViewModel {
         isEditing = false
     }
 
-    func save(animalID: UUID, defaultTagColorID: UUID?, using repository: any AnimalDetailRepository) {
-        guard detail != nil else { return }
+    func save(
+        animalID: UUID,
+        defaultTagColorID: UUID?,
+        using repository: any AnimalDetailRepository,
+        selection: AppCurrentHerdSelection
+    ) {
+        guard isEditing,
+              detail?.id == animalID,
+              let editingHerdID,
+              let editingSelectionRevision,
+              selection.currentHerdID == editingHerdID,
+              selection.selectionRevision == editingSelectionRevision else {
+            errorMessage = "The selected Herd or animal changed. Reopen the editor before saving."
+            return
+        }
 
         do {
+            guard let baseline = editingBaseline,
+                  let current = try repository.fetchAnimalDetail(id: animalID),
+                  !Self.editableValuesChanged(from: baseline, to: current) else {
+                errorMessage = "This animal changed or was removed. Your draft is retained; reopen the editor before saving."
+                return
+            }
             let input = try form.makeInput(defaultTagColorID: defaultTagColorID)
             let updated = try UpdateAnimalWithTagsUseCase(repository: repository).execute(
                 animalID: animalID,
                 input: input,
                 desiredTags: draftTags,
-                defaultTagColorID: defaultTagColorID
+                defaultTagColorID: defaultTagColorID,
+                expected: current
             )
 
             detail = updated
@@ -78,9 +155,36 @@ final class AnimalDetailViewModel {
             draftTags = updated.activeTags + updated.inactiveTags
             pendingScrollTarget = nil
             isEditing = false
+            self.editingBaseline = nil
+            self.editingHerdID = nil
+            self.editingSelectionRevision = nil
+            errorMessage = nil
         } catch {
             errorMessage = UserVisibleErrorMessage.make(error)
         }
+    }
+
+    /// Compare persisted editable fields, not derived ages, counts or labels.
+    static func editableValuesChanged(
+        from baseline: AnimalDetailSnapshot, to current: AnimalDetailSnapshot
+    ) -> Bool {
+        baseline.name != current.name ||
+            baseline.displayTagNumber != current.displayTagNumber ||
+            baseline.displayTagColorID != current.displayTagColorID ||
+            baseline.sex != current.sex ||
+            baseline.birthDate != current.birthDate ||
+            baseline.status != current.status ||
+            baseline.pastureID != current.pastureID ||
+            baseline.sireID != current.sireID || baseline.sire != current.sire ||
+            baseline.damID != current.damID || baseline.dam != current.dam ||
+            baseline.distinguishingFeatures != current.distinguishingFeatures ||
+            baseline.saleDate != current.saleDate || baseline.salePrice != current.salePrice ||
+            baseline.reasonSold != current.reasonSold ||
+            baseline.deathDate != current.deathDate || baseline.causeOfDeath != current.causeOfDeath ||
+            baseline.statusReferenceID != current.statusReferenceID ||
+            baseline.isArchived != current.isArchived ||
+            baseline.activeTags != current.activeTags ||
+            baseline.inactiveTags != current.inactiveTags
     }
 
     func addTag(animalID: UUID, number: String, colorID: UUID?, isPrimary: Bool, using repository: any AnimalDetailRepository) {
@@ -177,9 +281,15 @@ final class AnimalDetailViewModel {
         return detail.sex == .female && !detail.isArchived && detail.status == .active
     }
 
-    func beginEditingStatus(_ status: AnimalStatus? = nil) {
-        guard let detail else { return }
-
+    func beginEditingStatus(
+        _ status: AnimalStatus? = nil,
+        selection: AppCurrentHerdSelection
+    ) {
+        guard validateViewingSelection(selection),
+              let detail, let herdID = selection.currentHerdID else { return }
+        editingBaseline = detail
+        editingHerdID = herdID
+        editingSelectionRevision = selection.selectionRevision
         form.populate(from: detail)
         draftTags = detail.activeTags + detail.inactiveTags
 
@@ -211,10 +321,15 @@ final class AnimalDetailViewModel {
     func archive(
         animalID: UUID,
         using repository: any AnimalDetailRepository,
-        pastureRepository: any PastureReferenceDataReader
+        pastureRepository: any PastureReferenceDataReader,
+        selection: AppCurrentHerdSelection
     ) {
+        guard validateViewingSelection(selection) else { return }
         do {
             try repository.archive(ids: [animalID])
+            // This local command intentionally changes the archive state.
+            // End the edit only after the write succeeds, before reloading.
+            if isEditing { cancelEditing() }
             load(animalID: animalID, using: repository, pastureRepository: pastureRepository)
         } catch {
             errorMessage = UserVisibleErrorMessage.make(error)
@@ -224,10 +339,15 @@ final class AnimalDetailViewModel {
     func restore(
         animalID: UUID,
         using repository: any AnimalDetailRepository,
-        pastureRepository: any PastureReferenceDataReader
+        pastureRepository: any PastureReferenceDataReader,
+        selection: AppCurrentHerdSelection
     ) {
+        guard validateViewingSelection(selection) else { return }
         do {
             try repository.restore(ids: [animalID])
+            // This local command intentionally changes the archive state.
+            // End the edit only after the write succeeds, before reloading.
+            if isEditing { cancelEditing() }
             load(animalID: animalID, using: repository, pastureRepository: pastureRepository)
         } catch {
             errorMessage = UserVisibleErrorMessage.make(error)
@@ -236,8 +356,10 @@ final class AnimalDetailViewModel {
 
     func preparePermanentDeleteReview(
         animalID: UUID,
-        using repository: any AnimalDetailRepository
+        using repository: any AnimalDetailRepository,
+        selection: AppCurrentHerdSelection
     ) -> AnimalDetailSnapshot? {
+        guard validateViewingSelection(selection) else { return nil }
         do {
             let currentDetail = try fetchArchivedDetail(animalID: animalID, using: repository)
             detail = currentDetail
@@ -249,10 +371,18 @@ final class AnimalDetailViewModel {
         }
     }
 
-    func delete(animalID: UUID, using repository: any AnimalDetailRepository) {
+    func delete(
+        animalID: UUID,
+        expected: AnimalDetailSnapshot,
+        using repository: any AnimalDetailRepository,
+        selection: AppCurrentHerdSelection
+    ) {
+        guard validateViewingSelection(selection) else { return }
         do {
-            _ = try fetchArchivedDetail(animalID: animalID, using: repository)
-            try repository.delete(ids: [animalID])
+            guard expected.id == animalID else {
+                throw AnimalAggregateTransactionError.staleRevision(animalID: animalID)
+            }
+            try repository.deleteReviewedAnimal(expected)
             didDelete = true
             errorMessage = nil
         } catch {

@@ -63,6 +63,26 @@ struct MutationPublishingAnimalRepository: AnimalRepository {
         return result
     }
 
+    func updateWithTags(id: UUID, input: AnimalInput, tags: [AnimalTagTransactionState], expected: AnimalDetailSnapshot) throws -> AnimalDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.updateWithTags(id: id, input: input, tags: tags, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+        return result
+    }
+
+    func resolvePrimaryTagConflict(expected: AnimalDetailSnapshot, primaryTagID: UUID?) throws -> AnimalDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.resolvePrimaryTagConflict(expected: expected, primaryTagID: primaryTagID)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+        return result
+    }
+
+    func deleteReviewedAnimal(_ expected: AnimalDetailSnapshot) throws {
+        try writePolicy.validateCanWrite()
+        try base.deleteReviewedAnimal(expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+    }
+
     func delete(ids: [UUID]) throws {
         try writePolicy.validateCanWrite()
         try base.delete(ids: ids)
@@ -166,6 +186,13 @@ struct MutationPublishingPastureRepository: PastureRepository {
         return result
     }
 
+    func update(id: UUID, input: PastureInput, expected: PastureInput) throws -> PastureDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.update(id: id, input: input, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .pasture)
+        return result
+    }
+
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot {
         try writePolicy.validateCanWrite()
         let result = try base.update(id: id, input: input)
@@ -188,6 +215,13 @@ struct MutationPublishingPastureRepository: PastureRepository {
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
         try writePolicy.validateCanWrite()
         let result = try base.createGroup(input: input)
+        mutationRecorder.recordSuccessfulMutation(reason: .pasture)
+        return result
+    }
+
+    func updateGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.updateGroup(id: id, input: input, expected: expected)
         mutationRecorder.recordSuccessfulMutation(reason: .pasture)
         return result
     }
@@ -293,9 +327,22 @@ struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
+    func updateQuickAnimalTypeCounts(sessionID: UUID, counts: [AnimalType: Int], expectedCounts: [AnimalType: Int]) async throws -> [AnimalType: Int] {
+        try writePolicy.validateCanWrite()
+        let saved = try await base.updateQuickAnimalTypeCounts(sessionID: sessionID, counts: counts, expectedCounts: expectedCounts)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+        return saved
+    }
+
     func updateNotes(sessionID: UUID, notes: String) async throws {
         try writePolicy.validateCanWrite()
         try await base.updateNotes(sessionID: sessionID, notes: notes)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func updateNotes(sessionID: UUID, notes: String, expectedNotes: String) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.updateNotes(sessionID: sessionID, notes: notes, expectedNotes: expectedNotes)
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
@@ -351,6 +398,24 @@ struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
+    func updateFinding(sessionID: UUID, findingID: UUID, input: FieldCheckFindingInput, expected: FieldCheckFindingSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.updateFinding(sessionID: sessionID, findingID: findingID, input: input, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func updateFindingStatus(sessionID: UUID, findingID: UUID, status: FieldCheckFindingStatus, expected: FieldCheckFindingSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.updateFindingStatus(sessionID: sessionID, findingID: findingID, status: status, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func deleteFinding(sessionID: UUID, findingID: UUID, expected: FieldCheckFindingSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.deleteFinding(sessionID: sessionID, findingID: findingID, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
     func deleteFinding(sessionID: UUID, findingID: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.deleteFinding(sessionID: sessionID, findingID: findingID)
@@ -360,6 +425,18 @@ struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
     func completeSession(id: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.completeSession(id: id)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func completeSession(id: UUID, review: FieldCheckCompletionReview) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.completeSession(id: id, review: review)
+        mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
+    }
+
+    func reopenSession(id: UUID, expectedCompletedAt: Date) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.reopenSession(id: id, expectedCompletedAt: expectedCompletedAt)
         mutationRecorder.recordSuccessfulMutation(reason: .fieldCheck)
     }
 
@@ -387,6 +464,21 @@ final class MutationPublishingHerdRepository: HerdRepository {
     }
 
     func fetchCurrentHerd() throws -> HerdSummary { try base.fetchCurrentHerd() }
+
+    func fetchAccessibleHerds() throws -> [AccessibleHerd] {
+        try base.fetchAccessibleHerds()
+    }
+
+    func fetchHerdInventory() throws -> HerdInventory {
+        try base.fetchHerdInventory()
+    }
+
+    func createOwnedHerd(named name: String) async throws -> HerdSummary {
+        try writePolicy.validateCanWrite()
+        let created = try await base.createOwnedHerd(named: name)
+        mutationRecorder.recordSuccessfulMutation(reason: .herd)
+        return created
+    }
 
     func renameCurrentHerd(to name: String) async throws -> HerdSummary {
         try writePolicy.validateCanWrite()
@@ -477,6 +569,12 @@ struct MutationPublishingWorkingRepository: WorkingRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
+    func updateSessionTreatments(id: UUID, plannedTreatments: [WorkingTreatmentPlanItem], expectedTreatments: [WorkingTreatmentPlanItem]) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.updateSessionTreatments(id: id, plannedTreatments: plannedTreatments, expectedTreatments: expectedTreatments)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
     func updateSessionTreatments(
         id: UUID,
         plannedTreatments: [WorkingTreatmentPlanItem]
@@ -537,15 +635,58 @@ struct MutationPublishingWorkingRepository: WorkingRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
+    func saveEdits(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        input: WorkingSessionAnimalEditInput,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.saveEdits(forQueueItemID: queueItemID, inSessionID: sessionID, input: input, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
+    func deleteWorkData(
+        forQueueItemID queueItemID: UUID,
+        inSessionID sessionID: UUID,
+        expected: WorkingQueueItemEditorSnapshot
+    ) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
     func deleteWorkData(forQueueItemID queueItemID: UUID, inSessionID sessionID: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.deleteWorkData(forQueueItemID: queueItemID, inSessionID: sessionID)
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
+    func fetchSessionLifecycleReview(id: UUID) throws -> WorkingSessionLifecycleReview? {
+        try base.fetchSessionLifecycleReview(id: id)
+    }
+
+    func deleteSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.deleteSession(id: id, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
+    func reopenSession(id: UUID, expected: WorkingSessionLifecycleReview) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.reopenSession(id: id, expected: expected)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
     func deleteSession(id: UUID) async throws {
         try writePolicy.validateCanWrite()
         try await base.deleteSession(id: id)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
+    func completeSession(id: UUID, assignments: [WorkingQueueDestinationAssignment], expected: WorkingSessionDetailSnapshot) async throws {
+        try writePolicy.validateCanWrite()
+        try await base.completeSession(id: id, assignments: assignments, expected: expected)
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 
@@ -568,6 +709,12 @@ struct MutationPublishingWorkingRepository: WorkingRepository {
     func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem]) throws {
         try writePolicy.validateCanWrite()
         try base.updateTemplate(id: id, name: name, items: items)
+        mutationRecorder.recordSuccessfulMutation(reason: .working)
+    }
+
+    func updateTemplate(id: UUID, name: String, items: [WorkingTreatmentPlanItem], expected: WorkingTreatmentTemplateDetailSnapshot) throws {
+        try writePolicy.validateCanWrite()
+        try base.updateTemplate(id: id, name: name, items: items, expected: expected)
         mutationRecorder.recordSuccessfulMutation(reason: .working)
     }
 

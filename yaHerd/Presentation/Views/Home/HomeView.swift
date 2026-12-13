@@ -8,6 +8,8 @@ struct HomeView: View {
     @EnvironmentObject var tagColorLibrary: TagColorLibraryStore
     @Environment(ApplicationSettings.self) var applicationSettings
     @Environment(AppNavigationState.self) private var navigation
+    @Environment(AppCurrentHerdSelection.self) var herdSelection
+    @Environment(SelectedHerdAuthorizationController.self) private var herdAuthorization: SelectedHerdAuthorizationController?
 
     @State var viewModel = HomeViewModel()
 
@@ -33,6 +35,11 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                if let restriction = herdAuthorization?.writeRestrictionMessage {
+                    Label(restriction, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                }
                 setupSuggestionsSection
                 homeSummaryCardsSection
                 alertsSection
@@ -55,7 +62,8 @@ struct HomeView: View {
             await viewModel.observe(
                 configuration: configuration,
                 useCase: makeLoadHomeUseCase(),
-                mutationStream: homeDependencies.mutationStream
+                mutationStream: homeDependencies.mutationStream,
+                selection: herdSelection
             )
         }
         .alert("Home Error", isPresented: errorBinding) {
@@ -148,9 +156,10 @@ struct HomeView: View {
     }
 
     func dismissSetupSuggestion(_ id: HomeSetupSuggestionID) {
-        var ids = applicationSettings.homeDismissedSetupSuggestionIDs
+        guard let herdID = herdSelection.currentHerdID else { return }
+        var ids = applicationSettings.dismissedHomeSetupSuggestionIDs(for: herdID)
         ids.insert(id.rawValue)
-        applicationSettings.homeDismissedSetupSuggestionIDs = ids
+        applicationSettings.setDismissedHomeSetupSuggestionIDs(ids, for: herdID)
     }
 
 }
