@@ -21,10 +21,6 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         assembly.contextFactory.beginRuntimeReload()
     }
 
-    func reverifyDeferredAccount() {
-        assembly.contextFactory.reverifyDeferredAccount()
-    }
-
     var usesReplication: Bool { assembly.contextFactory.replicationAccess != nil }
 
     func synchronizeReplication() async {

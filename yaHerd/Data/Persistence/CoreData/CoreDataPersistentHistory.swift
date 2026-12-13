@@ -132,10 +132,6 @@ actor CoreDataPersistentHistoryConsumer {
     // without republishing it in this process. A crash may replay it, never lose it.
     private var pendingCheckpoints: [CoreDataHistoryStore: HistoryCheckpoint] = [:]
 
-    // A successful import can finish without another retained history row.
-    // Previously incomplete reads still need a chance to reload. Remember
-    // acknowledged completions by store identity, not by notification count.
-    private var completedImports: [CoreDataHistoryStore: CloudStoreActivity.Outcome] = [:]
     private var attemptedInspectionRevision: UInt64 = 0
 
     init(contextFactory: CoreDataContextFactory) {
@@ -145,7 +141,6 @@ actor CoreDataPersistentHistoryConsumer {
     func run(
         wakeups: CoreDataHistoryWakeups,
         refreshInventory: @escaping @MainActor @Sendable () -> Bool,
-        reportIntegrity: @escaping @MainActor @Sendable (String, ImportedIntegritySummary?) -> Void = { _, _ in },
         reportInspection: @escaping @MainActor @Sendable (UInt64, [String: ImportedIntegritySummary]?) -> Void = { _, _ in },
         publish: @escaping @MainActor @Sendable (PersistentHistoryChanges) -> Bool
     ) async {
@@ -161,7 +156,7 @@ actor CoreDataPersistentHistoryConsumer {
 
             // One bounded retry handles a transient inventory, fetch, publication
             // or checkpoint failure. Later wakeups and foreground entry can retry.
-            let drained = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
+            let drained = await drain(wakeups: wakeups, publish: publish)
             if !inventoryReady || !drained {
                 ReliabilityLog.persistence.notice(
                     "operation=history-retry inventory_ready=\(inventoryReady) history_drained=\(drained)"
@@ -173,7 +168,7 @@ actor CoreDataPersistentHistoryConsumer {
                 }
                 let retryInventoryReady = await refreshInventory()
                 if !contextFactory.herdImportState.blocksHerdAccess {
-                    let retryDrained = await drain(wakeups: wakeups, reportIntegrity: reportIntegrity, publish: publish)
+                    let retryDrained = await drain(wakeups: wakeups, publish: publish)
                     if !retryInventoryReady || !retryDrained {
                         ReliabilityLog.persistence.warning(
                             "operation=history-retry incomplete inventory_ready=\(retryInventoryReady) history_drained=\(retryDrained)"
@@ -185,7 +180,7 @@ actor CoreDataPersistentHistoryConsumer {
         }
     }
 
-    // Explicit checks use the same consumer as import-triggered inspections.
+    // Explicit integrity checks use the same consumer as persistent history processing.
     // This keeps diagnostic results ordered and allows checking after a local
     // correction even if no additional CloudKit import has completed.
     private func inspectIfRequested(
@@ -217,7 +212,6 @@ actor CoreDataPersistentHistoryConsumer {
 
     private func drain(
         wakeups: CoreDataHistoryWakeups,
-        reportIntegrity: @MainActor @Sendable (String, ImportedIntegritySummary?) -> Void,
         publish: @MainActor @Sendable (PersistentHistoryChanges) -> Bool
     ) async -> Bool {
         let stores: [CoreDataHistoryStore]
@@ -228,8 +222,6 @@ actor CoreDataPersistentHistoryConsumer {
             return false
         }
         pendingCheckpoints = pendingCheckpoints.filter { stores.contains($0.key) }
-        completedImports = completedImports.filter { stores.contains($0.key) }
-        let activity = contextFactory.cloudStoreActivity
         var success = true
         for store in stores {
             if Task.isCancelled || contextFactory.herdImportState.blocksHerdAccess { return true }
@@ -237,37 +229,6 @@ actor CoreDataPersistentHistoryConsumer {
                 let hasMore = try await consume(store, publish: publish)
                 if hasMore {
                     wakeups.requestProcessing()
-                } else if let completion = activity[store.identifier]?.importing,
-                          completion.state == .complete,
-                          completion.endDate != nil,
-                          completion.follows(completedImports[store]) {
-                    // Consume retained history first. An import completion is
-                    // also a retry boundary for previously incomplete reads,
-                    // even when the last page was already acknowledged.
-                    try Task.checkCancellation()
-                    try contextFactory.validateHerdAccess()
-                    guard try contextFactory.historyStores().contains(store) else {
-                        throw CoreDataHistoryError.storeChanged
-                    }
-                    // Inspection is diagnostic, not a publication or repair gate.
-                    // Missing links can still arrive in a later import.
-                    do {
-                        let summary = try await inspectImportedIntegrity(store)
-                        await reportIntegrity(store.identifier, summary)
-                    } catch {
-                        Self.logFailure(error, storeID: store.identifier)
-                        await reportIntegrity(store.identifier, nil)
-                    }
-                    try Task.checkCancellation()
-                    try contextFactory.validateHerdAccess()
-                    guard await publish(PersistentHistoryChanges(
-                        storeID: store.identifier, entityNames: [], requiresFullRefresh: true
-                    )) else {
-                        throw CoreDataHistoryError.publicationRejected
-                    }
-                    try Task.checkCancellation()
-                    try contextFactory.validateHerdAccess()
-                    completedImports[store] = completion
                 }
             } catch is CancellationError where Task.isCancelled {
                 return true
@@ -284,7 +245,7 @@ actor CoreDataPersistentHistoryConsumer {
         let colorID: UUID?
     }
 
-    /// Inspect a drained store after a successful import without changing records.
+    /// Inspect local records without changing them.
     /// Counts describe the current local graph, not a global consistency guarantee.
     private func inspectImportedIntegrity(_ store: CoreDataHistoryStore) async throws -> ImportedIntegritySummary {
         try contextFactory.validateHerdAccess()

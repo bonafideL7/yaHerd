@@ -385,25 +385,6 @@ final class CoreDataPersistenceAssembly {
         CoreDataPersistenceAssembly(persistence: try await CoreDataPersistentContainer.load(storeURL: storeURL, accessMode: accessMode))
     }
 
-    /// Stage 2 two-store assembly. App startup remains local-only until signed
-    /// CloudKit schema validation and Herd selection are ready. Store descriptions
-    /// stay local to the loader rather than crossing Swift 6 actor boundaries.
-    static func loadCloudKit(
-        storeURL: URL,
-        mirroringEnabled: Bool,
-        allowLocalAdoption: Bool = false,
-        authorization: CloudMirroringAuthorization? = nil
-    ) async throws -> CoreDataPersistenceAssembly {
-        CoreDataPersistenceAssembly(
-            persistence: try await CoreDataPersistentContainer.loadCloudKit(
-                storeURL: storeURL,
-                mirroringEnabled: mirroringEnabled,
-                allowLocalAdoption: allowLocalAdoption,
-                authorization: authorization
-            )
-        )
-    }
-
     static func loadReplication(
         storeURL: URL, authorization: CloudMirroringAuthorization? = nil
     ) async throws -> CoreDataPersistenceAssembly {

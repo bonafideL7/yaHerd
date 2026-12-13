@@ -22,9 +22,6 @@ final class AppRemoteHistoryCoordinator {
                 // unknown cache reads independently of data acknowledgement.
                 herdDirectory.refresh(reportErrors: false) &&
                     !herdDirectory.hasUnresolvedSharingMetadata
-            }, reportIntegrity: { storeID, summary in
-                guard !contextFactory.herdImportState.blocksHerdAccess else { return }
-                herdDirectory.recordImportedIntegrity(storeID: storeID, summary: summary)
             }, reportInspection: { revision, summaries in
                 herdDirectory.recordCompletedIntegrityInspection(
                     revision: revision, summaries: summaries

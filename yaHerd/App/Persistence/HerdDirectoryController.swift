@@ -114,10 +114,6 @@ final class HerdDirectoryController {
 
     var hasObservedIntegrity: Bool { !importedIntegrity.isEmpty }
 
-    func recordImportedIntegrity(storeID: String, summary: ImportedIntegritySummary?) {
-        importedIntegrity[storeID] = summary
-    }
-
     var selectedHerdID: UUID? { selection.currentHerdID }
 
     /// Use the store-qualified root, not a name or an application UUID alone.
