@@ -3453,6 +3453,11 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         coder.finishEncoding()
         let version = HerdTransferVersion(value: value, systemFields: coder.encodedData, changeTag: changeTag)
         if state.zones[zone]?.refreshRequired == true {
+            // Observing a remote record revokes creation authorization even
+            // if the refresh is interrupted or the zone subsequently vanishes.
+            if state.zones[zone]?.mayCreate == true {
+                try updateZone(zone) { $0.mayCreate = false }
+            }
             // Incomplete refreshes never replace the durable remote cache.
             // An expiration during an ordinary fetch has no staging buffer.
             if !isAcknowledgement, refreshRecords[zone] != nil {
