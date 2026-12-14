@@ -92,4 +92,77 @@ final class HerdRecordReconciliationTests: XCTestCase {
         let archive = HerdBackupArchive(createdAt: .now, herds: [original, original])
         XCTAssertThrowsError(try archive.validate())
     }
+
+    func testConfirmedInsertionCanReceiveSubsequentLocalEdit() throws {
+        let base = graph("Original", second: nil)
+        let queued = graph("Pending", second: "New calf")
+        let remote = graph("Original", second: "New calf")
+        let local = graph("Pending", second: "Renamed calf")
+        let result = try HerdRecordGraph.reconcile(
+            base: base, local: local, remote: remote, previouslyQueued: queued,
+            unacknowledged: [.init(entity: "Animal", id: animalID)]
+        )
+        XCTAssertEqual(result, local)
+    }
+
+    func testConfirmedDeletionCanBeFollowedByLocalRecreation() throws {
+        let base = graph("Original")
+        let queued = graph("Pending", second: nil)
+        let remote = graph("Original", second: nil)
+        let local = graph("Pending", second: "Recreated")
+        let result = try HerdRecordGraph.reconcile(
+            base: base, local: local, remote: remote, previouslyQueued: queued,
+            unacknowledged: [.init(entity: "Animal", id: animalID)]
+        )
+        XCTAssertEqual(result, local)
+    }
+
+    func testUnrecognizedPendingIdentityRejectsReconciliation() {
+        let original = graph("Original")
+        XCTAssertThrowsError(try HerdRecordGraph.reconcile(
+            base: original, local: original, remote: original, previouslyQueued: original,
+            unacknowledged: [.init(entity: "Animal", id: UUID())]
+        )) { error in
+            XCTAssertEqual(error as? HerdRecordError, .invalidGraph)
+        }
+    }
+
+    func testConcurrentDeletionAndNewRelationshipCannotProduceDanglingGraph() throws {
+        let base = graph("Original")
+        let target = HerdRecordIdentity(entity: "Animal", id: secondAnimalID)
+        let source = HerdRecordIdentity(entity: "Animal", id: animalID)
+        let remote = HerdRecordGraph.canonical(herdID: herdID, records: base.records.map { record in
+            guard record.identity == source else { return record }
+            var links = record.links
+            links["dam"] = .record(target)
+            return HerdRecord(identity: record.identity, attributes: record.attributes, links: links)
+        })
+        _ = try remote.indexedRecords()
+        XCTAssertThrowsError(try HerdRecordGraph.reconcile(
+            base: base, local: graph("Original", second: nil), remote: remote
+        )) { error in
+            XCTAssertEqual(error as? HerdRecordError, .invalidGraph)
+        }
+    }
+
+    func testGraphRejectsDuplicateRecordIdentity() {
+        let original = graph("Original")
+        let duplicate = HerdRecordGraph.canonical(
+            herdID: herdID, records: original.records + original.records
+        )
+        XCTAssertThrowsError(try duplicate.indexedRecords()) { error in
+            XCTAssertEqual(error as? HerdRecordError, .invalidIdentity)
+        }
+    }
+
+    func testForcedBackupCopyUsesIndependentIdentityEvenWhenOriginalIsAbsent() throws {
+        let original = graph("Original")
+        let archive = HerdBackupArchive(createdAt: .now, herds: [original])
+        let recovered = try XCTUnwrap(archive.recoveryGraphs(existing: [], forceCopies: true).first)
+        XCTAssertNotEqual(recovered.herdID, original.herdID)
+        let index = try recovered.indexedRecords()
+        let child = try XCTUnwrap(index[.init(entity: "Animal", id: animalID)])
+        XCTAssertEqual(child.links["herd"], .record(recovered.rootIdentity))
+        XCTAssertEqual(index[recovered.rootIdentity]?.attributes["name"], .string("North (Recovered)"))
+    }
 }
