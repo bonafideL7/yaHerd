@@ -64,11 +64,10 @@ actor DashboardHomeDerivationActor: DashboardHomeDeriving {
         configuration: DashboardConfiguration,
         now: Date
     ) -> [DashboardPastureItem] {
-        dashboardService.makeSnapshot(
-            records: records,
-            configuration: configuration,
-            now: now
-        ).pastures
+        dashboardService.sortedPastureItems(
+            from: records.pastures,
+            configuration: configuration
+        )
     }
 
     func makeHomeSnapshot(
