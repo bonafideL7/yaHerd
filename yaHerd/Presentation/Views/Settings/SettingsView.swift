@@ -815,9 +815,23 @@ private struct AboutYaHerdView: View {
             }
 
             Section("Data & Privacy") {
-                Text("Herd records are stored locally in yaHerd app data on this device.")
+                Text("Herd records are stored on this device. Optional iCloud synchronization uses Apple’s CloudKit service. Herds you share are available to authorized participants.")
 
-                Text("This build does not include advertising or third-party analytics tracking.")
+                Text("yaHerd does not include advertising, third-party analytics tracking or developer-operated herd data servers.")
+                    .foregroundStyle(.secondary)
+
+                if let url = URL(string: "https://github.com/bonafideL7/yaHerd#privacy") {
+                    Link("Privacy Policy", destination: url)
+                }
+            }
+
+            Section("Support") {
+                if let url = URL(string: "https://github.com/bonafideL7/yaHerd/issues") {
+                    Link("Get Support", destination: url)
+                }
+
+                Text("Support issues are public. Do not include private herd records, account information or backup files.")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
