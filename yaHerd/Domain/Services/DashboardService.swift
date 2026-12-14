@@ -25,41 +25,6 @@ struct DashboardService {
         )
     }
 
-    func makeAnimalList(
-        kind: DashboardAnimalListKind,
-        records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date = .now
-    ) -> [DashboardAnimalItem] {
-        let animals: [DashboardAnimalRecord]
-
-        switch kind {
-        case .active:
-            animals = activeAnimals(in: records)
-        case .workingPen:
-            animals = activeAnimals(in: records).filter { $0.location == .workingPen }
-        case .unassigned:
-            animals = unassignedAnimals(in: records)
-        }
-
-        return sortedAnimalItems(from: animals)
-    }
-
-    func filterPastures(
-        _ items: [DashboardPastureItem],
-        filter: DashboardPastureFilter
-    ) -> [DashboardPastureItem] {
-        switch filter {
-        case .all:
-            return items
-        case .underutilized:
-            return items.filter { $0.isUnderutilized }
-        case .rotationReady:
-            return items.filter { $0.isRotationReady }
-        }
-    }
-
-
     private func overview(
         in records: DashboardRecords,
         pastures: [DashboardPastureItem]

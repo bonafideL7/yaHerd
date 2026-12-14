@@ -181,75 +181,6 @@ actor CoreDataReadModelActor:
         }
     }
 
-    func fetchDashboardAnimalRecords(
-        kind: DashboardAnimalListKind
-    ) async throws -> [DashboardAnimalRecord] {
-
-        return try await performRead { context, herdID, lookup in
-            try Task.checkCancellation()
-            try Self.pinCurrentQueryGenerationIfSupported(in: context)
-            guard let herd = try lookup.herd(id: herdID, in: context) else {
-                throw HerdRepositoryError.missingHerd
-            }
-
-            // The filtered Dashboard Animal lists must reject identities
-            // duplicated by excluded (e.g. archived) selected-Herd records.
-            try Self.validateAnimalApplicationIDs(
-                herd: herd, herdID: herdID, in: context
-            )
-            try Self.validateAnimalListQueryIntegrity(
-                query: nil, herd: herd, herdID: herdID, in: context
-            )
-            try Self.validateAnimalListTagIntegrity(
-                herd: herd, herdID: herdID, in: context
-            )
-
-            let request = NSFetchRequest<CDAnimal>(
-                entityName: CDAnimal.coreDataEntityName
-            )
-            try CoreDataLookup().scope(request, toHerd: herd, in: context)
-            request.predicate = Self.dashboardAnimalPredicate(
-                kind: kind,
-                herd: herd
-            )
-            request.relationshipKeyPathsForPrefetching =
-                Self.dashboardAnimalPrefetchPaths
-
-            let animals = try context.fetch(request)
-            try CoreDataAnimalMutation.validateUniqueApplicationIDs(
-                animals,
-                herdID: herdID
-            )
-            return try Self.dashboardAnimalRecords(
-                animals,
-                herdID: herdID
-            )
-        }
-    }
-
-    func fetchDashboardPastureRecords() async throws -> [DashboardPastureRecord] {
-
-        return try await performRead { context, herdID, lookup in
-            try Task.checkCancellation()
-            // Group identity validation and all resident count queries must
-            // observe the same committed store generation.
-            try Self.pinCurrentQueryGenerationIfSupported(in: context)
-            guard let herd = try lookup.herd(id: herdID, in: context) else {
-                throw HerdRepositoryError.missingHerd
-            }
-            // The independent Pasture list must reject Animal UUID collisions
-            // outside its counted active resident cohort, as full Dashboard does.
-            try Self.validateAnimalApplicationIDs(
-                herd: herd, herdID: herdID, in: context
-            )
-            return try Self.dashboardPastureRecords(
-                herd: herd,
-                herdID: herdID,
-                context: context
-            )
-        }
-    }
-
     /// Resolve the unfiltered Animal list in one generation rather than
     /// concatenating independently pinned pages across concurrent writes.
     func fetchAnimalSummarySnapshot() async throws -> [AnimalSummary] {
@@ -1548,36 +1479,6 @@ actor CoreDataReadModelActor:
         "statusRecords"
     ]
 
-    private static func dashboardAnimalPredicate(
-        kind: DashboardAnimalListKind,
-        herd: CDHerd
-    ) -> NSPredicate {
-        let active = NSPredicate(
-            format: "herd == %@ AND isArchived == NO AND statusRawValue == %@",
-            herd,
-            AnimalStatus.active.rawValue
-        )
-        switch kind {
-        case .active:
-            return active
-        case .workingPen:
-            return NSCompoundPredicate(
-                andPredicateWithSubpredicates: [
-                    active,
-                    NSPredicate(format: "activeWorkingSession != nil")
-                ]
-            )
-        case .unassigned:
-            return NSCompoundPredicate(
-                andPredicateWithSubpredicates: [
-                    active,
-                    NSPredicate(format: "activeWorkingSession == nil"),
-                    NSPredicate(format: "currentPasture == nil")
-                ]
-            )
-        }
-    }
-
     private static func dashboardAnimalRecords(
         _ animals: [CDAnimal],
         herdID: UUID
@@ -1668,7 +1569,7 @@ actor CoreDataReadModelActor:
         herd: CDHerd,
         herdID: UUID,
         context: NSManagedObjectContext,
-        herdAnimals: [CDAnimal]? = nil
+        herdAnimals: [CDAnimal]
     ) throws -> [DashboardPastureRecord] {
         try CoreDataAnimalMutation.validateUnownedImportedPastures(herd: herd, in: context)
         try CoreDataAnimalMutation.validateUnownedImportedAnimals(herd: herd, in: context)
@@ -1730,34 +1631,10 @@ actor CoreDataReadModelActor:
             }
         }
 
-        // The full Dashboard already has every selected-Herd Animal. The
-        // standalone Pasture list needs only one resident-cohort fetch, not a
-        // separate COUNT query for each Pasture.
-        let residentCandidates: [CDAnimal]
-        if let herdAnimals {
-            residentCandidates = herdAnimals
-        } else if pastures.isEmpty {
-            residentCandidates = []
-        } else {
-            let residentRequest = NSFetchRequest<CDAnimal>(
-                entityName: CDAnimal.coreDataEntityName
-            )
-            try CoreDataLookup().scope(residentRequest, toHerd: herd, in: context)
-            residentRequest.predicate = NSPredicate(
-                format: """
-                herd == %@ AND currentPasture != nil
-                """,
-                herd
-            )
-            residentRequest.fetchBatchSize = 250
-            residentRequest.relationshipKeyPathsForPrefetching = ["currentPasture"]
-            residentCandidates = try context.fetch(residentRequest)
-        }
-
         // Object IDs disambiguate physical Pastures even when the store
         // contains corrupt duplicate application UUIDs. They stay in Data.
         var activeCountsByPasture: [NSManagedObjectID: Int] = [:]
-        for animal in residentCandidates {
+        for animal in herdAnimals {
             _ = try CoreDataAnimalProjection.birthDate(animal)
             let status = try CoreDataAnimalProjection.status(animal)
             guard !animal.isArchived,

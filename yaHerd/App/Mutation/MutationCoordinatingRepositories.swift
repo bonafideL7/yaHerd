@@ -261,40 +261,6 @@ struct MutationPublishingPastureDeletionCommand: PastureDeletionPerforming {
 }
 
 @MainActor
-struct MutationPublishingDashboardRepository: DashboardRepository {
-    let base: any DashboardRepository
-    let mutationRecorder: any SuccessfulMutationRecording
-    let writePolicy: LocalDataWritePolicy
-
-    func fetchDashboardRecords() throws -> DashboardRecords { try base.fetchDashboardRecords() }
-    func fetchDashboardAnimalRecords(kind: DashboardAnimalListKind) throws -> [DashboardAnimalRecord] {
-        try base.fetchDashboardAnimalRecords(kind: kind)
-    }
-    func fetchDashboardPastureRecords() throws -> [DashboardPastureRecord] {
-        try base.fetchDashboardPastureRecords()
-    }
-
-    func markPastureGrazedToday(id: UUID, on date: Date) throws {
-        try writePolicy.validateCanWrite()
-        try base.markPastureGrazedToday(id: id, on: date)
-        mutationRecorder.recordSuccessfulMutation(reason: .dashboard)
-    }
-}
-
-@MainActor
-struct MutationPublishingPastureGrazingMarker: PastureGrazingMarking {
-    let base: any PastureGrazingMarking
-    let mutationRecorder: any SuccessfulMutationRecording
-    let writePolicy: LocalDataWritePolicy
-
-    func markPastureGrazedToday(id: UUID, on date: Date) throws {
-        try writePolicy.validateCanWrite()
-        try base.markPastureGrazedToday(id: id, on: date)
-        mutationRecorder.recordSuccessfulMutation(reason: .dashboard)
-    }
-}
-
-@MainActor
 struct MutationPublishingFieldCheckRepository: FieldCheckRepository {
     let base: any FieldCheckRepository
     let mutationRecorder: any SuccessfulMutationRecording
