@@ -5,14 +5,16 @@ import XCTest
 
 @MainActor
 final class LocalHerdPersistenceTests: XCTestCase {
-    private func makeAssembly(replication: Bool = false) async throws -> CoreDataPersistenceAssembly {
+    private func makeStoreURL() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("yaHerd-Tests-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
-        let assembly = try await (replication
-            ? CoreDataPersistenceAssembly.loadReplication(storeURL: url)
-            : CoreDataPersistenceAssembly.load(storeURL: url))
+        return directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
+    }
+
+    private func registerTeardown(
+        _ assembly: CoreDataPersistenceAssembly, storeURL: URL, removeDirectory: Bool = true
+    ) {
         let factory = assembly.contextFactory
         addTeardownBlock {
             factory.beginRuntimeReload()
@@ -20,8 +22,18 @@ final class LocalHerdPersistenceTests: XCTestCase {
                 XCTFail("Could not safely detach the temporary SQLite store.")
                 return
             }
-            try FileManager.default.removeItem(at: directory)
+            if removeDirectory {
+                try FileManager.default.removeItem(at: storeURL.deletingLastPathComponent())
+            }
         }
+    }
+
+    private func makeAssembly(replication: Bool = false) async throws -> CoreDataPersistenceAssembly {
+        let url = try makeStoreURL()
+        let assembly = try await (replication
+            ? CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+            : CoreDataPersistenceAssembly.load(storeURL: url))
+        registerTeardown(assembly, storeURL: url)
         return assembly
     }
 
@@ -224,5 +236,161 @@ final class LocalHerdPersistenceTests: XCTestCase {
 
         let backup = try await factory.makeOwnedBackup()
         XCTAssertEqual(try JSONDecoder().decode(HerdBackupArchive.self, from: backup).herds, original.herds)
+    }
+
+    func testOwnedRecordsSurviveCloseAndReopenWithReplicationEnabled() async throws {
+        let url = try makeStoreURL()
+        let initial = try await CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+        registerTeardown(initial, storeURL: url, removeDirectory: false)
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: initial)
+        let herd = try await repository.createOwnedHerd(named: "Before restart")
+        try selection.selectAccessibleHerd(herd.id, from: repository.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: initial).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animalID = UUID()
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: initial)
+        _ = try await animals.createAnimal(.init(
+            animalID: animalID,
+            attributes: attributes(name: "Cow", birthDate: Date(timeIntervalSince1970: 1_600_000_000),
+                                   pastureID: pasture.id),
+            tags: []
+        ))
+        let before = try await initial.contextFactory.makeOwnedBackup()
+        let initialArchive = try JSONDecoder().decode(HerdBackupArchive.self, from: before)
+        initial.contextFactory.beginRuntimeReload()
+        let closed = await initial.contextFactory.closeForRuntimeReload()
+        guard closed else {
+            XCTFail("The original store could not be retired.")
+            return
+        }
+        XCTAssertThrowsError(try initial.contextFactory.makeWriteContext())
+
+        let reopened = try await CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+        registerTeardown(reopened, storeURL: url)
+        let after = try await reopened.contextFactory.makeOwnedBackup()
+        XCTAssertEqual(try JSONDecoder().decode(HerdBackupArchive.self, from: after).herds, initialArchive.herds)
+        let newSelection = AppCurrentHerdSelection()
+        let newRepository = CoreDataHerdRepository(selection: newSelection, assembly: reopened)
+        let available = try newRepository.fetchAccessibleHerds()
+        XCTAssertEqual(available.map(\.id), [herd.id])
+        try newSelection.selectAccessibleHerd(herd.id, from: available)
+        let detail = try XCTUnwrap(
+            CoreDataAnimalRepository(selection: newSelection, assembly: reopened).fetchAnimalDetail(id: animalID)
+        )
+        XCTAssertEqual(detail.pastureID, pasture.id)
+        let access = try XCTUnwrap(reopened.contextFactory.replicationAccess)
+        XCTAssertFalse(access.isAuthorized(access.generation))
+        _ = try await newRepository.renameCurrentHerd(to: "After restart")
+        XCTAssertEqual(try newRepository.fetchCurrentHerd().name, "After restart")
+    }
+
+    func testStaleReplicationGraphCannotOverwriteCommittedLocalEdit() async throws {
+        let assembly = try await makeAssembly()
+        let factory = assembly.contextFactory
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await repository.createOwnedHerd(named: "Original")
+        try selection.selectAccessibleHerd(herd.id, from: repository.fetchAccessibleHerds())
+        let originalCapture = try await factory.captureReplicationHerd(herd.id, shared: false)
+        let baseline = try XCTUnwrap(originalCapture).graph
+        let desired = HerdRecordGraph.canonical(herdID: herd.id, records: baseline.records.map { record in
+            var attributes = record.attributes
+            if record.identity == baseline.rootIdentity { attributes["name"] = .string("Remote") }
+            return HerdRecord(identity: record.identity, attributes: attributes, links: record.links)
+        })
+
+        _ = try await repository.renameCurrentHerd(to: "New local edit")
+        let updatedCapture = try await factory.captureReplicationHerd(herd.id, shared: false)
+        let updated = try XCTUnwrap(updatedCapture).graph
+        let context = try factory.makeWriteContext()
+        // Exercise the real staging boundary independently of CloudKit authorization.
+        try await context.perform {
+            guard let root = try CoreDataLookup().herd(id: herd.id, in: context) else {
+                throw HerdRecordError.invalidGraph
+            }
+            XCTAssertThrowsError(try CoreDataHerdRecords.stage(
+                desired, replacing: baseline, root: root, in: context
+            )) { error in
+                XCTAssertEqual(error as? HerdRecordError, .staleLocalGraph)
+            }
+            XCTAssertFalse(context.hasChanges)
+        }
+        let after = try await factory.captureReplicationHerd(herd.id, shared: false)
+        XCTAssertEqual(after?.graph, updated)
+        XCTAssertEqual(try repository.fetchCurrentHerd().name, "New local edit")
+    }
+
+    func testMalformedAccountBindingBlocksStorageAttachmentWithoutChangingFiles() async throws {
+        let url = try makeStoreURL()
+        let initial = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        registerTeardown(initial, storeURL: url)
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: initial)
+        _ = try await repository.createOwnedHerd(named: "Preserved")
+        initial.contextFactory.beginRuntimeReload()
+        let closed = await initial.contextFactory.closeForRuntimeReload()
+        guard closed else {
+            XCTFail("The original store could not be retired.")
+            return
+        }
+        let bindingURL = url.deletingLastPathComponent().appendingPathComponent("yaHerd-cloud-account.v1")
+        let storeBytes = try Data(contentsOf: url)
+        let malformed = Data("invalid binding".utf8)
+        try malformed.write(to: bindingURL)
+
+        XCTAssertTrue(CloudKitStoreAccountBinding.hasAccountBinding(at: url))
+        XCTAssertNil(CloudKitStoreAccountBinding.boundAccountDigest(at: url))
+        XCTAssertThrowsError(try CloudKitStoreAccountBinding.validateOwnedLocalStore(at: url)) { error in
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .bindingUnavailable)
+        }
+        do {
+            _ = try await CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+            XCTFail("Replication must not attach a malformed binding.")
+        } catch {
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .bindingUnavailable)
+        }
+        do {
+            _ = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: url)
+            XCTFail("Paused CloudKit must not attach a malformed binding.")
+        } catch {
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .bindingUnavailable)
+        }
+        do {
+            _ = try await CoreDataPersistenceAssembly.load(storeURL: url)
+            XCTFail("Local-only mode must not bypass an existing binding.")
+        } catch {
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .mirroredStoreRequiresCloudKit)
+        }
+        XCTAssertEqual(try Data(contentsOf: bindingURL), malformed)
+        XCTAssertEqual(try Data(contentsOf: url), storeBytes)
+    }
+
+    func testUnboundSharedStoreArtifactPreventsLocalAndReplicationAttachment() async throws {
+        let url = try makeStoreURL()
+        let directory = url.deletingLastPathComponent()
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let sharedURL = directory.appendingPathComponent(CoreDataPersistentContainer.sharedStoreFileName)
+        let artifact = URL(fileURLWithPath: sharedURL.path + "-wal")
+        let bytes = Data("retained shared store artifact".utf8)
+        try bytes.write(to: artifact)
+
+        XCTAssertTrue(CloudKitStoreAccountBinding.hasStoreArtifacts(at: sharedURL))
+        XCTAssertTrue(CloudKitStoreAccountBinding.mayContainCloudRecords(at: url))
+        XCTAssertFalse(CloudKitStoreAccountBinding.hasAccountBinding(at: url))
+        do {
+            _ = try await CoreDataPersistenceAssembly.load(storeURL: url)
+            XCTFail("Local-only mode must not open an unbound shared cache.")
+        } catch {
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .mirroredStoreRequiresCloudKit)
+        }
+        do {
+            _ = try await CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+            XCTFail("Replication must not adopt an unbound shared cache.")
+        } catch {
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .unboundMirroredStore)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try Data(contentsOf: artifact), bytes)
     }
 }
