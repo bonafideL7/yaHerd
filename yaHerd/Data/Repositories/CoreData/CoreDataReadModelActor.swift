@@ -364,6 +364,9 @@ actor CoreDataReadModelActor:
             }
             request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
             request.fetchBatchSize = Self.animalLightweightScanBatchSize
+            // Parent options validate the same owned Animal history and relationships
+            // as summaries. Prefetch that graph rather than faulting it per candidate.
+            request.relationshipKeyPathsForPrefetching = Self.animalSummaryPrefetchPaths
 
             var options: [AnimalParentOption] = []
             for animal in try context.fetch(request) {

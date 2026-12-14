@@ -37,6 +37,7 @@ struct AnimalParentPickerView: View {
     }
 
     var body: some View {
+        let visibleOptions = filtered
         NavigationStack {
             List {
                 Section {
@@ -57,14 +58,14 @@ struct AnimalParentPickerView: View {
                         } actions: {
                             Button("Retry") { refreshOptions() }
                         }
-                    } else if viewModel.hasLoaded && filtered.isEmpty {
+                    } else if viewModel.hasLoaded && visibleOptions.isEmpty {
                         ContentUnavailableView(
                             "No Animals Found",
                             systemImage: "tag",
                             description: Text("No parent options match this search.")
                         )
                     } else if viewModel.hasLoaded {
-                        ForEach(filtered) { animal in
+                        ForEach(visibleOptions) { animal in
                             Button {
                                 guard let openedSelectionRevision,
                                       viewModel.hasCurrentOptions(
