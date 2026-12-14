@@ -105,6 +105,31 @@ jobs:
           set -euo pipefail
           bash Scripts/verify-concurrency.sh
 
+      - name: Run application regression tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_concurrency }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVICE_ID="$(xcrun simctl list devices available --json | python3 -c 'import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime in sorted(devices, key=lambda value: tuple(int(part) for part in value.rsplit("iOS-", 1)[-1].split("-") if part.isdigit()), reverse=True):
+              if ".iOS-" not in runtime:
+                  continue
+              for device in devices[runtime]:
+                  if device["name"].startswith("iPhone") and device.get("isAvailable"):
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("No available iPhone simulator")')"
+          xcodebuild \
+            -project yaHerd.xcodeproj \
+            -scheme yaHerd \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath "$GITHUB_WORKSPACE/.build/ConcurrencyDerivedData" \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
       # Standard Debug now compiles the development CloudKit path. Verify
       # the distinct production path whenever relevant files change.
       - name: Detect production iCloud build scope

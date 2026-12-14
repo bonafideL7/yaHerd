@@ -22,7 +22,7 @@ Before changing production code:
 
 ## Production verification
 
-The automated application test suite was intentionally removed. Do not write or restore automated application tests unless explicitly requested by the user.
+Application regression tests are authorized. Restore historical tests only after reviewing their expectations and fixtures against current production behavior and user requirements. Use isolated local stores and deterministic fixtures; do not restore obsolete migration or mirroring assumptions, generated matrices, or redundant contract infrastructure. Run restored tests in the verification workflow. A failing valid test requires investigation of production behavior; do not weaken assertions merely to pass CI.
 
 - Inspect the current production code, affected callers, and behavior before implementing changes. Preserve valid application invariants and transaction semantics.
 - Before submitting a PR, inspect the production diff and use available compilation, architecture checks, and direct execution-path inspection. Every non-draft PR must pass the GitHub Actions production verification workflow. Do not bypass or weaken production checks to obtain a passing result.
