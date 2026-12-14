@@ -744,6 +744,7 @@ private struct RunningAppView: View {
         self.startupStatus = startupStatus ?? runtime.cloudStartupStatus
         self._storageActivity = State(initialValue: StorageActivityController(
             assembly: runtime.persistenceLifetime, activePreference: runtime.activePreference,
+            mutationCenter: runtime.dependencies.applicationMutationCenter,
             startupStatus: startupStatus ?? runtime.cloudStartupStatus, retryStorage: restartStorage
         ))
         self._herdSharing = State(initialValue: HerdSharingController(assembly: runtime.persistenceLifetime))

@@ -87,6 +87,17 @@ struct SettingsView: View {
 
             Section("Storage") {
                 StorageActivityLink()
+                if !dataAccessMode.isRecoveryMode {
+                    NavigationLink {
+                        HerdBackupView()
+                    } label: {
+                        SettingsRow(
+                            title: "Backup & Restore",
+                            subtitle: "Save or recover owned Herd records.",
+                            systemImage: "externaldrive"
+                        )
+                    }
+                }
             }
 
             Section("About") {
