@@ -90,23 +90,18 @@ final class AnimalParentPickerViewModel {
         formattedTag: (AnimalParentOption) -> String
     ) -> [AnimalParentOption] {
         guard hasLoaded else { return [] }
-        // Determine whether the suggested-sex filter is usable once per
-        // render, not once per Animal in a large, complete parent cohort.
-        let hasSuggested = items.contains { suggestedSexes.contains($0.sex) }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The fallback is based on the complete cohort, not search matches.
+        let restrictSexes = !showAllSexes && items.contains { suggestedSexes.contains($0.sex) }
+        guard restrictSexes || !query.isEmpty else { return items }
 
-        return items
-            .filter { animal in
-                guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
-                let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                return animal.displayTagNumber.localizedCaseInsensitiveContains(query)
-                    || animal.displayName.localizedCaseInsensitiveContains(query)
-                    || animal.name.localizedCaseInsensitiveContains(query)
-                    || formattedTag(animal).localizedCaseInsensitiveContains(query)
-            }
-            .filter { animal in
-                guard !showAllSexes else { return true }
-                guard hasSuggested else { return true }
-                return suggestedSexes.contains(animal.sex)
-            }
+        return items.filter { animal in
+            guard !restrictSexes || suggestedSexes.contains(animal.sex) else { return false }
+            guard !query.isEmpty else { return true }
+            return animal.displayTagNumber.localizedCaseInsensitiveContains(query)
+                || animal.displayName.localizedCaseInsensitiveContains(query)
+                || animal.name.localizedCaseInsensitiveContains(query)
+                || formattedTag(animal).localizedCaseInsensitiveContains(query)
+        }
     }
 }
