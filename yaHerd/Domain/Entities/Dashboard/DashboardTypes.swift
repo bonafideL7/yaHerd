@@ -20,23 +20,6 @@ enum DashboardAnimalListKind: String, Hashable, Codable, Sendable {
     }
 }
 
-enum DashboardPastureFilter: CaseIterable, Hashable, Sendable {
-    case all
-    case underutilized
-    case rotationReady
-
-    var label: String {
-        switch self {
-        case .all:
-            return "All"
-        case .underutilized:
-            return "Low"
-        case .rotationReady:
-            return "Ready"
-        }
-    }
-}
-
 enum DashboardAlertSeverity: Hashable, Sendable {
     case info
     case warning

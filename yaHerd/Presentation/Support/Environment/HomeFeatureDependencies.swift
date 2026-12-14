@@ -69,16 +69,6 @@ private struct MissingHomeDashboardQueryReader: DashboardQueryReading {
     func fetchDashboardRecords() async throws -> DashboardRecords {
         throw MissingHomeFeatureDependencyError.dependency("Home dashboard query reader")
     }
-
-    func fetchDashboardAnimalRecords(
-        kind: DashboardAnimalListKind
-    ) async throws -> [DashboardAnimalRecord] {
-        throw MissingHomeFeatureDependencyError.dependency("Home dashboard query reader")
-    }
-
-    func fetchDashboardPastureRecords() async throws -> [DashboardPastureRecord] {
-        throw MissingHomeFeatureDependencyError.dependency("Home dashboard query reader")
-    }
 }
 
 private struct MissingHomeFieldCheckQueryReader: HomeFieldCheckQueryReading {

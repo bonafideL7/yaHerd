@@ -7,19 +7,6 @@ protocol DashboardHomeDeriving: Actor {
         now: Date
     ) -> DashboardSnapshot
 
-    func makeDashboardAnimalList(
-        kind: DashboardAnimalListKind,
-        records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date
-    ) -> [DashboardAnimalItem]
-
-    func makeDashboardPastureList(
-        records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date
-    ) -> [DashboardPastureItem]
-
     func makeHomeSnapshot(
         dashboardRecords: DashboardRecords,
         fieldCheckRecords: HomeFieldCheckRecords,
@@ -42,31 +29,6 @@ actor DashboardHomeDerivationActor: DashboardHomeDeriving {
             records: records,
             configuration: configuration,
             now: now
-        )
-    }
-
-    func makeDashboardAnimalList(
-        kind: DashboardAnimalListKind,
-        records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date
-    ) -> [DashboardAnimalItem] {
-        dashboardService.makeAnimalList(
-            kind: kind,
-            records: records,
-            configuration: configuration,
-            now: now
-        )
-    }
-
-    func makeDashboardPastureList(
-        records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date
-    ) -> [DashboardPastureItem] {
-        dashboardService.sortedPastureItems(
-            from: records.pastures,
-            configuration: configuration
         )
     }
 

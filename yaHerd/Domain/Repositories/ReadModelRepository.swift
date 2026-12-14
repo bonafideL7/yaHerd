@@ -133,8 +133,6 @@ struct HomeFieldCheckRecords: Sendable {
 
 protocol DashboardQueryReading: Sendable {
     func fetchDashboardRecords() async throws -> DashboardRecords
-    func fetchDashboardAnimalRecords(kind: DashboardAnimalListKind) async throws -> [DashboardAnimalRecord]
-    func fetchDashboardPastureRecords() async throws -> [DashboardPastureRecord]
 }
 
 protocol HomeFieldCheckQueryReading: Sendable {

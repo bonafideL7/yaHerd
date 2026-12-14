@@ -53,16 +53,6 @@ struct PastureListLaunchConfiguration: Hashable, Codable {
     static let rotationReady = PastureListLaunchConfiguration(filter: .rotationReady)
     static let missingStockingData = PastureListLaunchConfiguration(filter: .missingStockingData)
 
-    static func dashboard(_ filter: DashboardPastureFilter) -> PastureListLaunchConfiguration {
-        switch filter {
-        case .all:
-            return .all
-        case .underutilized:
-            return .underutilized
-        case .rotationReady:
-            return .rotationReady
-        }
-    }
 }
 
 

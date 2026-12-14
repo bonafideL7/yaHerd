@@ -13,9 +13,6 @@ final class DashboardViewModel {
     private var loadedSelectionRevision: UInt64?
     var errorMessage: String?
     var selectedPastureName: String?
-    var isPresentingAddAnimal = false
-    var isPresentingAddPasture = false
-    var isPresentingNewWorkingSession = false
 
     func observe(
         configuration: DashboardConfiguration,
@@ -60,16 +57,6 @@ final class DashboardViewModel {
                 lastLoadedRevision = revision
             }
         }
-    }
-
-    func loadIfNeeded(
-        configuration: DashboardConfiguration,
-        using repository: any DashboardQueryReading,
-        selection: AppCurrentHerdSelection
-    ) async {
-        resetIfSelectionChanged(selection)
-        guard !hasLoaded else { return }
-        _ = await load(configuration: configuration, using: repository, selection: selection)
     }
 
     @discardableResult
@@ -118,22 +105,6 @@ final class DashboardViewModel {
         }
     }
 
-    func markPastureGrazedToday(
-        pastureID: UUID,
-        configuration: DashboardConfiguration,
-        using repository: any PastureGrazingMarking
-    ) {
-        let date = Date.now
-        do {
-            try repository.markPastureGrazedToday(id: pastureID, on: date)
-            applyPastureGrazedToday(pastureID: pastureID, date: date)
-            errorMessage = nil
-            hasLoaded = true
-        } catch {
-            errorMessage = UserVisibleErrorMessage.make(error)
-        }
-    }
-
     /// A retained Dashboard may be rendered before its selection-change
     /// observer starts. Never present a snapshot from another Herd generation.
     func presentationSnapshot(for selection: AppCurrentHerdSelection) -> DashboardSnapshot? {
@@ -143,28 +114,6 @@ final class DashboardViewModel {
             return nil
         }
         return snapshot
-    }
-
-    func pastures(filteredBy filter: DashboardPastureFilter) -> [DashboardPastureItem] {
-        guard let snapshot else { return [] }
-        return DashboardService().filterPastures(snapshot.pastures, filter: filter)
-    }
-
-    func searchResults(
-        matching query: String,
-        formatter: (DashboardAnimalItem) -> String
-    ) -> [DashboardAnimalItem] {
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty else { return [] }
-        guard let snapshot else { return [] }
-
-        return snapshot.searchableAnimals
-            .filter { animal in
-                animal.displayTagNumber.localizedCaseInsensitiveContains(trimmedQuery)
-                    || formatter(animal).localizedCaseInsensitiveContains(trimmedQuery)
-            }
-            .prefix(10)
-            .map { $0 }
     }
 
     private func loadForRevision(
@@ -223,39 +172,5 @@ final class DashboardViewModel {
                 continuation.resume()
             }
         }
-    }
-
-    private func applyPastureGrazedToday(pastureID: UUID, date: Date) {
-        guard let snapshot else { return }
-
-        let updatedPastures = snapshot.pastures.map { pasture in
-            guard pasture.id == pastureID else { return pasture }
-            return DashboardPastureItem(
-                id: pasture.id,
-                name: pasture.name,
-                activeAnimalCount: pasture.activeAnimalCount,
-                metrics: pasture.metrics,
-                lastGrazedDate: date,
-                restDays: pasture.restDays
-            )
-        }
-
-        let updatedOverview = DashboardOverview(
-            activeAnimalCount: snapshot.overview.activeAnimalCount,
-            workingPenCount: snapshot.overview.workingPenCount,
-            unassignedAnimalCount: snapshot.overview.unassignedAnimalCount,
-            pastureCount: snapshot.overview.pastureCount,
-            underutilizedPastureCount: updatedPastures.filter(\.isUnderutilized).count,
-            rotationReadyPastureCount: updatedPastures.filter(\.isRotationReady).count
-        )
-
-        self.snapshot = DashboardSnapshot(
-            activeSession: snapshot.activeSession,
-            alerts: snapshot.alerts,
-            overview: updatedOverview,
-            analytics: snapshot.analytics,
-            searchableAnimals: snapshot.searchableAnimals,
-            pastures: updatedPastures
-        )
     }
 }
