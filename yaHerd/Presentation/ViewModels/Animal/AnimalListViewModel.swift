@@ -434,15 +434,6 @@ final class AnimalListViewModel {
         derivedStateGeneration += 1
         let generation = derivedStateGeneration
         let itemsSnapshot = items
-        var formattedTags: [AnimalFormattedTagKey: String] = [:]
-        formattedTags.reserveCapacity(itemsSnapshot.count)
-        for animal in itemsSnapshot {
-            let key = AnimalFormattedTagKey(
-                number: animal.displayTagNumber,
-                colorID: animal.displayTagColorID
-            )
-            formattedTags[key] = request.formatTag(key.number, key.colorID)
-        }
         let derivationActor = derivationActor
 
         derivedStateTask = Task { @MainActor [weak self] in
@@ -454,7 +445,23 @@ final class AnimalListViewModel {
                 }
             }
 
-            guard !Task.isCancelled else { return }
+            self?.refreshHerdSelection()
+            guard !Task.isCancelled, self?.derivedStateGeneration == generation else { return }
+
+            // Only text search consumes formatted tags. Resolve them after the
+            // debounce so canceled keystrokes do not traverse the whole herd.
+            var formattedTags: [AnimalFormattedTagKey: String] = [:]
+            if !request.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                formattedTags.reserveCapacity(itemsSnapshot.count)
+                for animal in itemsSnapshot {
+                    let key = AnimalFormattedTagKey(
+                        number: animal.displayTagNumber,
+                        colorID: animal.displayTagColorID
+                    )
+                    formattedTags[key] = request.formatTag(key.number, key.colorID)
+                }
+            }
+
             let snapshot = await derivationActor.makeSnapshot(
                 items: itemsSnapshot,
                 searchText: request.searchText,
@@ -464,6 +471,7 @@ final class AnimalListViewModel {
                 showArchivedRecords: request.showArchivedRecords,
                 formattedTags: formattedTags
             )
+            self?.refreshHerdSelection()
             guard !Task.isCancelled else { return }
             guard let self, generation == self.derivedStateGeneration else { return }
             self.applyDerivedState(snapshot)
