@@ -928,7 +928,6 @@ final class CoreDataAnimalRepository:
         animalID: UUID,
         input: PregnancyCheckInput
     ) throws -> AnimalDetailSnapshot {
-        try ValidationService.validatePregCheck()
         return try performWrite { context, herd in
             let animal = try self.requiredAnimal(
                 id: animalID,

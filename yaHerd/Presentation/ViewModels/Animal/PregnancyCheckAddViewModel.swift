@@ -14,7 +14,7 @@ final class PregnancyCheckAddViewModel {
 
     func save(animalID: UUID, using repository: any AnimalPregnancyCheckAdding) -> Bool {
         do {
-            _ = try AddPregnancyCheckUseCase(repository: repository).execute(
+            _ = try repository.addPregnancyCheck(
                 animalID: animalID,
                 input: PregnancyCheckInput(
                     date: date,
