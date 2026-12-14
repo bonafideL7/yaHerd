@@ -891,8 +891,21 @@ final class CoreDataPersistentContainer {
         return identifier
     }
 
-    func ownedReplicationStoreIdentity() throws -> String {
-        try replicationStoreIdentity(shared: false)
+    /// Restore only into an independent local coordinator. A previously
+    /// bound store must use new Herd identities, even if an original root is
+    /// missing locally, because that identity might still exist in iCloud.
+    func backupRestoreRequiresCopies() throws -> Bool {
+        guard replicationAccess == nil, let storeURL else { throw HerdBackupError.pauseSynchronization }
+        _ = try replicationStoreIdentity(shared: false)
+        if CloudKitStoreAccountBinding.hasAccountBinding(at: storeURL) {
+            try CloudKitStoreAccountBinding.validateOwnedLocalStore(at: storeURL)
+            return true
+        }
+        guard !CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL),
+              !CloudKitStoreAccountBinding.hasStoreArtifacts(
+                  at: storeURL.deletingLastPathComponent().appendingPathComponent(Self.replicationSharedStoreFileName)
+              ) else { throw HerdBackupError.unavailable }
+        return false
     }
 
     var persistentStoreCoordinator: NSPersistentStoreCoordinator {

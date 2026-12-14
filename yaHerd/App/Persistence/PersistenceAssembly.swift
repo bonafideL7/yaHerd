@@ -4,6 +4,9 @@ import SwiftUI
 @MainActor
 protocol PersistenceAssembly {
     var storageActivity: StorageActivitySnapshot { get }
+    var canRestoreOwnedBackup: Bool { get }
+    func makeOwnedBackup() async throws -> Data
+    func restoreOwnedBackup(_ archive: HerdBackupArchive) async throws -> HerdBackupRestoreResult
     func selectedHerdAuthorization(recordIdentity: URL?) -> HerdAuthorization
 
     func manageSelectedHerdSharing(
@@ -94,16 +97,35 @@ final class StorageActivityController {
 
     @ObservationIgnored private let assembly: any PersistenceAssembly
     @ObservationIgnored private let retryStorage: @MainActor () -> Void
+    @ObservationIgnored private let mutationCenter: ApplicationMutationCenter
 
     init(
         assembly: any PersistenceAssembly, activePreference: ICloudStoragePreference,
+        mutationCenter: ApplicationMutationCenter,
         startupStatus: StorageStartupStatus? = nil, retryStorage: @escaping @MainActor () -> Void = {}
     ) {
         self.assembly = assembly
         self.activePreference = activePreference
+        self.mutationCenter = mutationCenter
         self.startupStatus = startupStatus
         self.retryStorage = retryStorage
         snapshot = assembly.storageActivity
+    }
+
+    var canRestoreOwnedBackup: Bool {
+        !activePreference.isEnabled && startupStatus == nil && assembly.canRestoreOwnedBackup
+    }
+
+    func makeOwnedBackup() async throws -> Data {
+        try await assembly.makeOwnedBackup()
+    }
+
+    func restoreOwnedBackup(_ archive: HerdBackupArchive) async throws -> HerdBackupRestoreResult {
+        guard canRestoreOwnedBackup else { throw HerdBackupError.pauseSynchronization }
+        let result = try await assembly.restoreOwnedBackup(archive)
+        mutationCenter.recordSuccessfulMutation(reason: .herd)
+        refresh()
+        return result
     }
 
     func requiresRestart(for preference: ICloudStoragePreference) -> Bool {

@@ -22,6 +22,15 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
     }
 
     var usesReplication: Bool { assembly.contextFactory.replicationAccess != nil }
+    var canRestoreOwnedBackup: Bool { assembly.contextFactory.canRestoreOwnedBackup }
+
+    func makeOwnedBackup() async throws -> Data {
+        try await assembly.contextFactory.makeOwnedBackup()
+    }
+
+    func restoreOwnedBackup(_ archive: HerdBackupArchive) async throws -> HerdBackupRestoreResult {
+        try await assembly.contextFactory.restoreOwnedBackup(archive)
+    }
 
     func synchronizeReplication() async {
         await assembly.contextFactory.synchronizeReplication()

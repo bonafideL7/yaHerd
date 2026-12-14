@@ -316,6 +316,82 @@ final class CoreDataContextFactory: Sendable {
         }
     }
 
+    var canRestoreOwnedBackup: Bool {
+        !recoveryWritesDisabled.withLock({ $0 }) &&
+            (try? persistence.withLock { try $0.backupRestoreRequiresCopies() }) != nil
+    }
+
+    func makeOwnedBackup() async throws -> Data {
+        let identity = try replicationStoreIdentity(shared: false)
+        let context = try makeReadContext()
+        return try await context.perform {
+            guard let coordinator = context.persistentStoreCoordinator,
+                  let store = coordinator.persistentStores.first(where: { $0.identifier == identity }) else {
+                throw HerdBackupError.unavailable
+            }
+            try context.setQueryGenerationFrom(.current)
+            let request = NSFetchRequest<CDHerd>(entityName: CDHerd.coreDataEntityName)
+            request.affectedStores = [store]
+            let roots = try context.fetch(request)
+            guard !roots.isEmpty else { throw HerdBackupError.empty }
+            let graphs = try roots.map { root in
+                _ = try root.toSummary()
+                return try CoreDataHerdRecords.capture(root: root, in: context)
+            }.sorted { $0.herdID.uuidString < $1.herdID.uuidString }
+
+            // Do not report a complete backup if orphaned or otherwise
+            // unreachable records in the owned store were left out.
+            var storedCount = 0
+            for entity in coordinator.managedObjectModel.entities {
+                guard let name = entity.name else { throw HerdBackupError.incompleteStore }
+                let records = NSFetchRequest<NSManagedObject>(entityName: name)
+                records.affectedStores = [store]
+                records.includesSubentities = false
+                storedCount += try context.count(for: records)
+            }
+            guard storedCount == graphs.reduce(0, { $0 + $1.records.count }) else {
+                throw HerdBackupError.incompleteStore
+            }
+            let archive = HerdBackupArchive(createdAt: .now, herds: graphs)
+            try archive.validate()
+            return try JSONEncoder().encode(archive)
+        }
+    }
+
+    func restoreOwnedBackup(_ archive: HerdBackupArchive) async throws -> HerdBackupRestoreResult {
+        try validateWritableMode()
+        let context = try makeWriteContext()
+        return try await context.perform {
+            try self.withCommitGate {
+                do {
+                    try self.validateWritableMode()
+                    let forceCopies = try self.persistence.withLock { try $0.backupRestoreRequiresCopies() }
+                    let store = try self.persistence.withLock { try $0.authorizedNewHerdStore() }
+                    let request = NSFetchRequest<CDHerd>(entityName: CDHerd.coreDataEntityName)
+                    request.affectedStores = [store]
+                    let ids = try context.fetch(request).map { try $0.requiredID() }
+                    guard Set(ids).count == ids.count else { throw HerdRecordError.invalidIdentity }
+                    let graphs = try archive.recoveryGraphs(existing: Set(ids), forceCopies: forceCopies)
+                    try CoreDataHerdRecords.stageNew(graphs, in: store, context: context)
+                    // Recheck the same local-only route before committing.
+                    try self.validateWritableMode()
+                    guard try self.persistence.withLock({ try $0.backupRestoreRequiresCopies() }) == forceCopies else {
+                        throw HerdBackupError.pauseSynchronization
+                    }
+                    try Task.checkCancellation()
+                    try context.save()
+                    return HerdBackupRestoreResult(
+                        restoredCount: graphs.count,
+                        recoveredCopyCount: zip(archive.herds, graphs).filter { $0.0.herdID != $0.1.herdID }.count
+                    )
+                } catch {
+                    context.rollback()
+                    throw error
+                }
+            }
+        }
+    }
+
     struct ReplicationCapture: Sendable {
         let graph: HerdRecordGraph
         let root: URL

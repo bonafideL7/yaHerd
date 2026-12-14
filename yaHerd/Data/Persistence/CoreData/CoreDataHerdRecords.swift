@@ -377,22 +377,41 @@ enum CoreDataHerdRecords {
         _ desired: HerdRecordGraph, in store: NSPersistentStore,
         context: NSManagedObjectContext
     ) throws {
+        try stageNew([desired], in: store, context: context)
+    }
+
+    /// Stage an entire backup as new, independent Herds in one clean
+    /// transaction. Every graph is validated by the same replication mapper.
+    static func stageNew(
+        _ graphs: [HerdRecordGraph], in store: NSPersistentStore,
+        context: NSManagedObjectContext
+    ) throws {
         guard !context.hasChanges, context.parent == nil,
               let coordinator = context.persistentStoreCoordinator,
-              coordinator.persistentStores.contains(where: { $0 === store }) else {
+              coordinator.persistentStores.contains(where: { $0 === store }),
+              Set(graphs.map(\.herdID)).count == graphs.count else {
             throw HerdRecordError.invalidGraph
         }
-        try validate(desired, against: coordinator.managedObjectModel)
-        guard try CoreDataLookup().herd(id: desired.herdID, in: context) == nil else {
-            throw HerdRecordError.staleLocalGraph
-        }
-        try checkNewIdentities(
-            desired.records.filter { $0.identity != desired.rootIdentity },
-            herdID: desired.herdID, store: store, context: context
-        )
-        var objects: [HerdRecordIdentity: NSManagedObject] = [:]
+        var stagedObjects = Set<NSManagedObject>()
         do {
-            try stage(desired, objects: &objects, store: store, in: context)
+            for desired in graphs {
+                try validate(desired, against: coordinator.managedObjectModel)
+                guard try CoreDataLookup().herd(id: desired.herdID, in: context) == nil else {
+                    throw HerdRecordError.staleLocalGraph
+                }
+                try checkNewIdentities(
+                    desired.records.filter { $0.identity != desired.rootIdentity },
+                    herdID: desired.herdID, store: store, context: context
+                )
+                var objects: [HerdRecordIdentity: NSManagedObject] = [:]
+                try stage(desired, objects: &objects, store: store, in: context,
+                          previouslyStaged: stagedObjects)
+                stagedObjects.formUnion(objects.values)
+            }
+            guard context.insertedObjects == stagedObjects,
+                  context.updatedObjects.isEmpty, context.deletedObjects.isEmpty else {
+                throw HerdRecordError.invalidGraph
+            }
         } catch {
             context.rollback()
             throw error
@@ -424,7 +443,8 @@ enum CoreDataHerdRecords {
 
     private static func stage(
         _ desired: HerdRecordGraph, objects: inout [HerdRecordIdentity: NSManagedObject],
-        store: NSPersistentStore, in context: NSManagedObjectContext
+        store: NSPersistentStore, in context: NSManagedObjectContext,
+        previouslyStaged: Set<NSManagedObject> = []
     ) throws {
         let desiredRecords = try desired.indexedRecords()
         // Allocate first so references never require provisional placeholder
@@ -470,7 +490,7 @@ enum CoreDataHerdRecords {
             context.delete(object)
         }
         context.processPendingChanges()
-        let stagedObjects = Set(objects.values)
+        let stagedObjects = Set(objects.values).union(previouslyStaged)
         guard context.insertedObjects.union(context.updatedObjects).union(context.deletedObjects)
             .isSubset(of: stagedObjects) else { throw HerdRecordError.invalidGraph }
         for record in desired.records {
