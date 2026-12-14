@@ -1364,7 +1364,7 @@ enum HerdImportReadiness {
             dashboardRepository: home.dashboardQueryReader,
             fieldCheckRepository: home.homeFieldCheckQueryReader,
             workingRepository: home.homeWorkingQueryReader
-        ).execute(configuration: DashboardConfiguration())
+        ).execute()
     }
 
     static func isImportPending(_ error: Error) -> Bool {

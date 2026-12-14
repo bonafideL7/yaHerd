@@ -3,16 +3,13 @@ import Foundation
 protocol DashboardHomeDeriving: Actor {
     func makeDashboardSnapshot(
         records: DashboardRecords,
-        configuration: DashboardConfiguration,
         now: Date
     ) -> DashboardSnapshot
 
     func makeHomeSnapshot(
         dashboardRecords: DashboardRecords,
         fieldCheckRecords: HomeFieldCheckRecords,
-        treatmentTemplates: [WorkingTreatmentTemplateSummary],
-        configuration: DashboardConfiguration,
-        now: Date
+        treatmentTemplates: [WorkingTreatmentTemplateSummary]
     ) -> HomeSnapshot
 }
 
@@ -22,12 +19,10 @@ actor DashboardHomeDerivationActor: DashboardHomeDeriving {
 
     func makeDashboardSnapshot(
         records: DashboardRecords,
-        configuration: DashboardConfiguration,
         now: Date
     ) -> DashboardSnapshot {
         dashboardService.makeSnapshot(
             records: records,
-            configuration: configuration,
             now: now
         )
     }
@@ -35,9 +30,7 @@ actor DashboardHomeDerivationActor: DashboardHomeDeriving {
     func makeHomeSnapshot(
         dashboardRecords: DashboardRecords,
         fieldCheckRecords: HomeFieldCheckRecords,
-        treatmentTemplates: [WorkingTreatmentTemplateSummary],
-        configuration: DashboardConfiguration,
-        now: Date
+        treatmentTemplates: [WorkingTreatmentTemplateSummary]
     ) -> HomeSnapshot {
         homeService.makeSnapshot(
             dashboardRecords: dashboardRecords,
@@ -45,9 +38,7 @@ actor DashboardHomeDerivationActor: DashboardHomeDeriving {
             openFindings: fieldCheckRecords.openFindings,
             treatmentTemplates: treatmentTemplates,
             openFindingCount: fieldCheckRecords.openFindingCount,
-            hasFieldCheckHistory: fieldCheckRecords.hasHistory,
-            configuration: configuration,
-            now: now
+            hasFieldCheckHistory: fieldCheckRecords.hasHistory
         )
     }
 }

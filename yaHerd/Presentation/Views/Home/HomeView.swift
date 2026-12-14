@@ -30,8 +30,6 @@ struct HomeView: View {
         self.openWorkArea = openWorkArea
     }
 
-    let configuration = DashboardConfiguration()
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -60,7 +58,6 @@ struct HomeView: View {
         }
         .task {
             await viewModel.observe(
-                configuration: configuration,
                 useCase: makeLoadHomeUseCase(),
                 mutationStream: homeDependencies.mutationStream,
                 selection: herdSelection

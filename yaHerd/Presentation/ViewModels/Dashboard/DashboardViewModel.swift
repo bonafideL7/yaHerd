@@ -15,7 +15,6 @@ final class DashboardViewModel {
     var selectedPastureName: String?
 
     func observe(
-        configuration: DashboardConfiguration,
         using repository: any DashboardQueryReading,
         mutationStream: any ApplicationMutationStreaming,
         selection: AppCurrentHerdSelection
@@ -27,7 +26,6 @@ final class DashboardViewModel {
         let startingRevision = mutationStream.homeRevision
         if !hasLoaded || lastLoadedRevision < startingRevision {
             if await loadForRevision(
-                configuration: configuration,
                 using: repository,
                 selection: selection,
                 originatingHerdID: originatingHerdID,
@@ -48,7 +46,6 @@ final class DashboardViewModel {
                     revision: originatingSelectionRevision
                   ) else { return }
             if await loadForRevision(
-                configuration: configuration,
                 using: repository,
                 selection: selection,
                 originatingHerdID: originatingHerdID,
@@ -61,7 +58,6 @@ final class DashboardViewModel {
 
     @discardableResult
     func load(
-        configuration: DashboardConfiguration,
         using repository: any DashboardQueryReading,
         selection: AppCurrentHerdSelection
     ) async -> Bool {
@@ -80,7 +76,7 @@ final class DashboardViewModel {
 
         do {
             let loadedSnapshot = try await LoadDashboardUseCase(repository: repository)
-                .execute(configuration: configuration)
+                .execute()
             try Task.checkCancellation()
             guard isCurrentSelection(
                 selection,
@@ -117,7 +113,6 @@ final class DashboardViewModel {
     }
 
     private func loadForRevision(
-        configuration: DashboardConfiguration,
         using repository: any DashboardQueryReading,
         selection: AppCurrentHerdSelection,
         originatingHerdID: UUID,
@@ -138,7 +133,7 @@ final class DashboardViewModel {
             herdID: originatingHerdID,
             revision: originatingSelectionRevision
         ) else { return false }
-        return await load(configuration: configuration, using: repository, selection: selection)
+        return await load(using: repository, selection: selection)
     }
 
     private func resetIfSelectionChanged(_ selection: AppCurrentHerdSelection) {
