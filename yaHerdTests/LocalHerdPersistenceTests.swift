@@ -393,4 +393,73 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         XCTAssertEqual(try Data(contentsOf: artifact), bytes)
     }
+
+    func testBoundStoreRejectsWrongEnvironmentAndPausedRestoreCreatesIndependentRoots() async throws {
+        let url = try makeStoreURL()
+        let initial = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        registerTeardown(initial, storeURL: url, removeDirectory: false)
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: initial)
+        let existing = try await repository.createOwnedHerd(named: "Existing")
+        let data = try await initial.contextFactory.makeOwnedBackup()
+        let archive = try JSONDecoder().decode(HerdBackupArchive.self, from: data)
+        let absent = try XCTUnwrap(archive.recoveryGraphs(existing: [], forceCopies: true).first)
+        let importArchive = HerdBackupArchive(createdAt: .now, herds: [absent])
+        initial.contextFactory.beginRuntimeReload()
+        let closed = await initial.contextFactory.closeForRuntimeReload()
+        guard closed else {
+            XCTFail("The original store could not be retired.")
+            return
+        }
+
+        // A serialized binding fixture exercises the local disk format only;
+        // it does not prove a CloudKit identity or grant remote authorization.
+        #if DEBUG
+        let environment = "Development"
+        let otherEnvironment = "Production"
+        #else
+        let environment = "Production"
+        let otherEnvironment = "Development"
+        #endif
+        let bindingURL = url.deletingLastPathComponent().appendingPathComponent("yaHerd-cloud-account.v1")
+        let digest = Data(repeating: 42, count: 32)
+        let incorrect = try JSONSerialization.data(withJSONObject: [
+            "accountDigest": digest.base64EncodedString(), "environment": otherEnvironment
+        ])
+        try incorrect.write(to: bindingURL)
+        XCTAssertNil(CloudKitStoreAccountBinding.boundAccountDigest(at: url))
+        XCTAssertThrowsError(try CloudKitStoreAccountBinding.validateOwnedLocalStore(at: url)) { error in
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .differentEnvironment)
+        }
+        do {
+            _ = try await CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+            XCTFail("The wrong CloudKit environment must not attach this store.")
+        } catch {
+            XCTAssertEqual(error as? CloudKitStoreAccessError, .differentEnvironment)
+        }
+        XCTAssertEqual(try Data(contentsOf: bindingURL), incorrect)
+
+        let valid = try JSONSerialization.data(withJSONObject: [
+            "accountDigest": digest.base64EncodedString(), "environment": environment
+        ])
+        try valid.write(to: bindingURL)
+        XCTAssertEqual(CloudKitStoreAccountBinding.boundAccountDigest(at: url), digest)
+        let paused = try await CoreDataPersistenceAssembly.loadPausedCloudKit(storeURL: url)
+        registerTeardown(paused, storeURL: url)
+        let factory = paused.contextFactory
+        XCTAssertNil(factory.replicationAccess)
+        XCTAssertTrue(factory.canRestoreOwnedBackup)
+        let pausedRepository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: paused)
+        XCTAssertEqual(try pausedRepository.fetchAccessibleHerds().map(\.id), [existing.id])
+        let result = try await factory.restoreOwnedBackup(importArchive)
+        XCTAssertEqual(result.restoredCount, 1)
+        XCTAssertEqual(result.recoveredCopyCount, 1)
+        let herds = try pausedRepository.fetchAccessibleHerds()
+        XCTAssertEqual(herds.count, 2)
+        XCTAssertFalse(herds.contains { $0.id == absent.herdID })
+        XCTAssertTrue(herds.contains { $0.id == existing.id })
+        let after = try await factory.makeOwnedBackup()
+        let afterArchive = try JSONDecoder().decode(HerdBackupArchive.self, from: after)
+        XCTAssertEqual(afterArchive.herds.first { $0.herdID == existing.id }, archive.herds.first)
+        XCTAssertEqual(try Data(contentsOf: bindingURL), valid)
+    }
 }
