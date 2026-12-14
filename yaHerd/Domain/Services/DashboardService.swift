@@ -18,7 +18,7 @@ struct DashboardService {
         return DashboardSnapshot(
             activeSession: activeSession(in: records),
             alerts: alerts(in: records, configuration: configuration, now: now),
-            overview: overview(in: records, configuration: configuration, now: now),
+            overview: overview(in: records, pastures: pastures),
             analytics: analyticsService.makeAnalytics(in: records, now: now),
             searchableAnimals: searchableAnimals,
             pastures: pastures
@@ -62,11 +62,9 @@ struct DashboardService {
 
     private func overview(
         in records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date
+        pastures: [DashboardPastureItem]
     ) -> DashboardOverview {
         let active = activeAnimals(in: records)
-        let pastures = sortedPastureItems(from: records.pastures, configuration: configuration)
 
         return DashboardOverview(
             activeAnimalCount: active.count,
@@ -88,7 +86,7 @@ struct DashboardService {
         }
     }
 
-    private func activeSession(in records: DashboardRecords) -> DashboardWorkingSessionSummary? {
+    func activeSession(in records: DashboardRecords) -> DashboardWorkingSessionSummary? {
         records.workingSessions
             .sorted { lhs, rhs in
                 if lhs.date != rhs.date { return lhs.date > rhs.date }
@@ -130,7 +128,7 @@ struct DashboardService {
             }
     }
 
-    private func sortedPastureItems(
+    func sortedPastureItems(
         from pastures: [DashboardPastureRecord],
         configuration: DashboardConfiguration
     ) -> [DashboardPastureItem] {
@@ -158,7 +156,7 @@ struct DashboardService {
             }
     }
 
-    private func alerts(
+    func alerts(
         in records: DashboardRecords,
         configuration: DashboardConfiguration,
         now: Date

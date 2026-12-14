@@ -17,10 +17,9 @@ struct HomeService {
         configuration: DashboardConfiguration,
         now: Date = .now
     ) -> HomeSnapshot {
-        let dashboardSnapshot = dashboardService.makeSnapshot(
-            records: dashboardRecords,
-            configuration: configuration,
-            now: now
+        let pastures = dashboardService.sortedPastureItems(
+            from: dashboardRecords.pastures,
+            configuration: configuration
         )
         let activeAnimalRecords = sortedActiveAnimalRecords(from: dashboardRecords.animals)
         let currentCheckSessions = fieldCheckSessions.filter { !$0.isPastureArchived }
@@ -32,19 +31,19 @@ struct HomeService {
             }
 
         return HomeSnapshot(
-            activeSession: dashboardSnapshot.activeSession,
-            alerts: dashboardSnapshot.alerts,
+            activeSession: dashboardService.activeSession(in: dashboardRecords),
+            alerts: dashboardService.alerts(in: dashboardRecords, configuration: configuration, now: now),
             activeAnimalRecords: activeAnimalRecords,
             activeCheckSessions: activeCheckSessions,
             openFindings: openFindings,
             openFindingCount: openFindingCount ?? openFindings.count,
             flaggedCheckSessions: flaggedCheckSessions(from: currentCheckSessions),
             missingCheckSessions: missingCheckSessions(from: currentCheckSessions),
-            pastureCheckStartPastures: dashboardSnapshot.pastures,
+            pastureCheckStartPastures: pastures,
             workingPenAnimalRecords: activeAnimalRecords.filter { $0.location == .workingPen },
-            rotationReadyPastures: rotationReadyPastures(from: dashboardSnapshot.pastures),
-            underutilizedPastures: underutilizedPastures(from: dashboardSnapshot.pastures),
-            pasturesMissingStockingData: pasturesMissingStockingData(from: dashboardSnapshot.pastures),
+            rotationReadyPastures: rotationReadyPastures(from: pastures),
+            underutilizedPastures: underutilizedPastures(from: pastures),
+            pasturesMissingStockingData: pasturesMissingStockingData(from: pastures),
             unassignedAnimalRecords: activeAnimalRecords.filter { $0.location == .pasture && $0.pastureID == nil },
             missingTagAnimals: activeAnimalRecords.filter { $0.displayTagNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
             unknownSexAnimals: activeAnimalRecords.filter { $0.sex == .unknown },
