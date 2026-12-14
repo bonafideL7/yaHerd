@@ -11,35 +11,122 @@ final class LocalHerdPersistenceTests: XCTestCase {
         return directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
     }
 
+    private func attributes(
+        name: String, birthDate: Date, pastureID: UUID, damID: UUID? = nil
+    ) -> AnimalAggregateAttributes {
+        AnimalAggregateAttributes(
+            name: name, sex: .female, birthDate: birthDate, status: .active,
+            pastureID: pastureID, sireID: nil, damID: damID, distinguishingFeatures: [],
+            saleDate: nil, salePrice: nil, reasonSold: nil, deathDate: nil,
+            causeOfDeath: nil, statusReferenceID: nil
+        )
+    }
+
     func testOwnedHerdCreationAndBackupRestorePreserveExistingRecords() async throws {
         let url = try makeStoreURL()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let assembly = try await CoreDataPersistenceAssembly.load(storeURL: url)
-        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
         let original = try await repository.createOwnedHerd(named: " North ")
         XCTAssertEqual(original.name, "North")
         let before = try repository.fetchAccessibleHerds()
         XCTAssertEqual(before.map(\.id), [original.id])
+        try selection.selectAccessibleHerd(original.id, from: before)
+
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let damID = UUID()
+        let calfID = UUID()
+        _ = try await animals.createAnimal(.init(
+            animalID: damID,
+            attributes: attributes(name: "Dam", birthDate: Date(timeIntervalSince1970: 1_600_000_000),
+                                   pastureID: pasture.id),
+            tags: []
+        ))
+        _ = try await animals.createAnimal(.init(
+            animalID: calfID,
+            attributes: attributes(name: "Calf", birthDate: Date(timeIntervalSince1970: 1_700_000_000),
+                                   pastureID: pasture.id, damID: damID),
+            tags: []
+        ))
+        _ = try animals.addHealthRecord(animalID: calfID, input: .init(
+            date: Date(timeIntervalSince1970: 1_710_000_000), treatment: "Vaccination", notes: "Recorded history"
+        ))
 
         let data = try await assembly.contextFactory.makeOwnedBackup()
         let archive = try JSONDecoder().decode(HerdBackupArchive.self, from: data)
         XCTAssertEqual(archive.herds.map(\.herdID), [original.id])
+        let source = try XCTUnwrap(archive.herds.first)
+        XCTAssertEqual(source.records.filter { $0.identity.entity == "Animal" }.count, 2)
+        XCTAssertEqual(source.records.filter { $0.identity.entity == "HealthRecord" }.count, 1)
         let restored = try await assembly.contextFactory.restoreOwnedBackup(archive)
         XCTAssertEqual(restored.restoredCount, 1)
         XCTAssertEqual(restored.recoveredCopyCount, 1)
         let after = try repository.fetchAccessibleHerds()
         XCTAssertEqual(after.count, 2)
         XCTAssertEqual(after.first(where: { $0.id == original.id })?.summary.name, "North")
-        XCTAssertEqual(after.first(where: { $0.id != original.id })?.summary.name, "North (Recovered)")
+        let recovered = try XCTUnwrap(after.first(where: { $0.id != original.id }))
+        XCTAssertEqual(recovered.name, "North (Recovered)")
+        XCTAssertEqual(recovered.animalRecordCount, 2)
 
-        // A fresh database must recover the same application identity without
-        // requiring a migration, account binding or iCloud connection.
+        // The original graph must be byte-value equivalent, with a separate
+        // new root retaining the same scoped child identities and history.
+        let afterData = try await assembly.contextFactory.makeOwnedBackup()
+        let afterArchive = try JSONDecoder().decode(HerdBackupArchive.self, from: afterData)
+        XCTAssertEqual(afterArchive.herds.first(where: { $0.herdID == original.id }), source)
+        try selection.selectAccessibleHerd(recovered.id, from: after)
+        let recoveredCalf = try XCTUnwrap(animals.fetchAnimalDetail(id: calfID))
+        XCTAssertEqual(recoveredCalf.damID, damID)
+        XCTAssertEqual(recoveredCalf.pastureID, pasture.id)
+        let recoveredGraph = try XCTUnwrap(afterArchive.herds.first(where: { $0.herdID == recovered.id }))
+        let originalHealth = try XCTUnwrap(source.records.first(where: { $0.identity.entity == "HealthRecord" }))
+        let recoveredHealth = try XCTUnwrap(recoveredGraph.indexedRecords()[originalHealth.identity])
+        XCTAssertEqual(recoveredHealth.attributes, originalHealth.attributes)
+        XCTAssertEqual(recoveredHealth.links["animal"], originalHealth.links["animal"])
+        XCTAssertEqual(recoveredHealth.links["herd"], .record(recoveredGraph.rootIdentity))
+
+        // Fresh local storage restores the original application identities.
         let freshURL = try makeStoreURL()
         defer { try? FileManager.default.removeItem(at: freshURL.deletingLastPathComponent()) }
         let fresh = try await CoreDataPersistenceAssembly.load(storeURL: freshURL)
         let imported = try await fresh.contextFactory.restoreOwnedBackup(archive)
         XCTAssertEqual(imported.recoveredCopyCount, 0)
-        let freshRepository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: fresh)
-        XCTAssertEqual(try freshRepository.fetchAccessibleHerds().map(\.id), [original.id])
+        let freshData = try await fresh.contextFactory.makeOwnedBackup()
+        XCTAssertEqual(try JSONDecoder().decode(HerdBackupArchive.self, from: freshData).herds, archive.herds)
+    }
+
+    func testFailedMultiHerdRestoreDoesNotCommitEarlierValidHerd() async throws {
+        let url = try makeStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let assembly = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
+        _ = try await repository.createOwnedHerd(named: "Original")
+        let data = try await assembly.contextFactory.makeOwnedBackup()
+        let baseline = try JSONDecoder().decode(HerdBackupArchive.self, from: data)
+
+        let copy = try XCTUnwrap(baseline.recoveryGraphs(existing: [], forceCopies: true).first)
+        let records = copy.records.map { record in
+            var attributes = record.attributes
+            if record.identity == copy.rootIdentity {
+                // A schema-incompatible extra attribute passes the envelope
+                // validation but must fail during Core Data staging.
+                attributes["unsupportedAttribute"] = .boolean(true)
+            }
+            return HerdRecord(identity: record.identity, attributes: attributes, links: record.links)
+        }
+        let invalid = HerdRecordGraph.canonical(herdID: copy.herdID, records: records)
+        let mixed = HerdBackupArchive(createdAt: baseline.createdAt, herds: baseline.herds + [invalid])
+        try mixed.validate()
+        do {
+            _ = try await assembly.contextFactory.restoreOwnedBackup(mixed)
+            XCTFail("An invalid second Herd must roll back the entire restore.")
+        } catch {
+            XCTAssertEqual(error as? HerdRecordError, .invalidGraph)
+        }
+        let afterData = try await assembly.contextFactory.makeOwnedBackup()
+        XCTAssertEqual(try JSONDecoder().decode(HerdBackupArchive.self, from: afterData).herds, baseline.herds)
     }
 }
