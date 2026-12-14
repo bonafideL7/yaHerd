@@ -150,33 +150,38 @@ struct DashboardAnalyticsService {
         let monthStarts = recentMonthStarts(endingAt: now, count: 12)
         guard let firstMonth = monthStarts.first else { return [] }
 
-        let animals = visibleAnimalsForAnalytics(in: records)
-        let recentRecords = animals
-            .flatMap(\.healthRecords)
-            .filter { $0.date >= firstMonth }
+        var categoryCounts: [String: Int] = [:]
+        var monthlyCounts = Array(repeating: [String: Int](), count: monthStarts.count)
 
-        let topCategories = Dictionary(grouping: recentRecords) { record in
-            healthRecordClassifier.category(for: record.treatment)
-        }
-        .map { category, records in (category: category, count: records.count) }
-        .sorted { lhs, rhs in
-            if lhs.count != rhs.count { return lhs.count > rhs.count }
-            return lhs.category.localizedStandardCompare(rhs.category) == .orderedAscending
-        }
-        .prefix(4)
-        .map(\.category)
+        for animal in records.animals where !animal.isArchived {
+            for record in animal.healthRecords where record.date >= firstMonth {
+                let category = healthRecordClassifier.category(for: record.treatment)
+                categoryCounts[category, default: 0] += 1
 
-        return monthStarts.flatMap { monthStart in
+                // Keep the existing calendar-month comparison and category ranking,
+                // including records beyond the final displayed month.
+                for index in monthStarts.indices where calendar.isDate(
+                    record.date, equalTo: monthStarts[index], toGranularity: .month
+                ) {
+                    monthlyCounts[index][category, default: 0] += 1
+                }
+            }
+        }
+
+        let topCategories = categoryCounts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key.localizedStandardCompare(rhs.key) == .orderedAscending
+            }
+            .prefix(4)
+            .map(\.key)
+
+        return monthStarts.indices.flatMap { index in
             topCategories.map { category in
-                let count = recentRecords.filter { record in
-                    calendar.isDate(record.date, equalTo: monthStart, toGranularity: .month)
-                        && healthRecordClassifier.category(for: record.treatment) == category
-                }.count
-
-                return DashboardMonthlyMedicalRecordCount(
-                    monthStart: monthStart,
+                DashboardMonthlyMedicalRecordCount(
+                    monthStart: monthStarts[index],
                     treatmentCategory: category,
-                    count: count
+                    count: monthlyCounts[index][category, default: 0]
                 )
             }
         }
@@ -215,25 +220,29 @@ struct DashboardAnalyticsService {
         let currentYear = calendar.component(.year, from: now)
         let years = Array((currentYear - 5)...currentYear)
 
-        let animals = visibleAnimalsForAnalytics(in: records)
+        var salesByYear: [Int: Int] = [:]
+        var deathsByYear: [Int: Int] = [:]
+
+        for animal in records.animals where !animal.isArchived {
+            if let saleDate = animal.saleDate {
+                salesByYear[calendar.component(.year, from: saleDate), default: 0] += 1
+            }
+            if let deathDate = animal.deathDate {
+                deathsByYear[calendar.component(.year, from: deathDate), default: 0] += 1
+            }
+        }
 
         return years.flatMap { year in
             [
                 DashboardStatusOutcomeYearCount(
                     year: year,
                     outcome: .sold,
-                    count: animals.filter { animal in
-                        guard let saleDate = animal.saleDate else { return false }
-                        return calendar.component(.year, from: saleDate) == year
-                    }.count
+                    count: salesByYear[year, default: 0]
                 ),
                 DashboardStatusOutcomeYearCount(
                     year: year,
                     outcome: .dead,
-                    count: animals.filter { animal in
-                        guard let deathDate = animal.deathDate else { return false }
-                        return calendar.component(.year, from: deathDate) == year
-                    }.count
+                    count: deathsByYear[year, default: 0]
                 )
             ]
         }
