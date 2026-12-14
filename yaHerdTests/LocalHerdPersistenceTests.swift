@@ -1,15 +1,18 @@
+@preconcurrency import CoreData
 import Foundation
 import XCTest
 @testable import yaHerd
 
 @MainActor
 final class LocalHerdPersistenceTests: XCTestCase {
-    private func makeAssembly() async throws -> CoreDataPersistenceAssembly {
+    private func makeAssembly(replication: Bool = false) async throws -> CoreDataPersistenceAssembly {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("yaHerd-Tests-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
-        let assembly = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        let assembly = try await (replication
+            ? CoreDataPersistenceAssembly.loadReplication(storeURL: url)
+            : CoreDataPersistenceAssembly.load(storeURL: url))
         let factory = assembly.contextFactory
         addTeardownBlock {
             factory.beginRuntimeReload()
@@ -133,5 +136,93 @@ final class LocalHerdPersistenceTests: XCTestCase {
         }
         let afterData = try await assembly.contextFactory.makeOwnedBackup()
         XCTAssertEqual(try JSONDecoder().decode(HerdBackupArchive.self, from: afterData).herds, baseline.herds)
+    }
+
+    func testOwnedHerdRemainsWritableWhileReplicationIsUnauthorized() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let factory = assembly.contextFactory
+        let access = try XCTUnwrap(factory.replicationAccess)
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+
+        XCTAssertFalse(access.isAuthorized(access.generation))
+        let original = try await repository.createOwnedHerd(named: "Offline")
+        let available = try repository.fetchAccessibleHerds()
+        XCTAssertEqual(available.map(\.id), [original.id])
+        try selection.selectAccessibleHerd(original.id, from: available)
+        let initialGeneration = access.generation
+        access.invalidate(notify: false)
+        XCTAssertNotEqual(access.generation, initialGeneration)
+        XCTAssertFalse(access.isAuthorized(initialGeneration))
+
+        _ = try await repository.renameCurrentHerd(to: "Edited offline")
+        XCTAssertEqual(try repository.fetchCurrentHerd().name, "Edited offline")
+        let ownedIDs = try await factory.replicationHerdIDs(shared: false)
+        let sharedIDs = try await factory.replicationHerdIDs(shared: true)
+        XCTAssertEqual(ownedIDs, [original.id])
+        XCTAssertTrue(sharedIDs.isEmpty)
+
+        let capture = try await factory.captureReplicationHerd(original.id, shared: false)
+        let graph = try XCTUnwrap(capture).graph
+        XCTAssertEqual(graph.records.first { $0.identity == graph.rootIdentity }?.attributes["name"],
+                       .string("Edited offline"))
+
+        let archive = HerdBackupArchive(createdAt: .now, herds: [graph])
+        let desired = try XCTUnwrap(archive.recoveryGraphs(existing: [], forceCopies: true).first)
+        do {
+            _ = try await factory.applyReplicationHerd(
+                desired, replacing: nil, shared: false, access: access, generation: initialGeneration
+            )
+            XCTFail("An unauthorized replication operation must not import records.")
+        } catch {
+            XCTAssertEqual(error as? HerdRecordError, .invalidGraph)
+        }
+        XCTAssertFalse(factory.canRestoreOwnedBackup)
+        do {
+            _ = try await factory.restoreOwnedBackup(archive)
+            XCTFail("Restore must not run while synchronization is enabled.")
+        } catch HerdBackupError.pauseSynchronization {
+            // Expected: the local restore path is disabled in this configuration.
+        }
+        let remainingIDs = try await factory.replicationHerdIDs(shared: false)
+        XCTAssertEqual(remainingIDs, [original.id])
+        XCTAssertEqual(try repository.fetchCurrentHerd().name, "Edited offline")
+    }
+
+    func testUnauthorizedParticipantCacheIsHiddenAndExcludedFromBackup() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let factory = assembly.contextFactory
+        let access = try XCTUnwrap(factory.replicationAccess)
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
+        let owned = try await repository.createOwnedHerd(named: "Owned")
+        let originalData = try await factory.makeOwnedBackup()
+        let original = try JSONDecoder().decode(HerdBackupArchive.self, from: originalData)
+        let participant = try XCTUnwrap(original.recoveryGraphs(existing: [], forceCopies: true).first)
+
+        // Seed an existing participant cache using the real mapper, without
+        // granting or simulating CloudKit membership or remote authorization.
+        let sharedIdentity = try factory.replicationStoreIdentity(shared: true)
+        let context = try factory.makeWriteContext()
+        let rootURI = try await context.perform {
+            guard let store = context.persistentStoreCoordinator?.persistentStores.first(
+                where: { $0.identifier == sharedIdentity }
+            ) else { throw HerdRecordError.invalidGraph }
+            try CoreDataHerdRecords.stageNew(participant, in: store, context: context)
+            try context.save()
+            guard let root = try CoreDataLookup().herd(id: participant.herdID, in: context) else {
+                throw HerdRecordError.invalidGraph
+            }
+            return root.objectID.uriRepresentation()
+        }
+
+        let cachedIDs = try await factory.replicationHerdIDs(shared: true)
+        XCTAssertEqual(cachedIDs, [participant.herdID])
+        XCTAssertFalse(access.canRead(rootURI))
+        XCTAssertThrowsError(try factory.makeReadContext(expectedHerdRoot: rootURI))
+        XCTAssertThrowsError(try factory.makeWriteContext(expectedHerdRoot: rootURI))
+        XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [owned.id])
+
+        let backup = try await factory.makeOwnedBackup()
+        XCTAssertEqual(try JSONDecoder().decode(HerdBackupArchive.self, from: backup).herds, original.herds)
     }
 }
