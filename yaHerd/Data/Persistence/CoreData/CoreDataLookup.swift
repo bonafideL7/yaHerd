@@ -350,7 +350,7 @@ struct CoreDataLookup: Sendable {
     }
 }
 
-extension CDHerd: CoreDataEntityNamed {
+extension CDHerd: CoreDataApplicationIdentifiedManagedObject {
     static let coreDataEntityName = "Herd"
 }
 
