@@ -4,11 +4,22 @@ import XCTest
 
 @MainActor
 final class LocalHerdPersistenceTests: XCTestCase {
-    private func makeStoreURL() throws -> URL {
+    private func makeAssembly() async throws -> CoreDataPersistenceAssembly {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("yaHerd-Tests-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
+        let url = directory.appendingPathComponent(CoreDataPersistentContainer.storeFileName)
+        let assembly = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        let factory = assembly.contextFactory
+        addTeardownBlock {
+            factory.beginRuntimeReload()
+            guard await factory.closeForRuntimeReload() else {
+                XCTFail("Could not safely detach the temporary SQLite store.")
+                return
+            }
+            try FileManager.default.removeItem(at: directory)
+        }
+        return assembly
     }
 
     private func attributes(
@@ -23,9 +34,7 @@ final class LocalHerdPersistenceTests: XCTestCase {
     }
 
     func testOwnedHerdCreationAndBackupRestorePreserveExistingRecords() async throws {
-        let url = try makeStoreURL()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let assembly = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()
         let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
         let original = try await repository.createOwnedHerd(named: " North ")
@@ -89,9 +98,7 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(recoveredHealth.links["herd"], .record(recoveredGraph.rootIdentity))
 
         // Fresh local storage restores the original application identities.
-        let freshURL = try makeStoreURL()
-        defer { try? FileManager.default.removeItem(at: freshURL.deletingLastPathComponent()) }
-        let fresh = try await CoreDataPersistenceAssembly.load(storeURL: freshURL)
+        let fresh = try await makeAssembly()
         let imported = try await fresh.contextFactory.restoreOwnedBackup(archive)
         XCTAssertEqual(imported.recoveredCopyCount, 0)
         let freshData = try await fresh.contextFactory.makeOwnedBackup()
@@ -99,9 +106,7 @@ final class LocalHerdPersistenceTests: XCTestCase {
     }
 
     func testFailedMultiHerdRestoreDoesNotCommitEarlierValidHerd() async throws {
-        let url = try makeStoreURL()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let assembly = try await CoreDataPersistenceAssembly.load(storeURL: url)
+        let assembly = try await makeAssembly()
         let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
         _ = try await repository.createOwnedHerd(named: "Original")
         let data = try await assembly.contextFactory.makeOwnedBackup()
