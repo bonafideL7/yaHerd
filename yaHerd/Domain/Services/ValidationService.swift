@@ -23,24 +23,6 @@ struct ValidationService {
     }
 
     // MARK: - Animal Validation
-    static func validateAnimal(
-        birthDate: Date
-    ) throws {
-        try validateAnimal(
-            AnimalValidationRules(
-                birthDate: birthDate,
-                status: .active,
-                saleDate: nil,
-                deathDate: nil,
-                animalID: nil,
-                sireID: nil,
-                sireSex: nil,
-                damID: nil,
-                damSex: nil
-            )
-        )
-    }
-
     static func validateAnimal(_ rules: AnimalValidationRules) throws {
         if rules.birthDate > Date() {
             throw ValidationError("Birth date cannot be in the future.")
@@ -92,13 +74,6 @@ struct ValidationService {
         guard !treatment.trimmingCharacters(in: .whitespaces).isEmpty else {
             throw ValidationError("Treatment description is required.")
         }
-    }
-
-
-    // MARK: - Pregnancy Check Validation
-    static func validatePregCheck() throws {
-        // Add rules later if needed:
-        // Example: ensure date is not in the future
     }
 
 
