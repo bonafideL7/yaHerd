@@ -23,7 +23,7 @@ struct HerdBackupView: View {
         List {
             Section {
                 Button("Export Owned Herds", systemImage: "square.and.arrow.up") {
-                    Task { await exportBackup() }
+                    Task { @MainActor in await exportBackup() }
                 }
                 .disabled(busy || storage == nil)
             } header: {
@@ -74,13 +74,13 @@ struct HerdBackupView: View {
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-            Task { await prepareRestore(result) }
+            Task { @MainActor in await prepareRestore(result) }
         }
         .confirmationDialog("Restore Owned Herds?", isPresented: $confirmingRestore, titleVisibility: .visible) {
             Button("Restore Herds") {
                 if let archive = pendingArchive {
                     pendingArchive = nil
-                    Task { await restore(archive) }
+                    Task { @MainActor in await restore(archive) }
                 }
             }
             Button("Cancel", role: .cancel) { pendingArchive = nil }
