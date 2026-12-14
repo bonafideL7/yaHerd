@@ -815,7 +815,7 @@ private struct AboutYaHerdView: View {
             }
 
             Section("Data & Privacy") {
-                Text("Herd records are stored on this device. Optional iCloud synchronization uses Apple’s CloudKit service. Herds you share are available to authorized participants.")
+                Text("Herd records are stored on this device. If you enable iCloud synchronization, records also synchronize through your authorized Apple Account. Herds you share are available to authorized participants.")
 
                 Text("yaHerd does not include advertising, third-party analytics tracking or developer-operated herd data servers.")
                     .foregroundStyle(.secondary)
