@@ -13,11 +13,10 @@ struct LoadDashboardUseCase {
         self.deriver = deriver
     }
 
-    func execute(configuration: DashboardConfiguration) async throws -> DashboardSnapshot {
+    func execute() async throws -> DashboardSnapshot {
         let records = try await repository.fetchDashboardRecords()
         return await deriver.makeDashboardSnapshot(
             records: records,
-            configuration: configuration,
             now: .now
         )
     }

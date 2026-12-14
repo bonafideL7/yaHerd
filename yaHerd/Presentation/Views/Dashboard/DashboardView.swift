@@ -9,8 +9,6 @@ struct DashboardView: View {
     @State private var viewModel = DashboardViewModel()
     @State private var fieldChecksModel = FieldChecksViewModel()
 
-    private let configuration = DashboardConfiguration()
-
     private var presentedSnapshot: DashboardSnapshot? {
         viewModel.presentationSnapshot(for: herdSelection)
     }
@@ -40,7 +38,6 @@ struct DashboardView: View {
         }
         .task(id: herdSelection.selectionRevision) {
             await viewModel.observe(
-                configuration: configuration,
                 using: dashboardQueryReader,
                 mutationStream: homeDependencies.mutationStream,
                 selection: herdSelection
@@ -85,7 +82,6 @@ struct DashboardView: View {
 
     private func loadDashboardData() async {
         async let dashboardLoad: Bool = viewModel.load(
-            configuration: configuration,
             using: dashboardQueryReader,
             selection: herdSelection
         )

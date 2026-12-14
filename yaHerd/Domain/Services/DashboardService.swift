@@ -9,15 +9,14 @@ struct DashboardService {
 
     func makeSnapshot(
         records: DashboardRecords,
-        configuration: DashboardConfiguration,
         now: Date = .now
     ) -> DashboardSnapshot {
         let searchableAnimals = sortedAnimalItems(from: activeAnimals(in: records))
-        let pastures = sortedPastureItems(from: records.pastures, configuration: configuration)
+        let pastures = sortedPastureItems(from: records.pastures)
 
         return DashboardSnapshot(
             activeSession: activeSession(in: records),
-            alerts: alerts(in: records, configuration: configuration, now: now),
+            alerts: alerts(in: records),
             overview: overview(in: records, pastures: pastures),
             analytics: analyticsService.makeAnalytics(in: records, now: now),
             searchableAnimals: searchableAnimals,
@@ -94,8 +93,7 @@ struct DashboardService {
     }
 
     func sortedPastureItems(
-        from pastures: [DashboardPastureRecord],
-        configuration: DashboardConfiguration
+        from pastures: [DashboardPastureRecord]
     ) -> [DashboardPastureItem] {
         pastures
             .map { pasture in
@@ -122,9 +120,7 @@ struct DashboardService {
     }
 
     func alerts(
-        in records: DashboardRecords,
-        configuration: DashboardConfiguration,
-        now: Date
+        in records: DashboardRecords
     ) -> [DashboardAlert] {
         var alerts: [DashboardAlert] = []
 

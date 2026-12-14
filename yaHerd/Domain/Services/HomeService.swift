@@ -13,14 +13,9 @@ struct HomeService {
         openFindings: [FieldCheckFindingSnapshot],
         treatmentTemplates: [WorkingTreatmentTemplateSummary],
         openFindingCount: Int? = nil,
-        hasFieldCheckHistory: Bool? = nil,
-        configuration: DashboardConfiguration,
-        now: Date = .now
+        hasFieldCheckHistory: Bool? = nil
     ) -> HomeSnapshot {
-        let pastures = dashboardService.sortedPastureItems(
-            from: dashboardRecords.pastures,
-            configuration: configuration
-        )
+        let pastures = dashboardService.sortedPastureItems(from: dashboardRecords.pastures)
         let activeAnimalRecords = sortedActiveAnimalRecords(from: dashboardRecords.animals)
         let currentCheckSessions = fieldCheckSessions.filter { !$0.isPastureArchived }
         let activeCheckSessions = currentCheckSessions
@@ -32,7 +27,7 @@ struct HomeService {
 
         return HomeSnapshot(
             activeSession: dashboardService.activeSession(in: dashboardRecords),
-            alerts: dashboardService.alerts(in: dashboardRecords, configuration: configuration, now: now),
+            alerts: dashboardService.alerts(in: dashboardRecords),
             activeAnimalRecords: activeAnimalRecords,
             activeCheckSessions: activeCheckSessions,
             openFindings: openFindings,

@@ -19,10 +19,7 @@ struct LoadHomeUseCase {
         self.deriver = deriver
     }
 
-    func execute(
-        configuration: DashboardConfiguration,
-        now: Date = .now
-    ) async throws -> HomeSnapshot {
+    func execute() async throws -> HomeSnapshot {
         try await PerformanceLog.measureAsync("Home.load") {
             async let dashboardRecords = dashboardRepository.fetchDashboardRecords()
             async let fieldCheckRecords = fieldCheckRepository.fetchHomeFieldCheckRecords()
@@ -35,9 +32,7 @@ struct LoadHomeUseCase {
             return await deriver.makeHomeSnapshot(
                 dashboardRecords: dashboard,
                 fieldCheckRecords: fieldChecks,
-                treatmentTemplates: templates,
-                configuration: configuration,
-                now: now
+                treatmentTemplates: templates
             )
         }
     }

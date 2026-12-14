@@ -1,8 +1,5 @@
 import Foundation
 
-struct DashboardConfiguration: Equatable, Hashable, Sendable {}
-
-
 enum DashboardAnimalListKind: String, Hashable, Codable, Sendable {
     case active
     case workingPen

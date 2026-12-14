@@ -14,7 +14,6 @@ final class HomeViewModel {
     var errorMessage: String?
 
     func observe(
-        configuration: DashboardConfiguration,
         useCase: LoadHomeUseCase,
         mutationStream: any ApplicationMutationStreaming,
         selection: AppCurrentHerdSelection
@@ -26,7 +25,6 @@ final class HomeViewModel {
         let startingRevision = mutationStream.homeRevision
         if !hasLoaded || lastLoadedRevision < startingRevision {
             if await load(
-                configuration: configuration,
                 useCase: useCase,
                 selection: selection
             ), isCurrentSelection(
@@ -57,7 +55,6 @@ final class HomeViewModel {
                   ) else { return }
 
             if await load(
-                configuration: configuration,
                 useCase: useCase,
                 selection: selection
             ), isCurrentSelection(
@@ -72,7 +69,6 @@ final class HomeViewModel {
 
     @discardableResult
     func load(
-        configuration: DashboardConfiguration,
         useCase: LoadHomeUseCase,
         selection: AppCurrentHerdSelection
     ) async -> Bool {
@@ -105,7 +101,7 @@ final class HomeViewModel {
         }
 
         do {
-            let loadedSnapshot = try await useCase.execute(configuration: configuration)
+            let loadedSnapshot = try await useCase.execute()
             try Task.checkCancellation()
             guard isCurrentSelection(
                 selection,
