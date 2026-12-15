@@ -48,11 +48,6 @@ protocol PastureReferenceDataReader {
 }
 
 @MainActor
-protocol PastureNameChecking {
-    func nameExists(_ name: String, excluding id: UUID?) throws -> Bool
-}
-
-@MainActor
 protocol PastureCreating {
     @discardableResult
     func create(input: PastureInput) throws -> PastureDetailSnapshot
@@ -86,11 +81,6 @@ protocol PastureGroupExistenceChecking {
 }
 
 @MainActor
-protocol PastureGroupNameChecking {
-    func groupNameExists(_ name: String, excluding id: UUID?) throws -> Bool
-}
-
-@MainActor
 protocol PastureGroupCreating {
     @discardableResult
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot
@@ -114,14 +104,6 @@ protocol PastureGroupAssignmentWriting {
 }
 
 @MainActor
-protocol PastureCreateRepository: PastureNameChecking, PastureCreating {}
-@MainActor
-protocol PastureUpdateRepository: PastureNameChecking, PastureUpdating {}
-@MainActor
-protocol PastureGroupCreateRepository: PastureGroupNameChecking, PastureGroupCreating {}
-@MainActor
-protocol PastureGroupUpdateRepository: PastureGroupNameChecking, PastureGroupUpdating {}
-@MainActor
 protocol PastureGroupDeleteRepository: PastureGroupDeleting, PastureGroupExistenceChecking {}
 @MainActor
 protocol PastureGroupAssignRepository: PastureGroupAssignmentWriting, PastureExistenceChecking, PastureGroupExistenceChecking {}
@@ -132,19 +114,19 @@ protocol PastureDetailRepository: PastureDetailReader, PastureResidentAnimalRead
 protocol PastureListManagingRepository: PastureListReader, PastureOrdering {}
 
 @MainActor
-protocol PastureDetailEditingRepository: PastureDetailRepository, PastureUpdateRepository {}
+protocol PastureDetailEditingRepository: PastureDetailRepository, PastureUpdating {}
 @MainActor
 protocol PastureGroupListRepository: PastureGroupListReader, PastureGroupDeleteRepository {}
 @MainActor
 protocol PastureGroupDetailRepository: PastureGroupDetailReader, PastureListReader, PastureGroupAssignRepository {}
 @MainActor
-protocol PastureGroupEditorRepository: PastureGroupCreateRepository, PastureGroupUpdateRepository {}
+protocol PastureGroupEditorRepository: PastureGroupCreating, PastureGroupUpdating {}
 
 @MainActor
 protocol PastureRepository: PastureListManagingRepository,
                             PastureDetailEditingRepository,
                             PastureReferenceDataReader,
-                            PastureCreateRepository,
+                            PastureCreating,
                             PastureGroupListRepository,
                             PastureGroupDetailRepository,
                             PastureGroupEditorRepository {}

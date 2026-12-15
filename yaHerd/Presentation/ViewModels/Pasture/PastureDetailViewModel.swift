@@ -230,7 +230,7 @@ final class PastureDetailViewModel {
                 return
             }
             let input = try form.makeUpdateInput()
-            let updated = try UpdatePastureUseCase(repository: repository).execute(
+            let updated = try repository.update(
                 id: pastureID,
                 input: input,
                 expected: PastureInput(name: baseline.name, acreage: baseline.acreage, usableAcreage: baseline.usableAcreage, targetAcresPerHead: baseline.targetAcresPerHead)

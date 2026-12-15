@@ -3,7 +3,7 @@ import SwiftUI
 
 nonisolated struct PastureFeatureDependencies {
     let listRepository: any PastureListManagingRepository
-    let createRepository: any PastureCreateRepository
+    let createRepository: any PastureCreating
     let detailRepository: any PastureDetailEditingRepository
     let existenceChecker: any PastureExistenceChecking
     let groupListRepository: any PastureGroupListRepository
@@ -15,7 +15,7 @@ nonisolated struct PastureFeatureDependencies {
 
     nonisolated init(
         listRepository: any PastureListManagingRepository,
-        createRepository: any PastureCreateRepository,
+        createRepository: any PastureCreating,
         detailRepository: any PastureDetailEditingRepository,
         existenceChecker: any PastureExistenceChecking,
         groupListRepository: any PastureGroupListRepository,
@@ -40,7 +40,7 @@ nonisolated struct PastureFeatureDependencies {
     @MainActor
     static func preview(
         listRepository: (any PastureListManagingRepository)? = nil,
-        createRepository: (any PastureCreateRepository)? = nil,
+        createRepository: (any PastureCreating)? = nil,
         detailRepository: (any PastureDetailEditingRepository)? = nil,
         existenceChecker: (any PastureExistenceChecking)? = nil,
         groupListRepository: (any PastureGroupListRepository)? = nil,
@@ -89,14 +89,12 @@ private struct MissingPastureRepository: PastureRepository {
     func fetchResidentAnimals(pastureID: UUID) throws -> [AnimalSummary] { throw missing("Pasture resident animal reader") }
     func validatePastureIDsExist(_ ids: [UUID]) throws { throw missing("Pasture existence checker") }
     func fetchPastureOptions() throws -> [PastureOption] { throw missing("Pasture reference reader") }
-    func nameExists(_ name: String, excluding id: UUID?) throws -> Bool { throw missing("Pasture name checker") }
     func create(input: PastureInput) throws -> PastureDetailSnapshot { throw missing("Pasture creator") }
     func update(id: UUID, input: PastureInput) throws -> PastureDetailSnapshot { throw missing("Pasture updater") }
     func reorder(ids: [UUID]) throws { throw missing("Pasture order writer") }
     func fetchPastureGroups() throws -> [PastureGroupSummary] { throw missing("Pasture group list repository") }
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot? { throw missing("Pasture group detail repository") }
     func validatePastureGroupIDsExist(_ ids: [UUID]) throws { throw missing("Pasture group existence checker") }
-    func groupNameExists(_ name: String, excluding id: UUID?) throws -> Bool { throw missing("Pasture group name checker") }
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot { throw missing("Pasture group creator") }
     func updateGroup(id: UUID, input: PastureGroupInput) throws -> PastureGroupDetailSnapshot { throw missing("Pasture group updater") }
     func deleteGroups(ids: [UUID]) throws { throw missing("Pasture group deleter") }

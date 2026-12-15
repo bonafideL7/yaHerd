@@ -49,7 +49,7 @@ final class PastureFormViewModel {
     }
     
     func create(
-        using repository: any PastureCreateRepository,
+        using repository: any PastureCreating,
         defaultTargetAcresPerHead: Double,
         usableAcreagePercentDefault: Int,
         expectedHerdID: UUID,
@@ -65,7 +65,7 @@ final class PastureFormViewModel {
             defaultTargetAcresPerHead: defaultTargetAcresPerHead,
             usableAcreagePercentDefault: usableAcreagePercentDefault
         )
-        _ = try CreatePastureUseCase(repository: repository).execute(input: input)
+        _ = try repository.create(input: input)
     }
 
     func makeCreateInput(

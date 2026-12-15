@@ -8,14 +8,12 @@ final class CoreDataPastureRepository:
     PastureResidentAnimalReader,
     PastureReferenceDataReader,
     PastureExistenceChecking,
-    PastureNameChecking,
     PastureCreating,
     PastureUpdating,
     PastureOrdering,
     PastureGroupListReader,
     PastureGroupDetailReader,
     PastureGroupExistenceChecking,
-    PastureGroupNameChecking,
     PastureGroupCreating,
     PastureGroupUpdating,
     PastureGroupDeleting,
@@ -142,22 +140,8 @@ final class CoreDataPastureRepository:
         try validatePastureIDsExistInReadScope(ids)
     }
 
-    func nameExists(_ name: String, excluding id: UUID?) throws -> Bool {
-        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (context, herdID) = try makeReadScope()
-        return try context.performAndWait {
-            guard let herd = try lookup.herd(id: herdID, in: context) else { throw HerdRepositoryError.missingHerd }
-            return try Self.fetchPastures(herd: herd, in: context).contains {
-                $0.id != id && $0.name?.caseInsensitiveCompare(normalized) == .orderedSame
-            }
-        }
-    }
-
     func create(input: PastureInput) throws -> PastureDetailSnapshot {
-        let input = input.normalized
-        if try nameExists(input.name, excluding: nil) {
-            throw PastureValidationError.duplicateName(input.name)
-        }
+        let input = try PastureInputValidator.validate(input: input)
         return try performWrite { context, herd in
             let pastures = try Self.fetchPastures(herd: herd, in: context)
             guard !pastures.contains(where: { $0.name?.caseInsensitiveCompare(input.name) == .orderedSame }) else {
@@ -185,10 +169,7 @@ final class CoreDataPastureRepository:
     }
 
     private func updatePasture(id: UUID, input: PastureInput, expected: PastureInput?) throws -> PastureDetailSnapshot {
-        let input = input.normalized
-        if try nameExists(input.name, excluding: id) {
-            throw PastureValidationError.duplicateName(input.name)
-        }
+        let input = try PastureInputValidator.validate(input: input)
         return try performWrite { context, herd in
             guard let pasture = try self.lookup.herdOwned(CDPasture.self, id: id, herdID: (try herd.requiredID()), in: context) else {
                 throw PastureValidationError.pastureNotFound
@@ -274,22 +255,8 @@ final class CoreDataPastureRepository:
         try validatePastureGroupIDsExistInReadScope(ids)
     }
 
-    func groupNameExists(_ name: String, excluding id: UUID?) throws -> Bool {
-        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let (context, herdID) = try makeReadScope()
-        return try context.performAndWait {
-            guard let herd = try lookup.herd(id: herdID, in: context) else { throw HerdRepositoryError.missingHerd }
-            return try Self.fetchGroups(herd: herd, in: context).contains {
-                $0.id != id && $0.name?.caseInsensitiveCompare(normalized) == .orderedSame
-            }
-        }
-    }
-
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
-        let input = input.normalized
-        if try groupNameExists(input.name, excluding: nil) {
-            throw PastureValidationError.duplicateName(input.name)
-        }
+        let input = try PastureGroupInputValidator.validate(input: input)
         return try performWrite { context, herd in
             guard try !Self.fetchGroups(herd: herd, in: context).contains(where: {
                 $0.name?.caseInsensitiveCompare(input.name) == .orderedSame
@@ -315,10 +282,7 @@ final class CoreDataPastureRepository:
     }
 
     private func updatePastureGroup(id: UUID, input: PastureGroupInput, expected: PastureGroupInput?) throws -> PastureGroupDetailSnapshot {
-        let input = input.normalized
-        if try groupNameExists(input.name, excluding: id) {
-            throw PastureValidationError.duplicateName(input.name)
-        }
+        let input = try PastureGroupInputValidator.validate(input: input)
         return try performWrite { context, herd in
             guard let group = try self.lookup.herdOwned(CDPastureGroup.self, id: id, herdID: (try herd.requiredID()), in: context) else {
                 throw PastureValidationError.pastureGroupNotFound
