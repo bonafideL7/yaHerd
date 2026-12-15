@@ -8,6 +8,7 @@ private enum InjectedPastureDeletionFailure: Error, Equatable, Sendable {
 
 @MainActor
 final class PastureDeletionIntegrationTests: XCTestCase {
+    @MainActor
     private struct Fixture {
         let assembly: CoreDataPersistenceAssembly
         let herdID: UUID
