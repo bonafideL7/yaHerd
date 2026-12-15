@@ -88,6 +88,7 @@ protocol AnimalTagRetiring {
 
 @MainActor
 protocol AnimalHealthRecordAdding {
+    /// Rejects blank treatments using the shared domain validation before persisting.
     @discardableResult
     func addHealthRecord(animalID: UUID, input: HealthRecordInput) throws -> AnimalDetailSnapshot
 }
