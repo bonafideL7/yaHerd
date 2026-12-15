@@ -104,9 +104,78 @@ enum CoreDataAnimalMutation {
         guard !uniqueIDs.isEmpty else {
             return []
         }
-        let all = try fetchAnimals(herd: herd, in: context)
-        let byID = Dictionary(uniqueKeysWithValues: try all.map { (try $0.requiredID(), $0) })
+        let request = NSFetchRequest<CDAnimal>(entityName: CDAnimal.coreDataEntityName)
+        try CoreDataLookup().scope(request, toHerd: herd, in: context)
+
+        let animals: [CDAnimal]
+        if !context.hasChanges,
+           request.affectedStores?.first?.type == NSSQLiteStoreType,
+           !context.registeredObjects.contains(where: { $0 is CDAnimal }) {
+            animals = try fetchPersistedAnimals(
+                ids: uniqueIDs, request: request, herd: herd, in: context
+            )
+        } else {
+            // Dictionary results do not include pending changes or registered
+            // objects' in-memory values. Preserve the managed-object path.
+            animals = try fetchAnimals(herd: herd, in: context)
+        }
+
+        let byID = Dictionary(uniqueKeysWithValues: try animals.map { (try $0.requiredID(), $0) })
         return uniqueIDs.compactMap { byID[$0] }
+    }
+
+    private static func fetchPersistedAnimals(
+        ids: [UUID],
+        request: NSFetchRequest<CDAnimal>,
+        herd: CDHerd,
+        in context: NSManagedObjectContext
+    ) throws -> [CDAnimal] {
+        try validateUnownedImportedAnimals(herd: herd, in: context)
+        let herdID = try herd.requiredID()
+
+        // Preserve the whole-Herd identity check without materializing every
+        // Animal's attributes (including its distinguishing-feature payload).
+        let identityRequest = NSFetchRequest<NSDictionary>(entityName: CDAnimal.coreDataEntityName)
+        identityRequest.affectedStores = request.affectedStores
+        identityRequest.predicate = NSPredicate(format: "herd == %@", herd)
+        identityRequest.resultType = .dictionaryResultType
+        identityRequest.propertiesToFetch = ["id"]
+        identityRequest.includesPendingChanges = false
+
+        var seen = Set<UUID>()
+        var duplicate: UUID?
+        for row in try context.fetch(identityRequest) {
+            guard let id = (row["id"] as? UUID) ?? (row["id"] as? NSUUID).map({ $0 as UUID }) else {
+                throw CoreDataPersistenceError.missingApplicationID(entity: CDAnimal.coreDataEntityName)
+            }
+            if !seen.insert(id).inserted {
+                duplicate = id
+            }
+        }
+        if let duplicate {
+            throw CoreDataPersistenceError.duplicateApplicationID(
+                entity: CDAnimal.coreDataEntityName, id: duplicate, herdID: herdID
+            )
+        }
+
+        let existingIDs = ids.filter { seen.contains($0) }
+        var animals: [CDAnimal] = []
+        let batchSize = 250
+        for offset in stride(from: 0, to: existingIDs.count, by: batchSize) {
+            let batch = existingIDs[offset..<min(offset + batchSize, existingIDs.count)]
+            request.predicate = NSPredicate(
+                format: "herd == %@ AND id IN %@", herd, batch.map { $0 as NSUUID }
+            )
+            animals.append(contentsOf: try context.fetch(request))
+        }
+        try validateUniqueApplicationIDs(animals, herdID: herdID)
+
+        // If a concurrent store change altered the targets between the
+        // identity scan and the object fetches, resolve against one full fetch.
+        guard Set(try animals.map { try $0.requiredID() }) == Set(existingIDs) else {
+            return try fetchAnimals(herd: herd, in: context)
+        }
+        return animals
     }
 
     static func validateUniqueApplicationIDs<Object>(
