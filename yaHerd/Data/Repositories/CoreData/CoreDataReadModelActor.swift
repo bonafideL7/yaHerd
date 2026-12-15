@@ -199,39 +199,45 @@ actor CoreDataReadModelActor:
                 query: nil, herd: herd, herdID: herdID, in: context
             )
 
-            let candidates = try Self.fetchLightweightSortedQueryCandidates(
-                query: nil,
-                sortOrder: .tagAscending,
-                herd: herd,
-                herdID: herdID,
-                referenceDate: referenceDate,
-                calendar: calendar,
-                offset: 0,
-                limit: Int.max,
-                in: context
-            )
-            var summaries: [AnimalSummary] = []
-            summaries.reserveCapacity(candidates.count)
+            // Unlike a bounded page, this snapshot projects every Animal.
+            // Fetch each batch with its required relationships once, retaining
+            // value summaries rather than a second full cohort of managed objects.
+            let request = NSFetchRequest<CDAnimal>(entityName: CDAnimal.coreDataEntityName)
+            try lookup.scope(request, toHerd: herd, in: context)
+            request.predicate = NSPredicate(format: "herd == %@", herd)
+            request.sortDescriptors = [NSSortDescriptor(key: "id", ascending: true)]
+            request.fetchLimit = Self.animalLightweightScanBatchSize
+            request.relationshipKeyPathsForPrefetching = Self.animalSummaryPrefetchPaths
+
+            var summaries: [(tag: String, summary: AnimalSummary)] = []
             var offset = 0
-            while offset < candidates.count {
+            while true {
                 try Task.checkCancellation()
-                let chunk = Array(
-                    candidates.dropFirst(offset).prefix(Self.animalLightweightScanBatchSize)
-                )
-                let hydrated = try Self.hydrateAnimalSummaryCandidates(
-                    chunk, herd: herd, in: context
-                )
-                for animal in hydrated {
+                request.fetchOffset = offset
+                let batch = try context.fetch(request)
+                for animal in batch {
+                    try Task.checkCancellation()
                     try Self.validateAnimalReadRelationships(animal, herdID: herdID)
-                    summaries.append(
-                        try CoreDataAnimalProjection.summary(
-                            animal, now: referenceDate, calendar: calendar
-                        )
+                    // Retain the query's raw primary-tag sort key, even when
+                    // the projected display tag reports an unresolved conflict.
+                    let tag = try Self.animalListDisplayTagNumber(animal)
+                    let summary = try CoreDataAnimalProjection.summary(
+                        animal, now: referenceDate, calendar: calendar
                     )
+                    summaries.append((tag, summary))
                 }
-                offset += chunk.count
+                offset += batch.count
+                if batch.count < Self.animalLightweightScanBatchSize { break }
             }
-            return summaries
+            try Task.checkCancellation()
+            summaries.sort { lhs, rhs in
+                let tagOrder = lhs.tag.localizedStandardCompare(rhs.tag)
+                if tagOrder != .orderedSame { return tagOrder == .orderedAscending }
+                let nameOrder = lhs.summary.name.localizedStandardCompare(rhs.summary.name)
+                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+                return lhs.summary.id.uuidString < rhs.summary.id.uuidString
+            }
+            return summaries.map(\.summary)
         }
     }
 
