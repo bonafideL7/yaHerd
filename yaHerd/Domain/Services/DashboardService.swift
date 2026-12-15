@@ -11,32 +11,17 @@ struct DashboardService {
         records: DashboardRecords,
         now: Date = .now
     ) -> DashboardSnapshot {
-        let searchableAnimals = sortedAnimalItems(from: activeAnimals(in: records))
-        let pastures = sortedPastureItems(from: records.pastures)
-
-        return DashboardSnapshot(
-            activeSession: activeSession(in: records),
-            alerts: alerts(in: records),
-            overview: overview(in: records, pastures: pastures),
+        DashboardSnapshot(
             analytics: analyticsService.makeAnalytics(in: records, now: now),
-            searchableAnimals: searchableAnimals,
-            pastures: pastures
-        )
-    }
-
-    private func overview(
-        in records: DashboardRecords,
-        pastures: [DashboardPastureItem]
-    ) -> DashboardOverview {
-        let active = activeAnimals(in: records)
-
-        return DashboardOverview(
-            activeAnimalCount: active.count,
-            workingPenCount: active.filter { $0.location == .workingPen }.count,
-            unassignedAnimalCount: unassignedAnimals(in: records).count,
-            pastureCount: records.pastures.count,
-            underutilizedPastureCount: pastures.filter { $0.isUnderutilized }.count,
-            rotationReadyPastureCount: pastures.filter { $0.isRotationReady }.count
+            activeAnimals: activeAnimals(in: records).map { animal in
+                DashboardAnimalItem(
+                    sex: animal.sex,
+                    animalType: animal.animalType,
+                    pastureID: animal.pastureID,
+                    location: animal.location
+                )
+            },
+            pastures: sortedPastureItems(from: records.pastures)
         )
     }
 
@@ -66,29 +51,6 @@ struct DashboardService {
                     totalQueueItems: session.totalQueueItems,
                     completedQueueItems: session.completedQueueItems
                 )
-            }
-    }
-
-    private func sortedAnimalItems(from animals: [DashboardAnimalRecord]) -> [DashboardAnimalItem] {
-        animals
-            .map { animal in
-                DashboardAnimalItem(
-                    id: animal.id,
-                    displayTagNumber: animal.displayTagNumber,
-                    displayTagColorID: animal.displayTagColorID,
-                    damDisplayTagNumber: animal.damDisplayTagNumber,
-                    damDisplayTagColorID: animal.damDisplayTagColorID,
-                    sex: animal.sex,
-                    animalType: animal.animalType,
-                    pastureID: animal.pastureID,
-                    pastureName: animal.pastureName,
-                    location: animal.location
-                )
-            }
-            .sorted { lhs, rhs in
-                let order = lhs.displayTagNumber.localizedStandardCompare(rhs.displayTagNumber)
-                if order != .orderedSame { return order == .orderedAscending }
-                return lhs.id.uuidString < rhs.id.uuidString
             }
     }
 

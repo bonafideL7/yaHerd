@@ -1,11 +1,8 @@
 import Foundation
 
 struct DashboardSnapshot: Equatable, Sendable {
-    let activeSession: DashboardWorkingSessionSummary?
-    let alerts: [DashboardAlert]
-    let overview: DashboardOverview
     let analytics: DashboardAnalytics
-    let searchableAnimals: [DashboardAnimalItem]
+    let activeAnimals: [DashboardAnimalItem]
     let pastures: [DashboardPastureItem]
 }
 
@@ -92,25 +89,10 @@ struct DashboardWorkingSessionSummary: Identifiable, Equatable, Sendable {
     let completedQueueItems: Int
 }
 
-struct DashboardOverview: Equatable, Sendable {
-    let activeAnimalCount: Int
-    let workingPenCount: Int
-    let unassignedAnimalCount: Int
-    let pastureCount: Int
-    let underutilizedPastureCount: Int
-    let rotationReadyPastureCount: Int
-}
-
-struct DashboardAnimalItem: Identifiable, Hashable, Sendable {
-    let id: ApplicationEntityID
-    let displayTagNumber: String
-    let displayTagColorID: UUID?
-    let damDisplayTagNumber: String?
-    let damDisplayTagColorID: UUID?
+struct DashboardAnimalItem: Hashable, Sendable {
     let sex: Sex
     let animalType: AnimalType
     let pastureID: ApplicationEntityID?
-    let pastureName: String?
     let location: AnimalLocation
 }
 
