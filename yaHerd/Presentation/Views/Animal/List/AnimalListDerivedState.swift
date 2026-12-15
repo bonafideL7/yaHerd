@@ -22,66 +22,51 @@ enum AnimalListDerivations {
         showArchivedRecords: Bool,
         formatTag: (String, UUID?) -> String
     ) -> [AnimalSummary] {
-        var result = items
-
-        if !showRemovedStatuses {
-            result = result.filter { $0.status == .active }
-        }
-
-        if !showArchivedRecords {
-            result = result.filter { !$0.isArchived }
-        }
-
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
-            result = result.filter {
-                $0.displayTagNumber.localizedCaseInsensitiveContains(query)
-                || formatTag($0.displayTagNumber, $0.displayTagColorID).localizedCaseInsensitiveContains(query)
-                || $0.name.localizedCaseInsensitiveContains(query)
+        var result = items.filter { animal in
+            guard showRemovedStatuses || animal.status == .active,
+                  showArchivedRecords || !animal.isArchived else { return false }
+
+            if let selectedSex = filter.sex, animal.sex != selectedSex { return false }
+            if let selectedType = filter.animalType, animal.animalType != selectedType { return false }
+            if let selectedStatus = filter.status, animal.status != selectedStatus { return false }
+
+            switch filter.pasture {
+            case .any:
+                break
+            case .noPasture:
+                guard isNoPasture(animal) else { return false }
+            case let .pasture(selectedPastureID):
+                guard animal.pastureID == selectedPastureID else { return false }
             }
-        }
 
-        if let selectedSex = filter.sex {
-            result = result.filter { $0.sex == selectedSex }
-        }
+            switch filter.location {
+            case .any:
+                break
+            case .pasture:
+                guard animal.location == .pasture else { return false }
+            case .workingPen:
+                guard animal.location == .workingPen else { return false }
+            }
 
-        if let selectedAnimalType = filter.animalType {
-            result = result.filter { $0.animalType == selectedAnimalType }
-        }
+            switch filter.recordIssue {
+            case .any:
+                break
+            case .missingPasture:
+                guard animal.isActiveInVisibleHerd && isNoPasture(animal) else { return false }
+            case .missingTag:
+                guard animal.isActiveInVisibleHerd &&
+                    animal.displayTagNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            case .unknownSex:
+                guard animal.isActiveInVisibleHerd && animal.sex == .unknown else { return false }
+            case .archivedActive:
+                guard animal.isArchived && animal.status == .active else { return false }
+            }
 
-        if let selectedStatus = filter.status {
-            result = result.filter { $0.status == selectedStatus }
-        }
-
-        switch filter.pasture {
-        case .any:
-            break
-        case .noPasture:
-            result = result.filter { isNoPasture($0) }
-        case let .pasture(selectedPastureID):
-            result = result.filter { $0.pastureID == selectedPastureID }
-        }
-
-        switch filter.location {
-        case .any:
-            break
-        case .pasture:
-            result = result.filter { $0.location == .pasture }
-        case .workingPen:
-            result = result.filter { $0.location == .workingPen }
-        }
-
-        switch filter.recordIssue {
-        case .any:
-            break
-        case .missingPasture:
-            result = result.filter { $0.isActiveInVisibleHerd && isNoPasture($0) }
-        case .missingTag:
-            result = result.filter { $0.isActiveInVisibleHerd && $0.displayTagNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        case .unknownSex:
-            result = result.filter { $0.isActiveInVisibleHerd && $0.sex == .unknown }
-        case .archivedActive:
-            result = result.filter { $0.isArchived && $0.status == .active }
+            guard !query.isEmpty else { return true }
+            return animal.displayTagNumber.localizedCaseInsensitiveContains(query)
+                || formatTag(animal.displayTagNumber, animal.displayTagColorID).localizedCaseInsensitiveContains(query)
+                || animal.name.localizedCaseInsensitiveContains(query)
         }
 
         switch sortOrder {
@@ -189,10 +174,10 @@ enum AnimalListDerivations {
         searchText: String,
         filter: AnimalFilter,
         showRemovedStatuses: Bool,
-        showArchivedRecords: Bool
+        showArchivedRecords: Bool,
+        hasHiddenOffHerdAnimals: Bool,
+        hasHiddenArchivedRecords: Bool
     ) -> AnimalListEmptyStateConfiguration {
-        let hasHiddenOffHerdAnimals = items.contains(where: { $0.status != .active && !$0.isArchived })
-        let hasHiddenArchivedRecords = items.contains(where: \.isArchived)
         let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if items.isEmpty {

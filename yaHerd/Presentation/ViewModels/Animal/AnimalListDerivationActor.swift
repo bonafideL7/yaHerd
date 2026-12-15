@@ -38,6 +38,8 @@ actor AnimalListDerivationActor {
             }
             let sections = AnimalListDerivations.groupedAnimals(filtered, sortOrder: sortOrder)
             let usesSections = AnimalListDerivations.shouldUseSections(for: sortOrder)
+            let hasHiddenOffHerdAnimals = AnimalListDerivations.hasHiddenOffHerdAnimals(items: items)
+            let hasHiddenArchivedRecords = AnimalListDerivations.hasHiddenArchivedRecords(items: items)
 
             return AnimalListDerivedStateSnapshot(
                 filteredAndSortedAnimals: filtered,
@@ -49,10 +51,12 @@ actor AnimalListDerivationActor {
                     searchText: searchText,
                     filter: filter,
                     showRemovedStatuses: showRemovedStatuses,
-                    showArchivedRecords: showArchivedRecords
+                    showArchivedRecords: showArchivedRecords,
+                    hasHiddenOffHerdAnimals: hasHiddenOffHerdAnimals,
+                    hasHiddenArchivedRecords: hasHiddenArchivedRecords
                 ),
-                hasHiddenOffHerdAnimals: AnimalListDerivations.hasHiddenOffHerdAnimals(items: items),
-                hasHiddenArchivedRecords: AnimalListDerivations.hasHiddenArchivedRecords(items: items)
+                hasHiddenOffHerdAnimals: hasHiddenOffHerdAnimals,
+                hasHiddenArchivedRecords: hasHiddenArchivedRecords
             )
         }
     }
