@@ -794,4 +794,37 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: reusedID), northAnimal)
         XCTAssertNotNil(try animals.fetchAnimalDetail(id: northDam))
     }
+
+    func testOmittingExistingTagRollsBackStagedAnimalAndMovementChanges() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pastures = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let source = try pastures.create(input: .init(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2))
+        let destination = try pastures.create(input: .init(name: "East", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2))
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let id = UUID()
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        let tag = AnimalTagTransactionState(id: UUID(), number: "10", colorID: nil, isPrimary: true, isActive: true)
+        let created = try await animals.createAnimal(.init(
+            animalID: id, attributes: attributes(name: "Cow", birthDate: birth, pastureID: source.id), tags: [tag]
+        ))
+        let before = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        let original = try XCTUnwrap(before).graph
+        do {
+            _ = try await animals.updateAnimal(.init(
+                animalID: id, expectedRevision: created.revision,
+                attributes: attributes(name: "Uncommitted edit", birthDate: birth, pastureID: destination.id),
+                tags: []
+            ))
+            XCTFail("Omitting existing tag history must reject the entire aggregate update.")
+        } catch {
+            XCTAssertEqual(error as? CoreDataAnimalRepositoryError, .existingTagOmitted(tag.id))
+        }
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: id), created)
+        let after = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        XCTAssertEqual(after?.graph, original)
+    }
 }
