@@ -909,28 +909,6 @@ final class CoreDataFieldCheckRepository: FieldCheckRepository {
         }
     }
 
-    // MARK: - Pasture history
-
-    func archiveSessionsForDeletedPastures(
-        _ ids: [UUID],
-        archivedAt: Date
-    ) async throws {
-        guard !ids.isEmpty else {
-            return
-        }
-        let targetIDs = Set(ids)
-        try await performWrite { context, herd in
-            let sessions = try Self.fetchSessions(herd: herd, in: context)
-            for session in sessions {
-                guard let pastureIDSnapshot = session.pastureIDSnapshot,
-                      targetIDs.contains(pastureIDSnapshot) else {
-                    continue
-                }
-                session.pastureArchivedAt = archivedAt
-            }
-        }
-    }
-
     // MARK: - Transaction boundary
 
     private func makeReadScope() throws -> (NSManagedObjectContext, UUID) {

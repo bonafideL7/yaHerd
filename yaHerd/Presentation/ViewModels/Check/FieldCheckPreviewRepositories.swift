@@ -16,5 +16,4 @@ struct EmptyFieldCheckRepository: FieldCheckRepository {
     func deleteFinding(sessionID: UUID, findingID: UUID) async throws {}
     func completeSession(id: UUID) async throws {}
     func reopenSession(id: UUID) async throws {}
-    func archiveSessionsForDeletedPastures(_ ids: [UUID], archivedAt: Date) async throws {}
 }

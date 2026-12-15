@@ -30,11 +30,6 @@ enum FieldCheckRepositoryError: LocalizedError {
 }
 
 @MainActor
-protocol FieldCheckPastureArchiveWriter {
-    func archiveSessionsForDeletedPastures(_ ids: [UUID], archivedAt: Date) async throws
-}
-
-@MainActor
 protocol FieldCheckSessionListReader {
     func fetchSessions() throws -> [FieldCheckSessionSummary]
 }
@@ -183,7 +178,6 @@ protocol FieldCheckAnimalDetailRepository:
 
 @MainActor
 protocol FieldCheckRepository:
-    FieldCheckPastureArchiveWriter,
     FieldCheckOverviewReading,
     FieldCheckSessionSetupRepository,
     FieldCheckSessionDetailRepository,
