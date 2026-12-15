@@ -46,16 +46,20 @@ enum CoreDataAnimalProjection {
 
         // Validate every imported date before selecting the newest pregnancy check.
         // A missing date cannot be treated as older than a valid historical event.
-        let pregnancyChecks = try managedPregnancyChecks(animal).map { check in
-            (check: check, date: try pregnancyDate(check))
-        }
         // Prefer the newest date, then the smallest persisted UUID on ties.
         // Match WorkingMapper.makeQueueItemEditorSnapshot's pregnancy-check ordering.
-        let latestPregnancyCheck = try pregnancyChecks.max { lhs, rhs in
-            if lhs.date != rhs.date {
-                return lhs.date < rhs.date
+        var latestPregnancyCheck: (check: CDPregnancyCheck, date: Date)?
+        for check in managedPregnancyChecks(animal) {
+            let date = try pregnancyDate(check)
+            if let latest = latestPregnancyCheck {
+                if date < latest.date { continue }
+                if date == latest.date {
+                    guard try check.requiredID().uuidString < latest.check.requiredID().uuidString else {
+                        continue
+                    }
+                }
             }
-            return (try lhs.check.requiredID()).uuidString > (try rhs.check.requiredID()).uuidString
+            latestPregnancyCheck = (check, date)
         }
         let latestPregnancyResult = try latestPregnancyCheck.map {
             try pregnancyResult($0.check)
@@ -74,12 +78,21 @@ enum CoreDataAnimalProjection {
             )
         }()
 
-        let healthRecords = managedHealthRecords(animal)
-        let healthDates = try healthRecords.map { record in
-            _ = try healthTreatment(record)
-            return try healthDate(record)
+        var lastTreatmentDate: Date?
+        var hasCastrationOrBandingRecord = false
+        for record in managedHealthRecords(animal) {
+            // Validate every treatment and date, even after finding a match.
+            let treatment = try healthTreatment(record)
+            let date = try healthDate(record)
+            if lastTreatmentDate.map({ date > $0 }) ?? true {
+                lastTreatmentDate = date
+            }
+            if !hasCastrationOrBandingRecord {
+                hasCastrationOrBandingRecord = AnimalTypeClassifier.isCastrationOrBandingTreatment(treatment)
+            }
         }
         let sex = try sex(animal)
+        let birthDate = try birthDate(animal)
 
         return AnimalSummary(
             id: (try animal.requiredID()),
@@ -91,14 +104,17 @@ enum CoreDataAnimalProjection {
                 : (damPrimary?.number.isEmpty == false ? damPrimary?.number : AnimalDisplayTagFormatter.untaggedPlaceholder),
             damDisplayTagColorID: damPrimary?.colorID,
             sex: sex,
-            animalType: try animalType(
-                animal,
+            animalType: AnimalTypeClassifier.classify(
+                sex: sex,
+                birthDate: birthDate,
+                hasMaternalOffspring: !managedMaternalOffspring(animal).isEmpty,
+                hasCastrationOrBandingRecord: hasCastrationOrBandingRecord,
                 now: now,
                 calendar: calendar
             ),
             firstDistinguishingFeature: try distinguishingFeatures(animal)
                 .firstOrderedDistinguishingFeatureDescription,
-            birthDate: try birthDate(animal),
+            birthDate: birthDate,
             status: try status(animal),
             isArchived: animal.isArchived,
             pastureID: (try animal.currentPasture.map { try $0.requiredID() }),
@@ -107,7 +123,7 @@ enum CoreDataAnimalProjection {
             lastPregnancyCheckDate: latestPregnancyCheck?.date,
             lastPregnancyStatus: pregnancyStatus(latestPregnancyResult),
             expectedCalvingDate: expectedCalvingDate,
-            lastTreatmentDate: healthDates.max()
+            lastTreatmentDate: lastTreatmentDate
         )
     }
 
