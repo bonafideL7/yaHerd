@@ -236,6 +236,23 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         )
     }
 
+    private func makeReadModelActor() -> CoreDataReadModelActor {
+        let selectedHerdSelection = selection
+        return CoreDataReadModelActor(
+            contextFactory: assembly.contextFactory,
+            lookup: assembly.lookup,
+            currentSelection: { selectedHerdSelection.snapshot }
+        )
+    }
+
+    func validateHomeReadiness() async throws {
+        try await LoadHomeUseCase(
+            dashboardRepository: makeReadModelActor(),
+            fieldCheckRepository: makeReadModelActor(),
+            workingRepository: makeReadModelActor()
+        ).validateReadiness()
+    }
+
     func makeDependencies(dataAccessMode: AppDataAccessMode) -> AppDependencies {
         let mutationCenter = ApplicationMutationCenter()
         let recorder = ApplicationMutationPipeline(center: mutationCenter)
@@ -286,35 +303,11 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
 
         // Give each independently awaited production query its own actor/executor.
         // All actors resolve the same selected Herd and the same Core Data store.
-        let selectedHerdSelection = selection
-        let selectedHerd: @MainActor @Sendable () -> HerdSelectionSnapshot = {
-            selectedHerdSelection.snapshot
-        }
-        let dashboardQueryReader = CoreDataReadModelActor(
-            contextFactory: assembly.contextFactory,
-            lookup: assembly.lookup,
-            currentSelection: selectedHerd
-        )
-        let homeFieldCheckQueryReader = CoreDataReadModelActor(
-            contextFactory: assembly.contextFactory,
-            lookup: assembly.lookup,
-            currentSelection: selectedHerd
-        )
-        let homeWorkingQueryReader = CoreDataReadModelActor(
-            contextFactory: assembly.contextFactory,
-            lookup: assembly.lookup,
-            currentSelection: selectedHerd
-        )
-        let animalListQueryReader = CoreDataReadModelActor(
-            contextFactory: assembly.contextFactory,
-            lookup: assembly.lookup,
-            currentSelection: selectedHerd
-        )
-        let parentOptionQueryReader = CoreDataReadModelActor(
-            contextFactory: assembly.contextFactory,
-            lookup: assembly.lookup,
-            currentSelection: selectedHerd
-        )
+        let dashboardQueryReader = makeReadModelActor()
+        let homeFieldCheckQueryReader = makeReadModelActor()
+        let homeWorkingQueryReader = makeReadModelActor()
+        let animalListQueryReader = makeReadModelActor()
+        let parentOptionQueryReader = makeReadModelActor()
         let animalListRepository = BackgroundQueryingAnimalListRepository(
             base: animalRepository,
             queryReader: animalListQueryReader
