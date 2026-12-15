@@ -48,6 +48,102 @@ final class LocalHerdPersistenceTests: XCTestCase {
         )
     }
 
+    func testPastureWritesEnforceInputRulesAndPreserveExpectedState() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let repository = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let baseline = PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        let pasture = try repository.create(input: baseline)
+
+        let invalid: [(PastureInput, PastureValidationError)] = [
+            (.init(name: " \n ", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil), .emptyName),
+            (.init(name: "East", acreage: 0, usableAcreage: nil, targetAcresPerHead: nil), .invalidAcreage),
+            (.init(name: "East", acreage: .infinity, usableAcreage: nil, targetAcresPerHead: nil), .invalidAcreage),
+            (.init(name: "East", acreage: 20, usableAcreage: .nan, targetAcresPerHead: nil), .invalidUsableAcreage),
+            (.init(name: "East", acreage: 20, usableAcreage: 21, targetAcresPerHead: nil), .usableAcreageExceedsAcreage),
+            (.init(name: "East", acreage: 20, usableAcreage: 10, targetAcresPerHead: -1), .invalidTargetAcresPerHead),
+            (.init(name: "East", acreage: 20, usableAcreage: 10, targetAcresPerHead: .infinity), .invalidTargetAcresPerHead)
+        ]
+        for (input, expectedError) in invalid {
+            XCTAssertThrowsError(try repository.create(input: input)) { error in
+                XCTAssertEqual(error as? PastureValidationError, expectedError)
+            }
+            XCTAssertThrowsError(try repository.update(id: pasture.id, input: input, expected: baseline)) { error in
+                XCTAssertEqual(error as? PastureValidationError, expectedError)
+            }
+        }
+        XCTAssertEqual(try repository.fetchPastureDetail(id: pasture.id), pasture)
+        XCTAssertEqual(try repository.fetchPastures().count, 1)
+        XCTAssertThrowsError(try repository.create(input: .init(name: " west ", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))) { error in
+            XCTAssertEqual(error as? PastureValidationError, .duplicateName("west"))
+        }
+
+        let east = try repository.create(input: .init(name: " East ", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))
+        XCTAssertEqual(east.name, "East")
+        var edited = baseline
+        edited.name = " east "
+        XCTAssertThrowsError(try repository.update(id: pasture.id, input: edited, expected: baseline)) { error in
+            XCTAssertEqual(error as? PastureValidationError, .duplicateName("east"))
+        }
+        edited.name = " West 2 "
+        let updated = try repository.update(id: pasture.id, input: edited, expected: baseline)
+        XCTAssertEqual(updated.name, "West 2")
+        XCTAssertThrowsError(try repository.update(id: pasture.id, input: baseline, expected: baseline)) { error in
+            XCTAssertTrue(error is StalePastureEditError)
+        }
+        XCTAssertEqual(try repository.fetchPastureDetail(id: pasture.id), updated)
+    }
+
+    func testPastureGroupWritesEnforceInputRulesAndPreserveExpectedState() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let repository = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let baseline = PastureGroupInput(name: "North", grazeDays: 7, restDays: 21)
+        let group = try repository.createGroup(input: baseline)
+
+        let invalid: [(PastureGroupInput, PastureValidationError)] = [
+            (.init(name: " \t ", grazeDays: 7, restDays: 21), .emptyName),
+            (.init(name: "South", grazeDays: 0, restDays: 21), .invalidGrazeDays),
+            (.init(name: "South", grazeDays: 31, restDays: 21), .invalidGrazeDays),
+            (.init(name: "South", grazeDays: 7, restDays: 6), .invalidRestDays),
+            (.init(name: "South", grazeDays: 7, restDays: 91), .invalidRestDays)
+        ]
+        for (input, expectedError) in invalid {
+            XCTAssertThrowsError(try repository.createGroup(input: input)) { error in
+                XCTAssertEqual(error as? PastureValidationError, expectedError)
+            }
+            XCTAssertThrowsError(try repository.updateGroup(id: group.id, input: input, expected: baseline)) { error in
+                XCTAssertEqual(error as? PastureValidationError, expectedError)
+            }
+        }
+        XCTAssertEqual(try repository.fetchPastureGroupDetail(id: group.id), group)
+        XCTAssertEqual(try repository.fetchPastureGroups().count, 1)
+        XCTAssertThrowsError(try repository.createGroup(input: .init(name: " north ", grazeDays: 7, restDays: 21))) { error in
+            XCTAssertEqual(error as? PastureValidationError, .duplicateName("north"))
+        }
+
+        let south = try repository.createGroup(input: .init(name: " South ", grazeDays: 1, restDays: 90))
+        XCTAssertEqual(south.name, "South")
+        var edited = baseline
+        edited.name = " south "
+        XCTAssertThrowsError(try repository.updateGroup(id: group.id, input: edited, expected: baseline)) { error in
+            XCTAssertEqual(error as? PastureValidationError, .duplicateName("south"))
+        }
+        edited.name = " North 2 "
+        let updated = try repository.updateGroup(id: group.id, input: edited, expected: baseline)
+        XCTAssertEqual(updated.name, "North 2")
+        XCTAssertThrowsError(try repository.updateGroup(id: group.id, input: baseline, expected: baseline)) { error in
+            XCTAssertTrue(error is StalePastureEditError)
+        }
+        XCTAssertEqual(try repository.fetchPastureGroupDetail(id: group.id), updated)
+    }
+
     func testHealthRecordCommandsRejectBlankTreatmentBeforePersisting() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()

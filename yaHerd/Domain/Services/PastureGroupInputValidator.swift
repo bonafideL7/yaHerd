@@ -5,19 +5,7 @@ struct PastureGroupInputValidator {
     static let grazeDaysRange = 1...30
     static let restDaysRange = 7...90
 
-    private let groupNameExists: (String, UUID?) throws -> Bool
-
-    init(groupNameExists: @escaping (String, UUID?) throws -> Bool) {
-        self.groupNameExists = groupNameExists
-    }
-
-    init(repository: any PastureGroupNameChecking) {
-        self.groupNameExists = { name, excludedID in
-            try repository.groupNameExists(name, excluding: excludedID)
-        }
-    }
-
-    func validate(input: PastureGroupInput, excluding excludedID: UUID? = nil) throws -> PastureGroupInput {
+    static func validate(input: PastureGroupInput) throws -> PastureGroupInput {
         let normalized = input.normalized
 
         guard PastureInputValidator.hasRequiredName(normalized.name) else {
@@ -30,10 +18,6 @@ struct PastureGroupInputValidator {
 
         guard Self.restDaysRange.contains(normalized.restDays) else {
             throw PastureValidationError.invalidRestDays
-        }
-
-        if try groupNameExists(normalized.name, excludedID) {
-            throw PastureValidationError.duplicateName(normalized.name)
         }
 
         return normalized

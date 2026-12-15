@@ -6,7 +6,7 @@ import Foundation
 struct MutationPublishingCoreDataPastureRepository:
     PastureListManagingRepository,
     PastureDetailEditingRepository,
-    PastureCreateRepository,
+    PastureCreating,
     PastureGroupListRepository,
     PastureGroupDetailRepository,
     PastureGroupEditorRepository,
@@ -25,18 +25,12 @@ struct MutationPublishingCoreDataPastureRepository:
     }
     func fetchPastureOptions() throws -> [PastureOption] { try base.fetchPastureOptions() }
     func validatePastureIDsExist(_ ids: [UUID]) throws { try base.validatePastureIDsExist(ids) }
-    func nameExists(_ name: String, excluding id: UUID?) throws -> Bool {
-        try base.nameExists(name, excluding: id)
-    }
     func fetchPastureGroups() throws -> [PastureGroupSummary] { try base.fetchPastureGroups() }
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot? {
         try base.fetchPastureGroupDetail(id: id)
     }
     func validatePastureGroupIDsExist(_ ids: [UUID]) throws {
         try base.validatePastureGroupIDsExist(ids)
-    }
-    func groupNameExists(_ name: String, excluding id: UUID?) throws -> Bool {
-        try base.groupNameExists(name, excluding: id)
     }
 
     func create(input: PastureInput) throws -> PastureDetailSnapshot {

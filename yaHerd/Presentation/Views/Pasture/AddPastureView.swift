@@ -4,7 +4,7 @@ struct AddPastureView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.pastureFeatureDependencies) private var pastureDependencies
     @Environment(AppCurrentHerdSelection.self) private var herdSelection
-    private var repository: any PastureCreateRepository { pastureDependencies.createRepository }
+    private var repository: any PastureCreating { pastureDependencies.createRepository }
 
     @Environment(ApplicationSettings.self) private var applicationSettings
 

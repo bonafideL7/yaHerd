@@ -25,7 +25,7 @@ final class PastureGroupFormViewModel {
     }
 
     func create(
-        using repository: any PastureGroupCreateRepository,
+        using repository: any PastureGroupCreating,
         expectedHerdID: UUID,
         expectedSelectionRevision: UInt64,
         selection: AppCurrentHerdSelection
@@ -35,17 +35,13 @@ final class PastureGroupFormViewModel {
             expectedSelectionRevision: expectedSelectionRevision,
             selection: selection
         )
-        _ = try CreatePastureGroupUseCase(repository: repository).execute(
-            name: name,
-            grazeDays: grazeDays,
-            restDays: restDays
-        )
+        _ = try repository.createGroup(input: PastureGroupInput(name: name, grazeDays: grazeDays, restDays: restDays))
     }
 
     func update(
         id: UUID,
         expected: PastureGroupInput? = nil,
-        using repository: any PastureGroupUpdateRepository,
+        using repository: any PastureGroupUpdating,
         expectedHerdID: UUID,
         expectedSelectionRevision: UInt64,
         selection: AppCurrentHerdSelection
@@ -55,13 +51,12 @@ final class PastureGroupFormViewModel {
             expectedSelectionRevision: expectedSelectionRevision,
             selection: selection
         )
-        _ = try UpdatePastureGroupUseCase(repository: repository).execute(
-            id: id,
-            name: name,
-            grazeDays: grazeDays,
-            restDays: restDays,
-            expected: expected
-        )
+        let input = PastureGroupInput(name: name, grazeDays: grazeDays, restDays: restDays)
+        if let expected {
+            _ = try repository.updateGroup(id: id, input: input, expected: expected)
+        } else {
+            _ = try repository.updateGroup(id: id, input: input)
+        }
     }
 
     private func validateSelection(
