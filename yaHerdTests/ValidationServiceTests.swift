@@ -3,6 +3,23 @@ import XCTest
 
 @MainActor
 final class ValidationServiceTests: XCTestCase {
+    func testHealthRecordFormAndValidationAgreeOnRequiredTreatment() {
+        let model = HealthRecordAddViewModel()
+        for treatment in ["", " ", "\t", "\n", "\r\n", " \t\n "] {
+            model.treatment = treatment
+            XCTAssertTrue(model.isSaveDisabled)
+            XCTAssertThrowsError(try ValidationService.validateHealthRecord(treatment: treatment)) { error in
+                XCTAssertEqual(error.localizedDescription, "Treatment description is required.")
+            }
+        }
+
+        for treatment in ["Vaccination", " Vaccination ", "Treatment\nfollow-up"] {
+            model.treatment = treatment
+            XCTAssertFalse(model.isSaveDisabled)
+            XCTAssertNoThrow(try ValidationService.validateHealthRecord(treatment: treatment))
+        }
+    }
+
     func testValidateAnimalRejectsSelfParent() {
         let animalID = UUID()
 

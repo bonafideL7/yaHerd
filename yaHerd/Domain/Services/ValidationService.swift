@@ -68,10 +68,14 @@ struct ValidationService {
 
 
     // MARK: - Health Record Validation
+    static func hasRequiredTreatment(_ treatment: String) -> Bool {
+        !treatment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     static func validateHealthRecord(
         treatment: String
     ) throws {
-        guard !treatment.trimmingCharacters(in: .whitespaces).isEmpty else {
+        guard hasRequiredTreatment(treatment) else {
             throw ValidationError("Treatment description is required.")
         }
     }

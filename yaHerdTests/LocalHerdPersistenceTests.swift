@@ -48,6 +48,44 @@ final class LocalHerdPersistenceTests: XCTestCase {
         )
     }
 
+    func testHealthRecordCommandsRejectBlankTreatmentBeforePersisting() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let id = UUID()
+        _ = try await animals.createAnimal(.init(
+            animalID: id,
+            attributes: attributes(name: "Cow", birthDate: Date(timeIntervalSince1970: 1_600_000_000),
+                                   pastureID: pasture.id),
+            tags: []
+        ))
+
+        let model = HealthRecordAddViewModel()
+        model.date = Date(timeIntervalSince1970: 1_710_000_000)
+        for treatment in ["", " \t ", "\n", "\r\n"] {
+            XCTAssertThrowsError(try animals.addHealthRecord(
+                animalID: id, input: .init(date: model.date, treatment: treatment, notes: nil)
+            )) { error in
+                XCTAssertEqual(error.localizedDescription, "Treatment description is required.")
+            }
+            model.treatment = treatment
+            XCTAssertFalse(model.save(animalID: id, using: animals))
+        }
+        XCTAssertTrue(try animals.fetchTimeline(id: id).filter { $0.type == .health }.isEmpty)
+
+        model.treatment = "Vaccination"
+        model.notes = " \n "
+        XCTAssertTrue(model.save(animalID: id, using: animals))
+        let events = try animals.fetchTimeline(id: id).filter { $0.type == .health }
+        XCTAssertEqual(events.count, 1)
+    }
+
     func testOwnedHerdCreationAndBackupRestorePreserveExistingRecords() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()
