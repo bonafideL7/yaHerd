@@ -3,7 +3,6 @@ import Observation
 
 enum ApplicationFeatureArea: String, CaseIterable, Hashable, Sendable {
     case home
-    case dashboard
     case animals
     case pastures
     case fieldChecks
@@ -56,10 +55,8 @@ protocol SuccessfulMutationRecording {
 final class ApplicationMutationCenter: ApplicationMutationStreaming {
     private static let retainedEventLimit = 64
 
-    private(set) var latestEvent: ApplicationMutationEvent?
     private(set) var tagColorRefreshSequence: UInt64 = 0
     private(set) var homeRevision: UInt64 = 0
-    private(set) var dashboardRevision: UInt64 = 0
     private(set) var animalRevision: UInt64 = 0
     private(set) var pastureRevision: UInt64 = 0
     private(set) var fieldCheckRevision: UInt64 = 0
@@ -108,8 +105,6 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
         switch area {
         case .home:
             return homeRevision
-        case .dashboard:
-            return dashboardRevision
         case .animals:
             return animalRevision
         case .pastures:
@@ -165,7 +160,7 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
 
         nextSequence &+= 1
         switch source {
-        case .local(.pasture), .local(.fieldCheck), .local(.dashboard):
+        case .local(.pasture), .local(.fieldCheck):
             break
         default:
             // Animal and working commands can materialize colors. Keep remote
@@ -177,7 +172,6 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
             source: source,
             affectedAreas: affectedAreas
         )
-        latestEvent = event
         retainedEvents.append(event)
         if retainedEvents.count > Self.retainedEventLimit {
             retainedEvents.removeFirst(retainedEvents.count - Self.retainedEventLimit)
@@ -193,9 +187,6 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
     private func incrementRevisions(for affectedAreas: Set<ApplicationFeatureArea>) {
         if affectedAreas.contains(.home) {
             homeRevision &+= 1
-        }
-        if affectedAreas.contains(.dashboard) {
-            dashboardRevision &+= 1
         }
         if affectedAreas.contains(.animals) {
             animalRevision &+= 1
@@ -215,18 +206,10 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
         switch reason {
         case .herd:
             return [.home]
-        case .animal:
-            return [.home, .dashboard, .animals, .pastures, .fieldChecks, .workingSessions]
-        case .pasture:
-            return [.home, .dashboard, .animals, .pastures, .fieldChecks, .workingSessions]
-        case .dashboard:
-            return [.home, .dashboard, .pastures]
+        case .animal, .pasture, .working, .tagColor:
+            return [.home, .animals, .pastures, .fieldChecks, .workingSessions]
         case .fieldCheck:
-            return [.home, .dashboard, .pastures, .fieldChecks]
-        case .working:
-            return [.home, .dashboard, .animals, .pastures, .fieldChecks, .workingSessions]
-        case .tagColor:
-            return [.home, .dashboard, .animals, .pastures, .fieldChecks, .workingSessions]
+            return [.home, .pastures, .fieldChecks]
         }
     }
 }

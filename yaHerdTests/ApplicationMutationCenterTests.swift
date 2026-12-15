@@ -15,10 +15,8 @@ final class ApplicationMutationCenterTests: XCTestCase {
         XCTAssertEqual(center.tagColorRefreshSequence, 0)
         XCTAssertEqual(center.fieldCheckRevision, 2)
 
-        center.recordSuccessfulMutation(reason: .dashboard)
-        XCTAssertEqual(center.tagColorRefreshSequence, 0)
-        XCTAssertEqual(center.homeRevision, 3)
-        XCTAssertEqual(center.currentSequence, 3)
+        XCTAssertEqual(center.homeRevision, 2)
+        XCTAssertEqual(center.currentSequence, 2)
     }
 
     func testColorRefreshSequencePreservesRelevantChangesAcrossCoalescedMutations() {
@@ -58,5 +56,68 @@ final class ApplicationMutationCenterTests: XCTestCase {
         )
         XCTAssertEqual(center.tagColorRefreshSequence, center.currentSequence)
         XCTAssertEqual(center.animalRevision, 2)
+    }
+
+    func testLocalMutationInvalidatesOnlyDependentFeatures() {
+        let allAreas: Set<ApplicationFeatureArea> = [
+            .home, .animals, .pastures, .fieldChecks, .workingSessions
+        ]
+        let cases: [(DataMutationReason, Set<ApplicationFeatureArea>)] = [
+            (.herd, [.home]),
+            (.animal, allAreas),
+            (.pasture, allAreas),
+            (.fieldCheck, [.home, .pastures, .fieldChecks]),
+            (.working, allAreas),
+            (.tagColor, allAreas)
+        ]
+        XCTAssertEqual(Set(ApplicationFeatureArea.allCases), allAreas)
+
+        for (reason, expected) in cases {
+            let center = ApplicationMutationCenter()
+            center.recordSuccessfulMutation(reason: reason)
+            XCTAssertEqual(center.currentSequence, 1)
+            for area in allAreas {
+                XCTAssertEqual(
+                    center.revision(for: area),
+                    expected.contains(area) ? 1 : 0,
+                    "Unexpected revision for \(reason), \(area)"
+                )
+            }
+        }
+    }
+
+    func testMixedRemoteBatchIncrementsEachDependentRevisionOnce() {
+        let center = ApplicationMutationCenter()
+        center.recordRemoteChanges(
+            storeID: "test-store",
+            reasons: [.animal, .fieldCheck],
+            requiresFullRefresh: false
+        )
+
+        XCTAssertEqual(center.currentSequence, 1)
+        for area in ApplicationFeatureArea.allCases {
+            XCTAssertEqual(center.revision(for: area), 1)
+        }
+    }
+
+    func testRemoteRootAndUnknownChangesInvalidateAllFeatures() {
+        let cases: [(Set<DataMutationReason>, Bool)] = [
+            ([.herd], false),
+            ([], false),
+            ([.fieldCheck], true)
+        ]
+        for (reasons, requiresFullRefresh) in cases {
+            let center = ApplicationMutationCenter()
+            center.recordRemoteChanges(
+                storeID: "test-store",
+                reasons: reasons,
+                requiresFullRefresh: requiresFullRefresh
+            )
+
+            XCTAssertEqual(center.currentSequence, 1)
+            for area in ApplicationFeatureArea.allCases {
+                XCTAssertEqual(center.revision(for: area), 1)
+            }
+        }
     }
 }
