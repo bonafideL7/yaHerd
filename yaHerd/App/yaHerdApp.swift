@@ -1357,14 +1357,7 @@ enum HerdImportReadiness {
     static func validateHomeReadiness(
         _ persistence: CoreDataAppPersistenceAssembly
     ) async throws {
-        let home = persistence.makeDependencies(
-            dataAccessMode: .readWrite
-        ).homeFeatureDependencies
-        _ = try await LoadHomeUseCase(
-            dashboardRepository: home.dashboardQueryReader,
-            fieldCheckRepository: home.homeFieldCheckQueryReader,
-            workingRepository: home.homeWorkingQueryReader
-        ).execute()
+        try await persistence.validateHomeReadiness()
     }
 
     static func isImportPending(_ error: Error) -> Bool {
