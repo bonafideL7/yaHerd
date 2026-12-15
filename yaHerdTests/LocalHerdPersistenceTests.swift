@@ -961,4 +961,244 @@ final class LocalHerdPersistenceTests: XCTestCase {
         let after = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
         XCTAssertEqual(after?.graph, original)
     }
+
+    func testDetailStatusChangesPersistFieldsAndPreserveTimeline() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pastures = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let pasture = try pastures.create(input: .init(
+            name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2
+        ))
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let id = UUID()
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        let sale = Date(timeIntervalSince1970: 1_700_000_000)
+        let death = Date(timeIntervalSince1970: 1_710_000_000)
+        let created = try await animals.createAnimal(.init(
+            animalID: id, attributes: attributes(name: "Cow", birthDate: birth, pastureID: pasture.id), tags: []
+        ))
+        let command = UpdateAnimalWithTagsUseCase(repository: animals)
+
+        func input(
+            _ status: AnimalStatus, salePrice: Double = 1250
+        ) -> AnimalInput {
+            // Include both sets of lifecycle fields to exercise normalization at the write boundary.
+            AnimalInput(
+                name: "Cow", tagNumber: "", tagColorID: nil, sex: .female, birthDate: birth,
+                status: status, pastureID: pasture.id, sireID: nil, damID: nil,
+                distinguishingFeatures: [], saleDate: sale, salePrice: salePrice, reasonSold: "Sale",
+                deathDate: death, causeOfDeath: "Illness", statusReferenceID: nil
+            )
+        }
+
+        let sold = try command.execute(
+            animalID: id, input: input(.sold), desiredTags: [], defaultTagColorID: nil,
+            expected: created.animal
+        )
+        XCTAssertEqual(sold.status, .sold)
+        XCTAssertEqual(sold.saleDate, sale)
+        XCTAssertEqual(sold.salePrice, 1250)
+        XCTAssertEqual(sold.reasonSold, "Sale")
+        XCTAssertNil(sold.deathDate)
+        XCTAssertNil(sold.causeOfDeath)
+        XCTAssertFalse(sold.isArchived)
+        XCTAssertEqual(sold.pastureID, pasture.id)
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: id), sold)
+        XCTAssertTrue(try pastures.fetchResidentAnimals(pastureID: pasture.id).isEmpty)
+        let saleEvents = try animals.fetchTimeline(id: id).filter { $0.type == .status }
+        XCTAssertEqual(saleEvents.map(\.details), ["Active → Sold"])
+
+        let corrected = try command.execute(
+            animalID: id, input: input(.sold, salePrice: 1400), desiredTags: [], defaultTagColorID: nil,
+            expected: sold
+        )
+        XCTAssertEqual(corrected.salePrice, 1400)
+        XCTAssertEqual(try animals.fetchTimeline(id: id).filter { $0.type == .status }, saleEvents)
+        let correctedAggregate = try XCTUnwrap(animals.fetchAnimalAggregateForEditing(id: id))
+        XCTAssertNotEqual(correctedAggregate.revision, created.revision)
+        XCTAssertThrowsError(try command.execute(
+            animalID: id, input: input(.active), desiredTags: [], defaultTagColorID: nil,
+            expected: sold
+        )) { error in
+            XCTAssertEqual(error as? AnimalAggregateTransactionError, .staleRevision(animalID: id))
+        }
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: id), correctedAggregate)
+        XCTAssertEqual(try animals.fetchTimeline(id: id).filter { $0.type == .status }, saleEvents)
+
+        let deceased = try command.execute(
+            animalID: id, input: input(.dead), desiredTags: [], defaultTagColorID: nil,
+            expected: corrected
+        )
+        XCTAssertEqual(deceased.status, .dead)
+        XCTAssertEqual(deceased.deathDate, death)
+        XCTAssertEqual(deceased.causeOfDeath, "Illness")
+        XCTAssertNil(deceased.saleDate)
+        XCTAssertNil(deceased.salePrice)
+        XCTAssertNil(deceased.reasonSold)
+        XCTAssertFalse(deceased.isArchived)
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: id), deceased)
+        XCTAssertTrue(try pastures.fetchResidentAnimals(pastureID: pasture.id).isEmpty)
+
+        let active = try command.execute(
+            animalID: id, input: input(.active), desiredTags: [], defaultTagColorID: nil,
+            expected: deceased
+        )
+        XCTAssertEqual(active.status, .active)
+        XCTAssertEqual(active.pastureID, pasture.id)
+        XCTAssertFalse(active.isArchived)
+        XCTAssertNil(active.saleDate)
+        XCTAssertNil(active.salePrice)
+        XCTAssertNil(active.reasonSold)
+        XCTAssertNil(active.deathDate)
+        XCTAssertNil(active.causeOfDeath)
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: id), active)
+        XCTAssertEqual(try pastures.fetchResidentAnimals(pastureID: pasture.id).map(\.id), [id])
+        let timeline = try animals.fetchTimeline(id: id)
+        let statusEvents = timeline.filter { $0.type == .status }
+        XCTAssertEqual(statusEvents.count, 3)
+        XCTAssertEqual(Set(statusEvents.map(\.details)), ["Active → Sold", "Sold → Dead", "Dead → Active"])
+        XCTAssertEqual(Set(statusEvents.map(\.id)).count, 3)
+        XCTAssertTrue(Set(saleEvents).isSubset(of: Set(statusEvents)))
+        XCTAssertTrue(timeline.filter { $0.type == .movement }.isEmpty)
+    }
+
+    func testInvalidStatusDatesLeavePersistedAggregateAndHistoryUnchanged() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: .init(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let id = UUID()
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        let created = try await animals.createAnimal(.init(
+            animalID: id, attributes: attributes(name: "Cow", birthDate: birth, pastureID: pasture.id), tags: []
+        ))
+        let before = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        let graph = try XCTUnwrap(before).graph
+        let invalidDates: [(Date?, AnimalValidationError)] = [
+            (nil, .missingStatusDate), (birth.addingTimeInterval(-86_400), .invalidStatusDate)
+        ]
+
+        for status in [AnimalStatus.sold, .dead] {
+            for (date, expectedError) in invalidDates {
+                let values = AnimalAggregateAttributes(
+                    name: "Uncommitted edit", sex: .female, birthDate: birth, status: status,
+                    pastureID: nil, sireID: nil, damID: nil, distinguishingFeatures: [],
+                    saleDate: status == .sold ? date : nil, salePrice: nil, reasonSold: nil,
+                    deathDate: status == .dead ? date : nil, causeOfDeath: nil, statusReferenceID: nil
+                )
+                do {
+                    _ = try await animals.updateAnimal(.init(
+                        animalID: id, expectedRevision: created.revision, attributes: values, tags: []
+                    ))
+                    XCTFail("Invalid lifecycle dates must reject the entire aggregate edit.")
+                } catch {
+                    XCTAssertEqual(error as? AnimalValidationError, expectedError)
+                }
+
+                let input = AnimalInput(
+                    name: "Uncommitted edit", tagNumber: "", tagColorID: nil, sex: .female,
+                    birthDate: birth, status: status, pastureID: nil, sireID: nil, damID: nil,
+                    distinguishingFeatures: [], saleDate: status == .sold ? date : nil,
+                    salePrice: nil, reasonSold: nil, deathDate: status == .dead ? date : nil,
+                    causeOfDeath: nil, statusReferenceID: nil
+                )
+                XCTAssertThrowsError(try animals.updateWithTags(
+                    id: id, input: input, tags: [], expected: created.animal
+                )) { error in
+                    XCTAssertEqual(error as? AnimalValidationError, expectedError)
+                }
+                XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: id), created)
+                let after = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+                XCTAssertEqual(after?.graph, graph)
+            }
+        }
+        let timeline = try animals.fetchTimeline(id: id)
+        XCTAssertTrue(timeline.filter { $0.type == .movement || $0.type == .status }.isEmpty)
+    }
+
+    func testBatchMovementIsIdempotentAndRetainsHistoricalPastureSnapshots() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pastures = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let west = try pastures.create(input: .init(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2))
+        let east = try pastures.create(input: .init(name: "East", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2))
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let firstID = UUID()
+        let secondID = UUID()
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        let first = try await animals.createAnimal(.init(
+            animalID: firstID, attributes: attributes(name: "First", birthDate: birth, pastureID: west.id), tags: []
+        ))
+        let second = try await animals.createAnimal(.init(
+            animalID: secondID, attributes: attributes(name: "Second", birthDate: birth, pastureID: west.id), tags: []
+        ))
+        try animals.move(ids: [firstID, secondID, firstID], toPastureID: east.id)
+        let movedFirst = try XCTUnwrap(animals.fetchAnimalAggregateForEditing(id: firstID))
+        let movedSecond = try XCTUnwrap(animals.fetchAnimalAggregateForEditing(id: secondID))
+        XCTAssertNotEqual(movedFirst.revision, first.revision)
+        XCTAssertNotEqual(movedSecond.revision, second.revision)
+        XCTAssertEqual(movedFirst.animal.pastureID, east.id)
+        XCTAssertEqual(movedSecond.animal.pastureID, east.id)
+        XCTAssertTrue(try pastures.fetchResidentAnimals(pastureID: west.id).isEmpty)
+        XCTAssertEqual(Set(try pastures.fetchResidentAnimals(pastureID: east.id).map(\.id)), [firstID, secondID])
+        let firstEvents = try animals.fetchTimeline(id: firstID).filter { $0.type == .movement }
+        let secondEvents = try animals.fetchTimeline(id: secondID).filter { $0.type == .movement }
+        XCTAssertEqual(firstEvents.map(\.details), ["West → East"])
+        XCTAssertEqual(secondEvents.map(\.details), ["West → East"])
+
+        try animals.move(ids: [firstID, secondID], toPastureID: east.id)
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: firstID), movedFirst)
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: secondID), movedSecond)
+        XCTAssertEqual(try animals.fetchTimeline(id: firstID).filter { $0.type == .movement }, firstEvents)
+        XCTAssertEqual(try animals.fetchTimeline(id: secondID).filter { $0.type == .movement }, secondEvents)
+
+        _ = try pastures.update(id: west.id, input: .init(
+            name: "Renamed West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2
+        ))
+        _ = try pastures.update(id: east.id, input: .init(
+            name: "Renamed East", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2
+        ))
+        try animals.move(ids: [firstID], toPastureID: nil)
+        let unassigned = try XCTUnwrap(animals.fetchAnimalAggregateForEditing(id: firstID))
+        XCTAssertNil(unassigned.animal.pastureID)
+        XCTAssertNotEqual(unassigned.revision, movedFirst.revision)
+        XCTAssertEqual(try pastures.fetchResidentAnimals(pastureID: east.id).map(\.id), [secondID])
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: secondID)?.pastureName, "Renamed East")
+        let finalFirstEvents = try animals.fetchTimeline(id: firstID).filter { $0.type == .movement }
+        XCTAssertEqual(finalFirstEvents.count, 2)
+        XCTAssertEqual(Set(finalFirstEvents.map(\.details)), ["West → East", "Renamed East → —"])
+        XCTAssertTrue(Set(firstEvents).isSubset(of: Set(finalFirstEvents)))
+        XCTAssertEqual(try animals.fetchTimeline(id: secondID).filter { $0.type == .movement }, secondEvents)
+
+        try animals.move(ids: [firstID], toPastureID: nil)
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: firstID), unassigned)
+        XCTAssertEqual(try animals.fetchTimeline(id: firstID).filter { $0.type == .movement }, finalFirstEvents)
+
+        let capture = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        let movements = try XCTUnwrap(capture).graph.records.filter { $0.identity.entity == "MovementRecord" }
+        XCTAssertEqual(movements.count, 3)
+        let transfers = movements.filter { $0.attributes["fromPastureIDSnapshot"] == .uuid(west.id) }
+        XCTAssertEqual(transfers.count, 2)
+        for transfer in transfers {
+            XCTAssertEqual(transfer.attributes["toPastureIDSnapshot"], .uuid(east.id))
+            XCTAssertEqual(transfer.attributes["fromPastureNameSnapshot"], .string("West"))
+            XCTAssertEqual(transfer.attributes["toPastureNameSnapshot"], .string("East"))
+        }
+        let removal = try XCTUnwrap(movements.first { $0.attributes["toPastureIDSnapshot"] == .null })
+        XCTAssertEqual(removal.attributes["fromPastureIDSnapshot"], .uuid(east.id))
+        XCTAssertEqual(removal.attributes["fromPastureNameSnapshot"], .string("Renamed East"))
+        XCTAssertEqual(removal.attributes["toPastureNameSnapshot"], .null)
+        XCTAssertEqual(removal.links["animal"], .record(.init(entity: "Animal", id: firstID)))
+    }
 }
