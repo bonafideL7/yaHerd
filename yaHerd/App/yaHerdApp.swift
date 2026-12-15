@@ -856,10 +856,14 @@ private struct RunningAppView: View {
                       persistence.usesReplication else { return }
                 Task { @MainActor in await persistence.synchronizeReplication() }
             }
-            .onChange(of: runtime.dependencies.applicationMutationCenter.currentSequence) { _, _ in
+            .onChange(of: runtime.dependencies.applicationMutationCenter.currentSequence) { previousSequence, _ in
                 herdAuthorization.refresh()
                 guard !runtime.dataAccessMode.isRecoveryMode,
                       runtime.herdSelection.currentHerdID != nil else { return }
+                // Compare sequences rather than the latest event: SwiftUI may
+                // coalesce several mutations into one observation callback.
+                guard runtime.dependencies.applicationMutationCenter.tagColorRefreshSequence > previousSequence ||
+                      tagColorLibrary.lastErrorMessage != nil else { return }
                 tagColorLibrary.refresh()
             }
             .onChange(of: runtime.herdSelection.selectionRevision) { _, _ in

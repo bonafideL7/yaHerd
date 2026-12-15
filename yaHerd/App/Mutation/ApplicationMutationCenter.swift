@@ -57,6 +57,7 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
     private static let retainedEventLimit = 64
 
     private(set) var latestEvent: ApplicationMutationEvent?
+    private(set) var tagColorRefreshSequence: UInt64 = 0
     private(set) var homeRevision: UInt64 = 0
     private(set) var dashboardRevision: UInt64 = 0
     private(set) var animalRevision: UInt64 = 0
@@ -163,6 +164,14 @@ final class ApplicationMutationCenter: ApplicationMutationStreaming {
         incrementRevisions(for: affectedAreas)
 
         nextSequence &+= 1
+        switch source {
+        case .local(.pasture), .local(.fieldCheck), .local(.dashboard):
+            break
+        default:
+            // Animal and working commands can materialize colors. Keep remote
+            // and herd refreshes conservative, including incomplete imports.
+            tagColorRefreshSequence = nextSequence
+        }
         let event = ApplicationMutationEvent(
             sequence: nextSequence,
             source: source,
