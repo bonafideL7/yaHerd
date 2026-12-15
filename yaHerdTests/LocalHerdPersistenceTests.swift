@@ -462,4 +462,161 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(afterArchive.herds.first { $0.herdID == existing.id }, archive.herds.first)
         XCTAssertEqual(try Data(contentsOf: bindingURL), valid)
     }
+
+    // A finite wakeup stream runs the real consumer to completion, including
+    // its bounded retry. No polling, notification timing or CloudKit login.
+    private func consumeHistory(
+        _ factory: CoreDataContextFactory,
+        publish: @escaping @MainActor @Sendable (PersistentHistoryChanges) -> Bool
+    ) async {
+        let wakeups = CoreDataHistoryWakeups()
+        wakeups.requestProcessing()
+        wakeups.finish()
+        await CoreDataPersistentHistoryConsumer(contextFactory: factory).run(
+            wakeups: wakeups, refreshInventory: { true }, publish: publish
+        )
+    }
+
+    func testHistoryCheckpointAdvancesOnlyAfterPublicationIsAccepted() async throws {
+        let assembly = try await makeAssembly()
+        let factory = assembly.contextFactory
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await repository.createOwnedHerd(named: "Before")
+        try selection.selectAccessibleHerd(herd.id, from: repository.fetchAccessibleHerds())
+        let store = try XCTUnwrap(factory.historyStores().first)
+        var attempts = 0
+
+        await consumeHistory(factory) { changes in
+            attempts += 1
+            XCTAssertEqual(changes.storeID, store.identifier)
+            XCTAssertTrue(changes.requiresFullRefresh)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.checkpointURL.path),
+                           "A rejected publication must not advance the durable cursor.")
+            return attempts > 1
+        }
+        XCTAssertEqual(attempts, 2)
+        let accepted = try Data(contentsOf: store.checkpointURL)
+
+        await consumeHistory(factory) { _ in
+            XCTFail("An accepted page must not be replayed after consumer restart.")
+            return true
+        }
+        XCTAssertEqual(try Data(contentsOf: store.checkpointURL), accepted)
+
+        _ = try await repository.renameCurrentHerd(to: "Local edit")
+        await consumeHistory(factory) { _ in
+            XCTFail("Already-published current-process local saves must be filtered.")
+            return true
+        }
+        XCTAssertNotEqual(try Data(contentsOf: store.checkpointURL), accepted,
+                          "Even a page containing only local saves must advance the cursor.")
+        XCTAssertEqual(try repository.fetchCurrentHerd().name, "Local edit")
+    }
+
+    func testHistoryRecoversCorruptAndForeignStoreCheckpointsIndependently() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let factory = assembly.contextFactory
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
+        let herd = try await repository.createOwnedHerd(named: "Preserved")
+        let ownedID = try factory.replicationStoreIdentity(shared: false)
+        let sharedID = try factory.replicationStoreIdentity(shared: true)
+        let stores = try factory.historyStores()
+        let owned = try XCTUnwrap(stores.first { $0.identifier == ownedID })
+        let shared = try XCTUnwrap(stores.first { $0.identifier == sharedID })
+        var refreshed = Set<String>()
+
+        await consumeHistory(factory) { changes in
+            XCTAssertTrue(changes.requiresFullRefresh)
+            refreshed.insert(changes.storeID)
+            return true
+        }
+        XCTAssertEqual(refreshed, [ownedID, sharedID])
+        let ownedCheckpoint = try Data(contentsOf: owned.checkpointURL)
+        let sharedCheckpoint = try Data(contentsOf: shared.checkpointURL)
+        XCTAssertNotEqual(ownedCheckpoint, sharedCheckpoint)
+
+        // A valid token from another store must never become this store's cursor.
+        try ownedCheckpoint.write(to: shared.checkpointURL, options: .atomic)
+        refreshed.removeAll()
+        await consumeHistory(factory) { changes in
+            XCTAssertTrue(changes.requiresFullRefresh)
+            refreshed.insert(changes.storeID)
+            return true
+        }
+        XCTAssertEqual(refreshed, [sharedID])
+        XCTAssertEqual(try Data(contentsOf: owned.checkpointURL), ownedCheckpoint)
+        let repairedShared = try Data(contentsOf: shared.checkpointURL)
+        XCTAssertNotEqual(repairedShared, ownedCheckpoint)
+
+        try Data("invalid checkpoint".utf8).write(to: owned.checkpointURL, options: .atomic)
+        refreshed.removeAll()
+        await consumeHistory(factory) { changes in
+            XCTAssertTrue(changes.requiresFullRefresh)
+            refreshed.insert(changes.storeID)
+            return true
+        }
+        XCTAssertEqual(refreshed, [ownedID])
+        XCTAssertEqual(try Data(contentsOf: shared.checkpointURL), repairedShared)
+        XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [herd.id])
+
+        await consumeHistory(factory) { _ in
+            XCTFail("Rebuilt cursors must be reusable without another full refresh.")
+            return true
+        }
+    }
+
+    func testHistoryPublishesImportedChildChangesWithoutReplayingLocalSaves() async throws {
+        let assembly = try await makeAssembly()
+        let factory = assembly.contextFactory
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await repository.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: repository.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let store = try XCTUnwrap(factory.historyStores().first)
+        await consumeHistory(factory) { _ in true }
+        let baseline = try Data(contentsOf: store.checkpointURL)
+
+        let capture = try await factory.captureReplicationHerd(herd.id, shared: false)
+        let original = try XCTUnwrap(capture).graph
+        let pastureIdentity = HerdRecordIdentity(entity: "Pasture", id: pasture.id)
+        let desired = HerdRecordGraph.canonical(herdID: herd.id, records: original.records.map { record in
+            var attributes = record.attributes
+            if record.identity == pastureIdentity { attributes["name"] = .string("Imported") }
+            return HerdRecord(identity: record.identity, attributes: attributes, links: record.links)
+        })
+        // Reproduce a committed import using the production graph mapper
+        // and import author, without simulating remote account authorization.
+        let context = try factory.makeWriteContext()
+        try await context.perform {
+            guard let root = try CoreDataLookup().herd(id: herd.id, in: context) else {
+                throw HerdRecordError.invalidGraph
+            }
+            context.transactionAuthor = "yaHerd.replication.import"
+            try CoreDataHerdRecords.stage(desired, replacing: original, root: root, in: context)
+            try context.save()
+        }
+
+        var publications: [PersistentHistoryChanges] = []
+        await consumeHistory(factory) { changes in
+            publications.append(changes)
+            return true
+        }
+        XCTAssertEqual(publications.count, 1)
+        let change = try XCTUnwrap(publications.first)
+        XCTAssertEqual(change.storeID, store.identifier)
+        XCTAssertEqual(change.reasons, [.pasture])
+        XCTAssertFalse(change.requiresFullRefresh)
+        XCTAssertNotEqual(try Data(contentsOf: store.checkpointURL), baseline)
+        let updated = try await factory.captureReplicationHerd(herd.id, shared: false)
+        XCTAssertEqual(updated?.graph, desired)
+
+        await consumeHistory(factory) { _ in
+            XCTFail("A committed import must not be published again after checkpoint reload.")
+            return true
+        }
+    }
 }
