@@ -619,4 +619,179 @@ final class LocalHerdPersistenceTests: XCTestCase {
             return true
         }
     }
+
+    func testAggregateUpdateRotatesRevisionOnlyForChangedFieldsAndRejectsStaleEditor() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let id = UUID()
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        let original = attributes(name: "Cow", birthDate: birth, pastureID: pasture.id)
+        let created = try await animals.createAnimal(.init(animalID: id, attributes: original, tags: []))
+        let unchanged = try await animals.updateAnimal(.init(
+            animalID: id, expectedRevision: created.revision, attributes: original, tags: []
+        ))
+        XCTAssertEqual(unchanged, created)
+
+        let changed = try await animals.updateAnimal(.init(
+            animalID: id, expectedRevision: created.revision,
+            attributes: attributes(name: "Edited", birthDate: birth, pastureID: pasture.id), tags: []
+        ))
+        XCTAssertNotEqual(changed.revision, created.revision)
+        XCTAssertEqual(changed.animal.name, "Edited")
+        do {
+            _ = try await animals.updateAnimal(.init(
+                animalID: id, expectedRevision: created.revision,
+                attributes: attributes(name: "Stale edit", birthDate: birth, pastureID: pasture.id), tags: []
+            ))
+            XCTFail("A stale editor must not overwrite a committed edit.")
+        } catch {
+            XCTAssertEqual(error as? AnimalAggregateTransactionError, .staleRevision(animalID: id))
+        }
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: id), changed)
+    }
+
+    func testTagRetirementAndPromotionPreserveIdentityAndInvalidateEditor() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let id = UUID()
+        let first = AnimalTagTransactionState(id: UUID(), number: "10", colorID: nil, isPrimary: true, isActive: true)
+        let second = AnimalTagTransactionState(id: UUID(), number: "20", colorID: nil, isPrimary: false, isActive: true)
+        let values = attributes(name: "Cow", birthDate: Date(timeIntervalSince1970: 1_600_000_000), pastureID: pasture.id)
+        let created = try await animals.createAnimal(.init(animalID: id, attributes: values, tags: [first, second]))
+        XCTAssertEqual(Set(created.animal.activeTags.map(\.id)), [first.id, second.id])
+
+        let retired = try animals.retireTag(animalID: id, tagID: first.id)
+        XCTAssertEqual(retired.activeTags.map(\.id), [second.id])
+        XCTAssertTrue(try XCTUnwrap(retired.activeTags.first).isPrimary)
+        let history = try XCTUnwrap(retired.inactiveTags.first)
+        XCTAssertEqual(history.id, first.id)
+        XCTAssertFalse(history.isPrimary)
+        XCTAssertNotNil(history.removedAt)
+        let current = try XCTUnwrap(animals.fetchAnimalAggregateForEditing(id: id))
+        XCTAssertNotEqual(current.revision, created.revision)
+        do {
+            _ = try await animals.updateAnimal(.init(
+                animalID: id, expectedRevision: created.revision, attributes: values, tags: [first, second]
+            ))
+            XCTFail("The stale editor must not silently reactivate the retired tag.")
+        } catch {
+            XCTAssertEqual(error as? AnimalAggregateTransactionError, .staleRevision(animalID: id))
+        }
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: id), current)
+
+        let promoted = try animals.promoteTag(animalID: id, tagID: first.id)
+        XCTAssertEqual(Set(promoted.activeTags.map(\.id)), [first.id, second.id])
+        XCTAssertEqual(promoted.activeTags.filter(\.isPrimary).map(\.id), [first.id])
+        XCTAssertTrue(promoted.inactiveTags.isEmpty)
+        let reactivated = try XCTUnwrap(promoted.activeTags.first { $0.id == first.id })
+        XCTAssertNil(reactivated.removedAt)
+        XCTAssertEqual(reactivated.assignedAt, history.assignedAt)
+        XCTAssertNotEqual(try animals.fetchAnimalAggregateForEditing(id: id)?.revision, current.revision)
+    }
+
+    func testPermanentDeletionRequiresArchiveAndInvalidatesSurvivingOffspringEditor() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: PastureInput(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let damID = UUID()
+        let calfID = UUID()
+        _ = try await animals.createAnimal(.init(
+            animalID: damID, attributes: attributes(name: "Dam", birthDate: Date(timeIntervalSince1970: 1_600_000_000),
+                                                  pastureID: pasture.id), tags: []
+        ))
+        let calf = try await animals.createAnimal(.init(
+            animalID: calfID, attributes: attributes(name: "Calf", birthDate: Date(timeIntervalSince1970: 1_700_000_000),
+                                                   pastureID: pasture.id, damID: damID), tags: []
+        ))
+        XCTAssertThrowsError(try animals.delete(ids: [damID])) { error in
+            XCTAssertEqual(error as? AnimalValidationError, .permanentDeleteRequiresArchive)
+        }
+        XCTAssertNotNil(try animals.fetchAnimalDetail(id: damID))
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: calfID)?.damID, damID)
+
+        try animals.archive(ids: [damID])
+        let reviewed = try XCTUnwrap(animals.fetchAnimalDetail(id: damID))
+        XCTAssertTrue(reviewed.isArchived)
+        try animals.restore(ids: [damID])
+        XCTAssertThrowsError(try animals.deleteReviewedAnimal(reviewed)) { error in
+            XCTAssertEqual(error as? AnimalAggregateTransactionError, .staleRevision(animalID: damID))
+        }
+        try animals.archive(ids: [damID])
+        try animals.deleteReviewedAnimal(try XCTUnwrap(animals.fetchAnimalDetail(id: damID)))
+        XCTAssertNil(try animals.fetchAnimalDetail(id: damID))
+        let survivor = try XCTUnwrap(animals.fetchAnimalAggregateForEditing(id: calfID))
+        XCTAssertNil(survivor.animal.damID)
+        XCTAssertEqual(survivor.animal.pastureID, pasture.id)
+        XCTAssertNotEqual(survivor.revision, calf.revision)
+        let capture = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        XCTAssertNotNil(capture)
+        XCTAssertEqual(capture?.graph.records.filter { $0.identity.entity == "Animal" }.map(\.identity.id), [calfID])
+    }
+
+    func testHerdSwitchRejectsForeignParentAndPastureAndPreservesScopedAnimalIDs() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let north = try await herds.createOwnedHerd(named: "North")
+        let south = try await herds.createOwnedHerd(named: "South")
+        let pastures = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let reusedID = UUID()
+        let northDam = UUID()
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        try selection.selectAccessibleHerd(north.id, from: herds.fetchAccessibleHerds())
+        let northPasture = try pastures.create(input: .init(name: "North pasture", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2))
+        _ = try await animals.createAnimal(.init(
+            animalID: northDam, attributes: attributes(name: "North dam", birthDate: birth, pastureID: northPasture.id), tags: []
+        ))
+        let northAnimal = try await animals.createAnimal(.init(
+            animalID: reusedID, attributes: attributes(name: "North cow", birthDate: birth, pastureID: northPasture.id), tags: []
+        ))
+
+        try selection.selectAccessibleHerd(south.id, from: herds.fetchAccessibleHerds())
+        XCTAssertNil(try animals.fetchAnimalDetail(id: northDam))
+        XCTAssertNil(try animals.fetchAnimalDetail(id: reusedID))
+        let southPasture = try pastures.create(input: .init(name: "South pasture", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2))
+        let southAnimal = try await animals.createAnimal(.init(
+            animalID: reusedID, attributes: attributes(name: "South cow", birthDate: birth, pastureID: southPasture.id), tags: []
+        ))
+        do {
+            _ = try await animals.updateAnimal(.init(
+                animalID: reusedID, expectedRevision: southAnimal.revision,
+                attributes: attributes(name: "Invalid parent", birthDate: birth, pastureID: southPasture.id, damID: northDam),
+                tags: []
+            ))
+            XCTFail("A parent in another Herd must not be assigned.")
+        } catch {
+            XCTAssertEqual(error as? CoreDataAnimalRepositoryError, .parentNotFound(northDam))
+        }
+        XCTAssertThrowsError(try animals.move(ids: [reusedID], toPastureID: northPasture.id)) { error in
+            XCTAssertEqual(error as? CoreDataAnimalRepositoryError, .pastureNotFound(northPasture.id))
+        }
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: reusedID), southAnimal)
+
+        try selection.selectAccessibleHerd(north.id, from: herds.fetchAccessibleHerds())
+        XCTAssertEqual(try animals.fetchAnimalAggregateForEditing(id: reusedID), northAnimal)
+        XCTAssertNotNil(try animals.fetchAnimalDetail(id: northDam))
+    }
 }
