@@ -350,8 +350,6 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
                 groupDetailRepository: pastureRepository,
                 groupEditorRepository: pastureRepository,
                 referenceReader: pastureRepository,
-                animalMover: animalRepository,
-                fieldCheckArchiveWriter: fieldCheckRepository,
                 deletionCommand: deletePastures,
                 mutationStream: mutationCenter
             ),

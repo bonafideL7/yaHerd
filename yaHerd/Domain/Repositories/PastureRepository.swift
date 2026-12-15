@@ -71,11 +71,6 @@ protocol PastureOrdering {
 }
 
 @MainActor
-protocol PastureDeleting {
-    func delete(ids: [UUID]) throws
-}
-
-@MainActor
 protocol PastureGroupListReader {
     func fetchPastureGroups() throws -> [PastureGroupSummary]
 }
@@ -132,14 +127,10 @@ protocol PastureGroupDeleteRepository: PastureGroupDeleting, PastureGroupExisten
 protocol PastureGroupAssignRepository: PastureGroupAssignmentWriting, PastureExistenceChecking, PastureGroupExistenceChecking {}
 @MainActor
 protocol PastureDetailRepository: PastureDetailReader, PastureResidentAnimalReader {}
-@MainActor
-protocol PastureDeleteRepository: PastureDeleting, PastureExistenceChecking, PastureResidentAnimalReader {}
 
 @MainActor
 protocol PastureListManagingRepository: PastureListReader, PastureOrdering {}
 
-@MainActor
-protocol PastureListRepository: PastureListManagingRepository, PastureDeleteRepository {}
 @MainActor
 protocol PastureDetailEditingRepository: PastureDetailRepository, PastureUpdateRepository {}
 @MainActor
@@ -150,7 +141,7 @@ protocol PastureGroupDetailRepository: PastureGroupDetailReader, PastureListRead
 protocol PastureGroupEditorRepository: PastureGroupCreateRepository, PastureGroupUpdateRepository {}
 
 @MainActor
-protocol PastureRepository: PastureListRepository,
+protocol PastureRepository: PastureListManagingRepository,
                             PastureDetailEditingRepository,
                             PastureReferenceDataReader,
                             PastureCreateRepository,

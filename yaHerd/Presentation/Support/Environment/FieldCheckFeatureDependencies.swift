@@ -101,7 +101,6 @@ private struct MissingFieldCheckRepository: FieldCheckRepository {
         .dependency(name)
     }
 
-    func archiveSessionsForDeletedPastures(_ ids: [UUID], archivedAt: Date) async throws { throw missing("Field-check pasture archive writer") }
     func fetchSessions() throws -> [FieldCheckSessionSummary] { throw missing("Field-check overview reader") }
     func fetchOpenFindings(limit: Int) throws -> [FieldCheckFindingSnapshot] { throw missing("Field-check open finding reader") }
     func fetchSessionDetail(id: UUID) throws -> FieldCheckSessionDetailSnapshot? { throw missing("Field-check session detail repository") }
