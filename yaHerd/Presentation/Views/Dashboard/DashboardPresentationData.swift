@@ -16,7 +16,7 @@ struct DashboardPresentationData {
 
     init(snapshot: DashboardSnapshot?, fieldCheckSessions: [FieldCheckSessionSummary]) {
         let analytics = snapshot?.analytics
-        let animals = snapshot?.searchableAnimals ?? []
+        let animals = snapshot?.activeAnimals ?? []
         let pastures = snapshot?.pastures ?? []
 
         lifecycleMetrics = analytics?.lifecycleMetrics ?? []
