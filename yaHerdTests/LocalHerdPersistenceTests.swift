@@ -1613,4 +1613,65 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(removal.attributes["toPastureNameSnapshot"], .null)
         XCTAssertEqual(removal.links["animal"], .record(.init(entity: "Animal", id: firstID)))
     }
+
+    func testFieldCheckCompletionRejectsStaleReviewAndLocksPersistedRoster() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: .init(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let animalID = UUID()
+        _ = try await animals.createAnimal(.init(
+            animalID: animalID,
+            attributes: attributes(name: "Cow", birthDate: Date(timeIntervalSince1970: 1_600_000_000),
+                                   pastureID: pasture.id), tags: []
+        ))
+        let checks = CoreDataFieldCheckRepository(selection: selection, assembly: assembly)
+        let id = try await checks.createSession(input: .init(pastureID: pasture.id, startedAt: .now, notes: "Initial"))
+        let initial = try XCTUnwrap(checks.fetchSessionDetail(id: id))
+        XCTAssertEqual(initial.expectedHeadCountSnapshot, 1)
+        let entry = try XCTUnwrap(initial.animalChecks.first)
+        XCTAssertEqual(entry.animalID, animalID)
+        XCTAssertTrue(entry.wasExpectedAtStart)
+        XCTAssertEqual(initial.totalSeen, 0)
+        try await checks.updateQuickAnimalTypeCounts(sessionID: id, counts: [entry.animalType: 1])
+        XCTAssertEqual(try checks.fetchSessionDetail(id: id)?.totalSeen, 1)
+        try await checks.setAnimalCheckCounted(sessionID: id, animalCheckID: entry.id, isCounted: true)
+        let counted = try XCTUnwrap(checks.fetchSessionDetail(id: id))
+        XCTAssertEqual(counted.totalSeen, 1)
+        XCTAssertEqual(counted.individuallyVerifiedCount, 1)
+        let stale = FieldCheckCompletionReview(detail: counted, quickCounts: counted.quickAnimalTypeCounts, notes: counted.notes)
+        try await checks.setAnimalCheckMissing(sessionID: id, animalCheckID: entry.id, isMissing: true)
+        let missing = try XCTUnwrap(checks.fetchSessionDetail(id: id))
+        XCTAssertEqual(missing.missingAnimalCount, 1)
+        XCTAssertEqual(missing.totalSeen, 0)
+        do {
+            try await checks.completeSession(id: id, review: stale)
+            XCTFail("A stale review must not complete the session.")
+        } catch {
+            XCTAssertTrue(error is StaleFieldCheckSessionError)
+        }
+        XCTAssertEqual(try checks.fetchSessionDetail(id: id), missing)
+        try await checks.completeSession(id: id, review: .init(
+            detail: missing, quickCounts: missing.quickAnimalTypeCounts, notes: missing.notes
+        ))
+        let completed = try XCTUnwrap(checks.fetchSessionDetail(id: id))
+        let completedAt = try XCTUnwrap(completed.completedAt)
+        do {
+            try await checks.setAnimalCheckCounted(sessionID: id, animalCheckID: entry.id, isCounted: true)
+            XCTFail("Completed roster must be locked.")
+        } catch FieldCheckRepositoryError.sessionCompleted {}
+        XCTAssertEqual(try checks.fetchSessionDetail(id: id), completed)
+        try await checks.reopenSession(id: id, expectedCompletedAt: completedAt)
+        try await checks.setAnimalCheckCounted(sessionID: id, animalCheckID: entry.id, isCounted: true)
+        let reopened = try XCTUnwrap(checks.fetchSessionDetail(id: id))
+        XCTAssertNil(reopened.completedAt)
+        XCTAssertEqual(reopened.missingAnimalCount, 0)
+        XCTAssertEqual(reopened.totalSeen, 1)
+        XCTAssertEqual(reopened.animalChecks.map(\.id), [entry.id])
+    }
 }
