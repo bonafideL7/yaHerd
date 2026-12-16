@@ -2,7 +2,7 @@ import SwiftUI
 
 extension HomeView {
     var snapshot: HomeSnapshot? {
-        viewModel.snapshot
+        viewModel.presentationSnapshot(for: herdSelection)
     }
 
     var activeSession: DashboardWorkingSessionSummary? {
