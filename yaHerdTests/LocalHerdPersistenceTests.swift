@@ -1127,6 +1127,94 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(try repository.fetchAnimals().count, 3)
     }
 
+    func testBulkPermanentDeletionClearsOnlySelectedHerdParentLinksAcrossBatches() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        let otherHerd = try await herds.createOwnedHerd(named: "Other Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let repository = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+
+        let parentIDs = (0..<251).map { _ in UUID() }
+        let sireID = parentIDs[0]
+        let damID = parentIDs[250]
+        let retainedDamID = UUID()
+        let bothID = UUID()
+        let sireOnlyID = UUID()
+        let damOnlyID = UUID()
+        let unrelatedID = UUID()
+        let foreignChildID = UUID()
+        let originalRevision = UUID()
+        let context = try assembly.contextFactory.makeWriteContext()
+        try await context.perform {
+            let root = try XCTUnwrap(CoreDataLookup().herd(id: herd.id, in: context))
+            let otherRoot = try XCTUnwrap(CoreDataLookup().herd(id: otherHerd.id, in: context))
+
+            func animal(id: UUID, sex: Sex, archived: Bool = false, root: CDHerd) throws -> CDAnimal {
+                let animal = CDAnimal(context: context)
+                animal.id = id
+                animal.editorRevision = originalRevision
+                animal.name = "Animal"
+                animal.birthDate = Date(timeIntervalSince1970: 1_600_000_000)
+                animal.sexRawValue = sex.rawValue
+                animal.statusRawValue = AnimalStatus.active.rawValue
+                animal.isArchived = archived
+                animal.archivedAt = archived ? .now : nil
+                animal.distinguishingFeaturesData = try CoreDataAnimalPayloadCodec.encodeDistinguishingFeatures([])
+                animal.herd = root
+                return animal
+            }
+
+            let sire = try animal(id: sireID, sex: .male, archived: true, root: root)
+            let dam = try animal(id: damID, sex: .female, archived: true, root: root)
+            for id in parentIDs.dropFirst().dropLast() {
+                _ = try animal(id: id, sex: .female, archived: true, root: root)
+            }
+            let retainedDam = try animal(id: retainedDamID, sex: .female, root: root)
+            let both = try animal(id: bothID, sex: .female, root: root)
+            both.sire = sire
+            both.dam = dam
+            let sireOnly = try animal(id: sireOnlyID, sex: .female, root: root)
+            sireOnly.sire = sire
+            sireOnly.dam = retainedDam
+            let damOnly = try animal(id: damOnlyID, sex: .female, root: root)
+            damOnly.dam = dam
+            let unrelated = try animal(id: unrelatedID, sex: .female, root: root)
+            unrelated.dam = retainedDam
+
+            // Identical application UUIDs in another Herd are not deletion targets.
+            let foreignSire = try animal(id: sireID, sex: .male, root: otherRoot)
+            let foreignChild = try animal(id: foreignChildID, sex: .female, root: otherRoot)
+            foreignChild.sire = foreignSire
+            try context.save()
+        }
+
+        try repository.delete(ids: parentIDs + [sireID, UUID()])
+        let both = try XCTUnwrap(repository.fetchAnimalAggregateForEditing(id: bothID))
+        XCTAssertNil(both.animal.sireID)
+        XCTAssertNil(both.animal.damID)
+        XCTAssertNotEqual(both.revision.value, originalRevision)
+        let sireOnly = try XCTUnwrap(repository.fetchAnimalAggregateForEditing(id: sireOnlyID))
+        XCTAssertNil(sireOnly.animal.sireID)
+        XCTAssertEqual(sireOnly.animal.damID, retainedDamID)
+        XCTAssertNotEqual(sireOnly.revision.value, originalRevision)
+        let damOnly = try XCTUnwrap(repository.fetchAnimalAggregateForEditing(id: damOnlyID))
+        XCTAssertNil(damOnly.animal.damID)
+        XCTAssertNotEqual(damOnly.revision.value, originalRevision)
+        let unrelated = try XCTUnwrap(repository.fetchAnimalAggregateForEditing(id: unrelatedID))
+        XCTAssertEqual(unrelated.animal.damID, retainedDamID)
+        XCTAssertEqual(unrelated.revision.value, originalRevision)
+        XCTAssertEqual(Set(try repository.fetchAnimals().map(\.id)),
+                       Set([retainedDamID, bothID, sireOnlyID, damOnlyID, unrelatedID]))
+
+        try selection.selectAccessibleHerd(otherHerd.id, from: herds.fetchAccessibleHerds())
+        let foreign = try XCTUnwrap(repository.fetchAnimalAggregateForEditing(id: foreignChildID))
+        XCTAssertEqual(foreign.animal.sireID, sireID)
+        XCTAssertEqual(foreign.revision.value, originalRevision)
+        XCTAssertNotNil(try repository.fetchAnimalDetail(id: sireID))
+    }
+
     func testHerdSwitchRejectsForeignParentAndPastureAndPreservesScopedAnimalIDs() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()

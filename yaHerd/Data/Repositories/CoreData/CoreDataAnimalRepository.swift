@@ -559,7 +559,8 @@ final class CoreDataAnimalRepository:
                 herd: herd,
                 in: context
             )
-            let targetIDs = Set(try targets.map { try $0.requiredID() })
+            let resolvedIDs = try targets.map { try $0.requiredID() }
+            let targetIDs = Set(resolvedIDs)
             if let expected {
                 guard targets.count == 1, let target = targets.first,
                       try CoreDataAnimalProjection.detail(target) == expected else {
@@ -581,9 +582,26 @@ final class CoreDataAnimalRepository:
                 _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
             }
 
-            var affectedSurvivors: [UUID: CDAnimal] = [:]
-            for animal in try CoreDataAnimalMutation.fetchAnimals(herd: herd, in: context)
-                where !targetIDs.contains(try animal.requiredID()) {
+            // Target resolution already validates every Animal's identity.
+            // Only surviving offspring can need parent-link or revision updates.
+            let survivorRequest = NSFetchRequest<CDAnimal>(entityName: CDAnimal.coreDataEntityName)
+            try self.lookup.scope(survivorRequest, toHerd: herd, in: context)
+            let parentIDs = resolvedIDs.map { $0 as NSUUID }
+            var linkedAnimals = Set<CDAnimal>()
+            let batchSize = 250
+            for offset in stride(from: 0, to: parentIDs.count, by: batchSize) {
+                let batch = Array(parentIDs[offset..<min(offset + batchSize, parentIDs.count)])
+                survivorRequest.predicate = NSPredicate(
+                    format: "herd == %@ AND (sire.id IN %@ OR dam.id IN %@)",
+                    herd, batch, batch
+                )
+                linkedAnimals.formUnion(try context.fetch(survivorRequest))
+            }
+            try CoreDataAnimalMutation.validateUniqueApplicationIDs(
+                Array(linkedAnimals), herdID: (try herd.requiredID())
+            )
+
+            for animal in linkedAnimals where !targetIDs.contains(try animal.requiredID()) {
                 var changed = false
                 if let sireID = animal.sire?.id, targetIDs.contains(sireID) {
                     animal.sire = nil
@@ -594,13 +612,9 @@ final class CoreDataAnimalRepository:
                     changed = true
                 }
                 if changed {
-                    affectedSurvivors[(try animal.requiredID())] = animal
+                    _ = try CoreDataAnimalMutation.aggregateTagStates(animal)
+                    try CoreDataAnimalMutation.rotateRevision(animal)
                 }
-            }
-
-            for survivor in affectedSurvivors.values {
-                _ = try CoreDataAnimalMutation.aggregateTagStates(survivor)
-                try CoreDataAnimalMutation.rotateRevision(survivor)
             }
             for target in targets {
                 context.delete(target)
