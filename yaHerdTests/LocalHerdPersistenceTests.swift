@@ -144,6 +144,157 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(try repository.fetchPastureGroupDetail(id: group.id), updated)
     }
 
+    func testPregnancyChecksPersistChronologicalHistoryAndSireLink() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: .init(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let creator = CreateInlineAnimalUseCase(repository: animals)
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        let cow = try creator.execute(
+            name: "Cow", tagNumber: "", tagColorID: nil, sex: .female, birthDate: birth,
+            pastureID: pasture.id, sireID: nil, damID: nil
+        )
+        let bull = try creator.execute(
+            name: "Bull", tagNumber: "", tagColorID: nil, sex: .male, birthDate: birth,
+            pastureID: pasture.id, sireID: nil, damID: nil
+        )
+        let model = PregnancyCheckAddViewModel()
+        let checkDate = Date(timeIntervalSince1970: 1_710_000_000)
+        let dueDate = Date(timeIntervalSince1970: 1_730_000_000)
+        model.date = checkDate
+        model.result = .pregnant
+        model.technician = "Veterinarian"
+        model.estimatedDaysText = "45"
+        model.dueDate = dueDate
+        model.selectedSire = try XCTUnwrap(animals.fetchParentOptions(excluding: cow.id).first { $0.id == bull.id })
+        XCTAssertTrue(model.save(animalID: cow.id, using: animals))
+
+        func summary() throws -> AnimalSummary {
+            try XCTUnwrap(animals.fetchAnimals().first { $0.id == cow.id })
+        }
+
+        let pregnant = try summary()
+        XCTAssertEqual(pregnant.lastPregnancyCheckDate, checkDate)
+        XCTAssertEqual(pregnant.lastPregnancyStatus, .pregnant)
+        XCTAssertEqual(pregnant.expectedCalvingDate, dueDate)
+        let older = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try animals.addPregnancyCheck(animalID: cow.id, input: .init(
+            date: older, result: .unknown, technician: nil, estimatedDaysPregnant: nil,
+            dueDate: nil, sireAnimalID: nil
+        ))
+        XCTAssertEqual(try summary(), pregnant)
+
+        let latest = Date(timeIntervalSince1970: 1_720_000_000)
+        _ = try animals.addPregnancyCheck(animalID: cow.id, input: .init(
+            date: latest, result: .open, technician: nil, estimatedDaysPregnant: nil,
+            dueDate: nil, sireAnimalID: nil
+        ))
+        let open = try summary()
+        XCTAssertEqual(open.lastPregnancyCheckDate, latest)
+        XCTAssertEqual(open.lastPregnancyStatus, .open)
+        XCTAssertNil(open.expectedCalvingDate)
+        let events = try animals.fetchTimeline(id: cow.id).filter { $0.type == .pregnancy }
+        XCTAssertEqual(events.map(\.date), [latest, checkDate, older])
+        XCTAssertEqual(events.map(\.title), ["Pregnancy Check: Open", "Pregnancy Check: Pregnant", "Pregnancy Check: Unknown"])
+        XCTAssertEqual(events.first { $0.date == checkDate }?.details, "Veterinarian")
+        XCTAssertEqual(Set(events.map(\.id)).count, 3)
+
+        let capture = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        let graph = try XCTUnwrap(capture).graph
+        let checks = graph.records.filter { $0.identity.entity == "PregnancyCheck" }
+        XCTAssertEqual(checks.count, 3)
+        let record = try XCTUnwrap(checks.first { $0.attributes["date"] == .date(checkDate) })
+        XCTAssertEqual(record.attributes["resultRawValue"], .string("pregnant"))
+        XCTAssertEqual(record.attributes["estimatedDaysPregnant"], .integer(45))
+        XCTAssertEqual(record.attributes["dueDate"], .date(dueDate))
+        XCTAssertEqual(record.links["animal"], .record(.init(entity: "Animal", id: cow.id)))
+        XCTAssertEqual(record.links["sire"], .record(.init(entity: "Animal", id: bull.id)))
+        XCTAssertEqual(record.links["workingSession"], .null)
+
+        let missingSire = UUID()
+        XCTAssertThrowsError(try animals.addPregnancyCheck(animalID: cow.id, input: .init(
+            date: latest.addingTimeInterval(86_400), result: .pregnant, technician: nil,
+            estimatedDaysPregnant: nil, dueDate: nil, sireAnimalID: missingSire
+        ))) { error in
+            XCTAssertEqual(error as? CoreDataAnimalRepositoryError, .parentNotFound(missingSire))
+        }
+        let after = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        XCTAssertEqual(after?.graph, graph)
+        XCTAssertEqual(try animals.fetchTimeline(id: cow.id).filter { $0.type == .pregnancy }, events)
+        XCTAssertEqual(try summary(), open)
+    }
+
+    func testOffspringCreationInfersOnlyEligibleSireAndRetainsParentage() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try CoreDataPastureRepository(selection: selection, assembly: assembly).create(
+            input: .init(name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2)
+        )
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let creator = CreateInlineAnimalUseCase(repository: animals)
+        let birth = Date(timeIntervalSince1970: 1_600_000_000)
+        func createParent(_ name: String, sex: Sex) throws -> AnimalDetailSnapshot {
+            try creator.execute(
+                name: name, tagNumber: "", tagColorID: nil, sex: sex, birthDate: birth,
+                pastureID: pasture.id, sireID: nil, damID: nil
+            )
+        }
+        let dam = try createParent("Dam", sex: .female)
+        let firstBull = try createParent("First bull", sex: .male)
+        let calfBirth = Date(timeIntervalSince1970: 1_750_000_000)
+        func createCalf(_ name: String, sire: UUID? = nil) throws -> AnimalDetailSnapshot {
+            try creator.execute(
+                name: name, tagNumber: "", tagColorID: nil, sex: .female, birthDate: calfBirth,
+                pastureID: pasture.id, sireID: sire, damID: dam.id
+            )
+        }
+
+        let draft = try XCTUnwrap(animals.fetchOffspringDraftSeed(forDamID: dam.id))
+        XCTAssertEqual(draft.damID, dam.id)
+        XCTAssertEqual(draft.pastureID, pasture.id)
+        XCTAssertEqual(draft.inferredSireID, firstBull.id)
+        let inferred = try createCalf("Inferred")
+        XCTAssertEqual(inferred.damID, dam.id)
+        XCTAssertEqual(inferred.sireID, firstBull.id)
+
+        let secondBull = try createParent("Second bull", sex: .male)
+        let ambiguousDraft = try XCTUnwrap(animals.fetchOffspringDraftSeed(forDamID: dam.id))
+        XCTAssertNil(ambiguousDraft.inferredSireID)
+        let ambiguous = try createCalf("Uncertain")
+        XCTAssertNil(ambiguous.sireID)
+        let explicit = try createCalf("Explicit", sire: secondBull.id)
+        XCTAssertEqual(explicit.sireID, secondBull.id)
+
+        _ = try animals.addHealthRecord(animalID: secondBull.id, input: .init(
+            date: Date(timeIntervalSince1970: 1_740_000_000), treatment: "Castration", notes: nil
+        ))
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: secondBull.id)?.animalType, .steer)
+        let revisedDraft = try XCTUnwrap(animals.fetchOffspringDraftSeed(forDamID: dam.id))
+        XCTAssertEqual(revisedDraft.inferredSireID, firstBull.id)
+        let afterTreatment = try createCalf("After treatment")
+        XCTAssertEqual(afterTreatment.sireID, firstBull.id)
+
+        try animals.archive(ids: [firstBull.id])
+        let noEligibleSire = try XCTUnwrap(animals.fetchOffspringDraftSeed(forDamID: dam.id))
+        XCTAssertNil(noEligibleSire.inferredSireID)
+        let savedDam = try XCTUnwrap(animals.fetchAnimalDetail(id: dam.id))
+        XCTAssertEqual(savedDam.maternalOffspringCountIncludingArchived, 4)
+        XCTAssertEqual(Set(savedDam.maternalOffspring.map(\.id)), [inferred.id, ambiguous.id, explicit.id, afterTreatment.id])
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: inferred.id)?.sireID, firstBull.id)
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: explicit.id)?.sireID, secondBull.id)
+        XCTAssertNil(try animals.fetchAnimalDetail(id: ambiguous.id)?.sireID)
+        XCTAssertEqual(try animals.fetchAnimalDetail(id: afterTreatment.id)?.sireID, firstBull.id)
+    }
+
     func testHealthRecordCommandsRejectBlankTreatmentBeforePersisting() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()
