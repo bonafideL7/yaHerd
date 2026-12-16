@@ -90,9 +90,16 @@ enum CoreDataAnimalMutation {
         try CoreDataLookup().scope(request, toHerd: herd, in: context)
         request.predicate = NSPredicate(format: "herd == %@", herd)
         try validateUnownedImportedAnimals(herd: herd, in: context)
-        let animals = try context.fetch(request)
-        try validateUniqueApplicationIDs(animals, herdID: (try herd.requiredID()))
-        return animals
+        var animals = Set(try context.fetch(request))
+        // Store-qualified fetches can omit newly inserted, not-yet-assigned objects.
+        // Include pending animals belonging to this exact Herd root.
+        for case let animal as CDAnimal in context.insertedObjects
+        where animal.herd === herd && !animal.isDeleted {
+            animals.insert(animal)
+        }
+        let result = Array(animals)
+        try validateUniqueApplicationIDs(result, herdID: (try herd.requiredID()))
+        return result
     }
 
     static func fetchAnimals(
