@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 struct MutationPublishingCoreDataPastureRepository:
     PastureListManagingRepository,
+    PastureExistenceChecking,
     PastureDetailEditingRepository,
     PastureCreating,
     PastureGroupListRepository,
@@ -29,9 +30,6 @@ struct MutationPublishingCoreDataPastureRepository:
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot? {
         try base.fetchPastureGroupDetail(id: id)
     }
-    func validatePastureGroupIDsExist(_ ids: [UUID]) throws {
-        try base.validatePastureGroupIDsExist(ids)
-    }
 
     func create(input: PastureInput) throws -> PastureDetailSnapshot {
         try writePolicy.validateCanWrite()
@@ -55,6 +53,7 @@ struct MutationPublishingCoreDataPastureRepository:
     }
 
     func reorder(ids: [UUID]) throws {
+        guard !ids.isEmpty else { return }
         try writePolicy.validateCanWrite()
         try base.reorder(ids: ids)
         mutationRecorder.recordSuccessfulMutation(reason: .pasture)
@@ -82,6 +81,7 @@ struct MutationPublishingCoreDataPastureRepository:
     }
 
     func deleteGroups(ids: [UUID]) throws {
+        guard !ids.isEmpty else { return }
         try writePolicy.validateCanWrite()
         try base.deleteGroups(ids: ids)
         mutationRecorder.recordSuccessfulMutation(reason: .pasture)

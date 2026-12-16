@@ -223,7 +223,8 @@ final class PastureTileListViewModel {
     }
 
     func persistPastureOrder(using repository: any PastureOrdering) throws {
-        try ReorderPasturesUseCase(repository: repository).execute(ids: items.map(\.id))
+        guard !items.isEmpty else { return }
+        try repository.reorder(ids: items.map(\.id))
     }
 
     func commitPastureOrder(using repository: any PastureOrdering, rollbackTo originalItems: [PastureSummary]) {

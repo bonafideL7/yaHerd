@@ -13,7 +13,6 @@ final class CoreDataPastureRepository:
     PastureOrdering,
     PastureGroupListReader,
     PastureGroupDetailReader,
-    PastureGroupExistenceChecking,
     PastureGroupCreating,
     PastureGroupUpdating,
     PastureGroupDeleting,
@@ -137,7 +136,15 @@ final class CoreDataPastureRepository:
     }
 
     func validatePastureIDsExist(_ ids: [UUID]) throws {
-        try validatePastureIDsExistInReadScope(ids)
+        guard Set(ids).count == ids.count else { throw PastureRepositoryError.duplicatePastureIDs }
+        guard !ids.isEmpty else { return }
+        let (context, herdID) = try makeReadScope()
+        try context.performAndWait {
+            guard let herd = try lookup.herd(id: herdID, in: context) else { throw HerdRepositoryError.missingHerd }
+            let existingIDs = Set(try Self.fetchPastures(herd: herd, in: context).map { try $0.requiredID() })
+            let missing = ids.filter { !existingIDs.contains($0) }
+            guard missing.isEmpty else { throw PastureRepositoryError.pastureIDsNotFound(missing) }
+        }
     }
 
     func create(input: PastureInput) throws -> PastureDetailSnapshot {
@@ -201,8 +208,8 @@ final class CoreDataPastureRepository:
 
     func reorder(ids: [UUID]) throws {
         guard !ids.isEmpty else { return }
-        try validatePastureIDsExistInReadScope(ids)
         let requested = Set(ids)
+        guard requested.count == ids.count else { throw PastureRepositoryError.duplicatePastureIDs }
         try performWrite { context, herd in
             let allPastures = try Self.fetchPastures(herd: herd, in: context)
             let byID = Dictionary(uniqueKeysWithValues: try allPastures.map { (try $0.requiredID(), $0) })
@@ -249,10 +256,6 @@ final class CoreDataPastureRepository:
             }
             return try Self.groupDetail(group, herdID: herdID)
         }
-    }
-
-    func validatePastureGroupIDsExist(_ ids: [UUID]) throws {
-        try validatePastureGroupIDsExistInReadScope(ids)
     }
 
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot {
@@ -312,8 +315,8 @@ final class CoreDataPastureRepository:
 
     func deleteGroups(ids: [UUID]) throws {
         guard !ids.isEmpty else { return }
-        try validatePastureGroupIDsExist(ids)
         let groupIDs = Set(ids)
+        guard groupIDs.count == ids.count else { throw PastureRepositoryError.duplicatePastureGroupIDs }
         try performWrite { context, herd in
             let groups = try Self.fetchGroups(herd: herd, in: context)
             let existingIDs = Set(try groups.map { try $0.requiredID() })
@@ -327,41 +330,18 @@ final class CoreDataPastureRepository:
 
     func assignPasture(id pastureID: UUID, toGroupID groupID: UUID?) throws {
         try performWrite { context, herd in
-            guard let pasture = try self.lookup.herdOwned(CDPasture.self, id: pastureID, herdID: (try herd.requiredID()), in: context) else {
-                throw PastureValidationError.pastureNotFound
+            // Preserve cohort validation, but resolve both records in this write context.
+            guard let pasture = try Self.fetchPastures(herd: herd, in: context).first(where: { $0.id == pastureID }) else {
+                throw PastureRepositoryError.pastureIDsNotFound([pastureID])
             }
             if let groupID {
-                guard let group = try self.lookup.herdOwned(CDPastureGroup.self, id: groupID, herdID: (try herd.requiredID()), in: context) else {
-                    throw PastureValidationError.pastureGroupNotFound
+                guard let group = try Self.fetchGroups(herd: herd, in: context).first(where: { $0.id == groupID }) else {
+                    throw PastureRepositoryError.pastureGroupIDsNotFound([groupID])
                 }
                 pasture.group = group
             } else {
                 pasture.group = nil
             }
-        }
-    }
-
-    private func validatePastureIDsExistInReadScope(_ ids: [UUID]) throws {
-        guard Set(ids).count == ids.count else { throw PastureRepositoryError.duplicatePastureIDs }
-        guard !ids.isEmpty else { return }
-        let (context, herdID) = try makeReadScope()
-        try context.performAndWait {
-            guard let herd = try lookup.herd(id: herdID, in: context) else { throw HerdRepositoryError.missingHerd }
-            let existingIDs = Set(try Self.fetchPastures(herd: herd, in: context).map { try $0.requiredID() })
-            let missing = ids.filter { !existingIDs.contains($0) }
-            guard missing.isEmpty else { throw PastureRepositoryError.pastureIDsNotFound(missing) }
-        }
-    }
-
-    private func validatePastureGroupIDsExistInReadScope(_ ids: [UUID]) throws {
-        guard Set(ids).count == ids.count else { throw PastureRepositoryError.duplicatePastureGroupIDs }
-        guard !ids.isEmpty else { return }
-        let (context, herdID) = try makeReadScope()
-        try context.performAndWait {
-            guard let herd = try lookup.herd(id: herdID, in: context) else { throw HerdRepositoryError.missingHerd }
-            let existingIDs = Set(try Self.fetchGroups(herd: herd, in: context).map { try $0.requiredID() })
-            let missing = ids.filter { !existingIDs.contains($0) }
-            guard missing.isEmpty else { throw PastureRepositoryError.pastureGroupIDsNotFound(missing) }
         }
     }
 
@@ -389,9 +369,11 @@ final class CoreDataPastureRepository:
         _ operation: @escaping @Sendable (NSManagedObjectContext, CDHerd) throws -> Result
     ) throws -> Result {
         guard let herdID = selection.currentHerdID else { throw HerdRepositoryError.missingHerd }
+        let rootIdentity = selection.selectedRootIdentity
+        try contextFactory.validateSelectedHerdAccess(rootIdentity: rootIdentity)
         try residentWriteCoordinator.beginPastureWrite()
         defer { residentWriteCoordinator.endPastureWrite() }
-        let context = try contextFactory.makeWriteContext(expectedHerdRoot: selection.selectedRootIdentity)
+        let context = try contextFactory.makeWriteContext(expectedHerdRoot: rootIdentity)
         return try context.performAndWait {
             do {
                 guard let herd = try lookup.herd(id: herdID, in: context) else { throw HerdRepositoryError.missingHerd }

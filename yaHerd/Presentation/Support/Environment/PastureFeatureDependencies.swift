@@ -94,7 +94,6 @@ private struct MissingPastureRepository: PastureRepository {
     func reorder(ids: [UUID]) throws { throw missing("Pasture order writer") }
     func fetchPastureGroups() throws -> [PastureGroupSummary] { throw missing("Pasture group list repository") }
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot? { throw missing("Pasture group detail repository") }
-    func validatePastureGroupIDsExist(_ ids: [UUID]) throws { throw missing("Pasture group existence checker") }
     func createGroup(input: PastureGroupInput) throws -> PastureGroupDetailSnapshot { throw missing("Pasture group creator") }
     func updateGroup(id: UUID, input: PastureGroupInput) throws -> PastureGroupDetailSnapshot { throw missing("Pasture group updater") }
     func deleteGroups(ids: [UUID]) throws { throw missing("Pasture group deleter") }

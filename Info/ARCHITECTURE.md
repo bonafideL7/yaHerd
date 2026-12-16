@@ -146,14 +146,12 @@ Pasture use cases depend on narrow capability protocols instead of the full `Pas
 - `PastureDetailReader`
 - `PastureResidentAnimalReader`
 - `PastureReferenceDataReader`
-- `PastureNameChecking`
 - `PastureCreating`
 - `PastureUpdating`
 - `PastureOrdering`
-- `PastureDeleting`
+- `PastureExistenceChecking`
 - `PastureGroupListReader`
 - `PastureGroupDetailReader`
-- `PastureGroupNameChecking`
 - `PastureGroupCreating`
 - `PastureGroupUpdating`
 - `PastureGroupDeleting`
@@ -174,7 +172,7 @@ Reference data for pasture selection belongs to the Pasture boundary:
 - Use `PastureReferenceDataReader.fetchPastureOptions()` directly when the caller only needs the query.
 - Do not add pasture option loading back to `AnimalRepository`.
 
-Pasture deletion remains Domain-orchestrated. `DeletePasturesUseCase` owns validation and the meaning/order of the workflow: determine the expected resident set, move residents out, preserve/archive field-check history, and delete the pasture. For the production Core Data implementation the use case should author a normalized transaction plan and pass it to the persistence transaction port. Data revalidates stale state and commits the supplied plan atomically; it does not discover or redefine the cross-feature workflow.
+Pasture deletion remains Domain-orchestrated. `DeletePasturesAtomicallyUseCase` owns validation and the meaning/order of the workflow: determine the expected resident set, move residents out, preserve/archive field-check history, and delete the pasture. For the production Core Data implementation the use case should author a normalized transaction plan and pass it to the persistence transaction port. Data revalidates stale state and commits the supplied plan atomically; it does not discover or redefine the cross-feature workflow.
 
 Pasture Groups are part of the Pasture feature. Groups use stable application IDs and should be managed through Pasture domain entities, use cases, repository capabilities, view models, and views:
 
@@ -182,10 +180,7 @@ Pasture Groups are part of the Pasture feature. Groups use stable application ID
 - `PastureGroupSummary`
 - `PastureGroupDetailSnapshot`
 - `PastureGroupListReader` and `PastureGroupDetailReader` for direct queries
-- `CreatePastureGroupUseCase`
-- `UpdatePastureGroupUseCase`
-- `DeletePastureGroupsUseCase`
-- `AssignPastureToGroupUseCase`
+- `PastureGroupCreating`, `PastureGroupUpdating`, `PastureGroupDeleting`, and `PastureGroupAssignmentWriting` for direct commands, validated within the selected-Herd write transaction
 
 Pasture presentation should stay state-light:
 

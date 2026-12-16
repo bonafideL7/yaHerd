@@ -144,6 +144,85 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(try repository.fetchPastureGroupDetail(id: group.id), updated)
     }
 
+    func testPastureReorderRejectsInvalidIDsAndPreservesRemainingOrder() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let repository = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let west = try repository.create(input: .init(name: "West", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))
+        let east = try repository.create(input: .init(name: "East", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))
+        let south = try repository.create(input: .init(name: "South", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))
+        let before = try repository.fetchPastures()
+        XCTAssertEqual(before.map(\.id), [west.id, east.id, south.id])
+
+        XCTAssertThrowsError(try repository.reorder(ids: [east.id, east.id])) { error in
+            XCTAssertEqual(error as? PastureRepositoryError, .duplicatePastureIDs)
+        }
+        let missingID = UUID()
+        XCTAssertThrowsError(try repository.reorder(ids: [south.id, missingID])) { error in
+            XCTAssertEqual(error as? PastureRepositoryError, .pastureIDsNotFound([missingID]))
+        }
+        try repository.reorder(ids: [])
+        XCTAssertEqual(try repository.fetchPastures(), before)
+
+        try repository.reorder(ids: [south.id])
+        let after = try repository.fetchPastures()
+        XCTAssertEqual(after.map(\.id), [south.id, west.id, east.id])
+        XCTAssertEqual(after.map(\.sortOrder), [0, 1, 2])
+    }
+
+    func testPastureGroupCommandsValidateOwnershipAndPreservePasturesWhenDeletingGroups() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let firstHerd = try await herds.createOwnedHerd(named: "First")
+        let secondHerd = try await herds.createOwnedHerd(named: "Second")
+        let repository = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        try selection.selectAccessibleHerd(secondHerd.id, from: herds.fetchAccessibleHerds())
+        let foreignPasture = try repository.create(input: .init(name: "Foreign", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))
+        let foreignGroup = try repository.createGroup(input: .init(name: "Foreign", grazeDays: 7, restDays: 21))
+        try repository.assignPasture(id: foreignPasture.id, toGroupID: foreignGroup.id)
+
+        try selection.selectAccessibleHerd(firstHerd.id, from: herds.fetchAccessibleHerds())
+        let pasture = try repository.create(input: .init(name: "West", acreage: nil, usableAcreage: nil, targetAcresPerHead: nil))
+        let first = try repository.createGroup(input: .init(name: "North", grazeDays: 7, restDays: 21))
+        let second = try repository.createGroup(input: .init(name: "South", grazeDays: 5, restDays: 15))
+        try repository.assignPasture(id: pasture.id, toGroupID: first.id)
+
+        XCTAssertThrowsError(try repository.assignPasture(id: pasture.id, toGroupID: foreignGroup.id)) { error in
+            XCTAssertEqual(error as? PastureRepositoryError, .pastureGroupIDsNotFound([foreignGroup.id]))
+        }
+        XCTAssertThrowsError(try repository.assignPasture(id: foreignPasture.id, toGroupID: first.id)) { error in
+            XCTAssertEqual(error as? PastureRepositoryError, .pastureIDsNotFound([foreignPasture.id]))
+        }
+        XCTAssertThrowsError(try repository.deleteGroups(ids: [first.id, first.id])) { error in
+            XCTAssertEqual(error as? PastureRepositoryError, .duplicatePastureGroupIDs)
+        }
+        XCTAssertThrowsError(try repository.deleteGroups(ids: [first.id, foreignGroup.id])) { error in
+            XCTAssertEqual(error as? PastureRepositoryError, .pastureGroupIDsNotFound([foreignGroup.id]))
+        }
+        try repository.deleteGroups(ids: [])
+        XCTAssertEqual(try repository.fetchPastureDetail(id: pasture.id)?.groupID, first.id)
+        XCTAssertEqual(try repository.fetchPastureGroups().count, 2)
+
+        try repository.assignPasture(id: pasture.id, toGroupID: second.id)
+        XCTAssertEqual(try repository.fetchPastureDetail(id: pasture.id)?.groupID, second.id)
+        try repository.assignPasture(id: pasture.id, toGroupID: nil)
+        XCTAssertNil(try repository.fetchPastureDetail(id: pasture.id)?.groupID)
+        try repository.assignPasture(id: pasture.id, toGroupID: second.id)
+        try repository.deleteGroups(ids: [first.id, second.id])
+        XCTAssertTrue(try repository.fetchPastureGroups().isEmpty)
+        let retained = try XCTUnwrap(repository.fetchPastureDetail(id: pasture.id))
+        XCTAssertNil(retained.groupID)
+        XCTAssertEqual(retained.name, pasture.name)
+
+        try selection.selectAccessibleHerd(secondHerd.id, from: herds.fetchAccessibleHerds())
+        XCTAssertEqual(try repository.fetchPastureDetail(id: foreignPasture.id)?.groupID, foreignGroup.id)
+        XCTAssertEqual(try repository.fetchPastureGroups().map(\.id), [foreignGroup.id])
+    }
+
     func testPregnancyChecksPersistChronologicalHistoryAndSireLink() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()
