@@ -24,8 +24,8 @@ final class AnimalTargetedFetchTests: XCTestCase {
             try context.save()
             context.reset()
 
-            let root = try XCTUnwrap(CoreDataLookup().herd(id: herdID, in: context))
             context.retainsRegisteredObjects = true
+            let root = try XCTUnwrap(CoreDataLookup().herd(id: herdID, in: context))
             let expected = Array(ids.prefix(252).reversed())
             let requested = [otherHerdOnlyID] + expected + [expected[0], UUID()]
             let animals = try CoreDataAnimalMutation.fetchAnimals(ids: requested, herd: root, in: context)
