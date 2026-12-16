@@ -56,6 +56,13 @@ struct MutationPublishingAnimalRepository: AnimalRepository {
         return result
     }
 
+    func createWithTags(input: AnimalInput, tags: [AnimalTagTransactionState]) throws -> AnimalDetailSnapshot {
+        try writePolicy.validateCanWrite()
+        let result = try base.createWithTags(input: input, tags: tags)
+        mutationRecorder.recordSuccessfulMutation(reason: .animal)
+        return result
+    }
+
     func update(id: UUID, input: AnimalInput) throws -> AnimalDetailSnapshot {
         try writePolicy.validateCanWrite()
         let result = try base.update(id: id, input: input)

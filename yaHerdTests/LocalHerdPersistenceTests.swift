@@ -882,6 +882,100 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(capture?.graph.records.filter { $0.identity.entity == "Animal" }.map(\.identity.id), [calfID])
     }
 
+    func testFullAnimalCreationRollsBackAllTagsAndPublishesOnlyAfterCommit() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let center = ApplicationMutationCenter()
+        let repository = MutationPublishingAnimalRepository(
+            base: animals,
+            mutationRecorder: ApplicationMutationPipeline(center: center),
+            writePolicy: LocalDataWritePolicy(dataAccessMode: .readWrite)
+        )
+        let model = AddAnimalViewModel(initialDraft: .init(
+            name: "Cow", sex: .female, birthDate: Date(timeIntervalSince1970: 1_600_000_000)
+        ))
+        let invalidColorID = UUID()
+        let defaultColorID = TagColorDefaults.whiteID
+        model.addPendingTag(number: " 10 ", colorID: nil, isPrimary: true, defaultTagColorID: defaultColorID)
+        model.addPendingTag(number: "11", colorID: invalidColorID, isPrimary: false, defaultTagColorID: defaultColorID)
+        let primaryID = try XCTUnwrap(model.pendingTags.first).id
+        let secondaryID = try XCTUnwrap(model.pendingTags.last).id
+        let original = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        let originalGraph = try XCTUnwrap(original).graph
+
+        XCTAssertThrowsError(try model.save(
+            defaultTagColorID: defaultColorID, using: repository,
+            expectedHerdID: herd.id, expectedSelectionRevision: selection.selectionRevision,
+            selection: selection
+        )) { error in
+            XCTAssertEqual(error as? CoreDataAnimalRepositoryError, .tagColorNotFound(invalidColorID))
+        }
+        XCTAssertTrue(try animals.fetchAnimals().isEmpty)
+        XCTAssertEqual(center.animalRevision, 0)
+        let afterFailure = try await assembly.contextFactory.captureReplicationHerd(herd.id, shared: false)
+        XCTAssertEqual(afterFailure?.graph, originalGraph)
+        XCTAssertEqual(model.pendingTags.map(\.id), [primaryID, secondaryID])
+
+        model.updatePendingTag(tagID: secondaryID, number: "11", colorID: nil,
+                               isPrimary: false, defaultTagColorID: defaultColorID)
+        let created = try model.save(
+            defaultTagColorID: defaultColorID, using: repository,
+            expectedHerdID: herd.id, expectedSelectionRevision: selection.selectionRevision,
+            selection: selection
+        )
+        XCTAssertEqual(center.animalRevision, 1)
+        XCTAssertEqual(try animals.fetchAnimals().map(\.id), [created.id])
+        let persisted = try XCTUnwrap(animals.fetchAnimalDetail(id: created.id))
+        XCTAssertEqual(Set(persisted.activeTags.map(\.id)), [primaryID, secondaryID])
+        XCTAssertEqual(persisted.activeTags.filter(\.isPrimary).map(\.id), [primaryID])
+        XCTAssertEqual(persisted.displayTagNumber, "10")
+        XCTAssertEqual(Set(persisted.activeTags.map(\.number)), ["10", "11"])
+        XCTAssertTrue(persisted.activeTags.allSatisfy { $0.colorID == defaultColorID })
+    }
+
+    func testNewAnimalTagDraftPreservesPrimaryFallbackAndSingleTagCreation() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let herds = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await herds.createOwnedHerd(named: "Herd")
+        try selection.selectAccessibleHerd(herd.id, from: herds.fetchAccessibleHerds())
+        let repository = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let birthDate = Date(timeIntervalSince1970: 1_600_000_000)
+        let model = AddAnimalViewModel(initialDraft: .init(name: "Cow", sex: .female, birthDate: birthDate))
+        model.addPendingTag(number: "20", colorID: nil, isPrimary: true, defaultTagColorID: nil)
+        model.addPendingTag(number: "21", colorID: nil, isPrimary: false, defaultTagColorID: nil)
+        let firstID = try XCTUnwrap(model.pendingTags.first).id
+        model.updatePendingTag(tagID: firstID, number: "20", colorID: nil,
+                               isPrimary: false, defaultTagColorID: nil)
+        XCTAssertFalse(model.pendingTags.contains(where: \.isPrimary))
+        let created = try model.save(
+            defaultTagColorID: nil, using: repository,
+            expectedHerdID: herd.id, expectedSelectionRevision: selection.selectionRevision,
+            selection: selection
+        )
+        XCTAssertEqual(created.activeTags.count, 2)
+        XCTAssertEqual(created.activeTags.filter(\.isPrimary).map(\.id), [firstID])
+
+        let single = try CreateInlineAnimalUseCase(repository: repository).execute(
+            name: "Inline", tagNumber: " 22 ", tagColorID: nil, sex: .female,
+            birthDate: birthDate, pastureID: nil, sireID: nil, damID: nil
+        )
+        XCTAssertEqual(single.activeTags.count, 1)
+        XCTAssertEqual(single.displayTagNumber, "22")
+        XCTAssertTrue(try XCTUnwrap(single.activeTags.first).isPrimary)
+
+        let untagged = try CreateInlineAnimalUseCase(repository: repository).execute(
+            name: "Untagged", tagNumber: "", tagColorID: nil, sex: .female,
+            birthDate: birthDate, pastureID: nil, sireID: nil, damID: nil
+        )
+        XCTAssertTrue(untagged.activeTags.isEmpty)
+        XCTAssertEqual(try repository.fetchAnimals().count, 3)
+    }
+
     func testHerdSwitchRejectsForeignParentAndPastureAndPreservesScopedAnimalIDs() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()

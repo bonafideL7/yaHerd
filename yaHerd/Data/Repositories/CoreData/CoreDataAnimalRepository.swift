@@ -262,11 +262,20 @@ final class CoreDataAnimalRepository:
     // MARK: - Legacy Animal repository writes
 
     func create(input: AnimalInput) throws -> AnimalDetailSnapshot {
-        try performWrite(
-            materializingTagColorIDs: legacyTagColorCandidate(
-                number: input.tagNumber,
-                colorID: input.tagColorID
+        let number = input.tagNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tags: [AnimalTagTransactionState] = number.isEmpty ? [] : [
+            AnimalTagTransactionState(
+                id: UUID(), number: number, colorID: input.tagColorID,
+                isPrimary: true, isActive: true
             )
+        ]
+        return try createWithTags(input: input, tags: tags)
+    }
+
+    func createWithTags(input: AnimalInput, tags: [AnimalTagTransactionState]) throws -> AnimalDetailSnapshot {
+        try CoreDataAnimalMutation.validateTagState(tags)
+        return try performWrite(
+            materializingTagColorIDs: candidateBuiltInTagColorIDs(tags.map(\.colorID))
         ) { context, herd in
             let pasture = try CoreDataAnimalMutation.resolvePasture(
                 id: input.pastureID,
@@ -359,29 +368,10 @@ final class CoreDataAnimalRepository:
                 to: animal
             )
 
-            let tagNumber = input.tagNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tagNumber.isEmpty {
-                let tag = CDAnimalTag(context: context)
-                tag.id = try CoreDataAnimalMutation.uniqueID(
-                    for: CDAnimalTag.self,
-                    herdID: (try herd.requiredID()),
-                    lookup: self.lookup,
-                    in: context
-                )
-                tag.number = tagNumber
-                tag.isPrimary = true
-                tag.isActive = true
-                tag.assignedAt = .now
-                tag.removedAt = nil
-                tag.color = try CoreDataAnimalMutation.resolveTagColor(
-                    id: input.tagColorID,
-                    herd: herd,
-                    lookup: self.lookup,
-                    in: context
-                )
-                tag.herd = herd
-                tag.animal = animal
-            }
+            _ = try CoreDataAnimalMutation.reconcileAggregateTags(
+                tags, for: animal, herd: herd, lookup: self.lookup,
+                in: context, mutationDate: .now
+            )
 
             return try CoreDataAnimalProjection.detail(animal)
         }
