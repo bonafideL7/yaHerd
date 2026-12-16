@@ -127,6 +127,16 @@ final class HomeViewModel {
         }
     }
 
+    /// Do not present a retained snapshot from a previous Herd selection.
+    func presentationSnapshot(for selection: AppCurrentHerdSelection) -> HomeSnapshot? {
+        guard let loadedHerdID,
+              loadedHerdID == selection.currentHerdID,
+              loadedSelectionRevision == selection.selectionRevision else {
+            return nil
+        }
+        return snapshot
+    }
+
     private func resetIfSelectionChanged(_ selection: AppCurrentHerdSelection) {
         guard loadedHerdID != selection.currentHerdID ||
               loadedSelectionRevision != selection.selectionRevision else { return }

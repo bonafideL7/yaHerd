@@ -56,7 +56,7 @@ struct HomeView: View {
                 .padding(.trailing, 24)
                 .padding(.bottom, 12)
         }
-        .task {
+        .task(id: herdSelection.selectionRevision) {
             await viewModel.observe(
                 useCase: makeLoadHomeUseCase(),
                 mutationStream: homeDependencies.mutationStream,
