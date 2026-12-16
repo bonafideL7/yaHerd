@@ -114,9 +114,13 @@ protocol AnimalListRepository:
 @MainActor
 protocol AnimalEditorRepository:
     AnimalStatusReferenceReading,
-    AnimalCreating,
-    AnimalTagAdding
-{}
+    AnimalCreating
+{
+    /// Creates the animal and all supplied tags in one transaction.
+    /// Explicit tags are authoritative; the input's single-tag fields are ignored.
+    @discardableResult
+    func createWithTags(input: AnimalInput, tags: [AnimalTagTransactionState]) throws -> AnimalDetailSnapshot
+}
 
 @MainActor
 protocol AnimalDetailRepository:

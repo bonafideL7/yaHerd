@@ -2,7 +2,7 @@ import Foundation
 
 @MainActor
 struct CreateAnimalWithTagsUseCase {
-    let repository: any AnimalCreating & AnimalTagAdding
+    let repository: any AnimalEditorRepository
 
     @discardableResult
     func execute(
@@ -10,43 +10,23 @@ struct CreateAnimalWithTagsUseCase {
         tags desiredTags: [AnimalTagSnapshot],
         defaultTagColorID: UUID?
     ) throws -> AnimalDetailSnapshot {
-        var created = try repository.create(input: input)
+        let activeTags = desiredTags.filter { $0.isActive && !$0.normalizedNumber.isEmpty }
+        guard !activeTags.isEmpty else {
+            return try repository.create(input: input)
+        }
 
-        for tag in desiredTags where tag.isActive && !tag.isPrimary && !tag.normalizedNumber.isEmpty {
-            created = try repository.addTag(
-                animalID: created.id,
-                input: AnimalTagInput(
-                    number: tag.normalizedNumber,
-                    colorID: resolvedTagColorID(for: tag, defaultTagColorID: defaultTagColorID),
-                    isPrimary: false
-                )
+        // A new draft may have no primary after an explicit demotion.
+        // Preserve the existing first-active-tag fallback without saving in stages.
+        let fallbackPrimaryID = activeTags.contains(where: \.isPrimary) ? nil : activeTags.first?.id
+        let tags = activeTags.map { tag in
+            AnimalTagTransactionState(
+                id: tag.id,
+                number: tag.normalizedNumber,
+                colorID: tag.colorID ?? defaultTagColorID,
+                isPrimary: tag.isPrimary || tag.id == fallbackPrimaryID,
+                isActive: true
             )
         }
-
-        for tag in desiredTags where tag.isActive && tag.isPrimary && !tag.normalizedNumber.isEmpty {
-            let represented = (created.activeTags + created.inactiveTags).contains { existing in
-                existing.isActive
-                    && existing.isPrimary
-                    && existing.normalizedNumber == tag.normalizedNumber
-                    && existing.colorID == resolvedTagColorID(for: tag, defaultTagColorID: defaultTagColorID)
-            }
-
-            if !represented {
-                created = try repository.addTag(
-                    animalID: created.id,
-                    input: AnimalTagInput(
-                        number: tag.normalizedNumber,
-                        colorID: resolvedTagColorID(for: tag, defaultTagColorID: defaultTagColorID),
-                        isPrimary: true
-                    )
-                )
-            }
-        }
-
-        return created
-    }
-
-    private func resolvedTagColorID(for tag: AnimalTagSnapshot, defaultTagColorID: UUID?) -> UUID? {
-        tag.normalizedNumber.isEmpty ? tag.colorID : (tag.colorID ?? defaultTagColorID)
+        return try repository.createWithTags(input: input, tags: tags)
     }
 }
