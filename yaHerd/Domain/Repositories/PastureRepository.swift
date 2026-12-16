@@ -62,6 +62,7 @@ protocol PastureUpdating {
 
 @MainActor
 protocol PastureOrdering {
+    /// Reject duplicate or missing IDs before changing the persisted order.
     func reorder(ids: [UUID]) throws
 }
 
@@ -73,11 +74,6 @@ protocol PastureGroupListReader {
 @MainActor
 protocol PastureGroupDetailReader {
     func fetchPastureGroupDetail(id: UUID) throws -> PastureGroupDetailSnapshot?
-}
-
-@MainActor
-protocol PastureGroupExistenceChecking {
-    func validatePastureGroupIDsExist(_ ids: [UUID]) throws
 }
 
 @MainActor
@@ -95,18 +91,16 @@ protocol PastureGroupUpdating {
 
 @MainActor
 protocol PastureGroupDeleting {
+    /// Reject duplicate or missing IDs before deleting any group.
     func deleteGroups(ids: [UUID]) throws
 }
 
 @MainActor
 protocol PastureGroupAssignmentWriting {
+    /// Resolve the pasture and destination group within the same selected-Herd write.
     func assignPasture(id pastureID: UUID, toGroupID groupID: UUID?) throws
 }
 
-@MainActor
-protocol PastureGroupDeleteRepository: PastureGroupDeleting, PastureGroupExistenceChecking {}
-@MainActor
-protocol PastureGroupAssignRepository: PastureGroupAssignmentWriting, PastureExistenceChecking, PastureGroupExistenceChecking {}
 @MainActor
 protocol PastureDetailRepository: PastureDetailReader, PastureResidentAnimalReader {}
 
@@ -116,9 +110,9 @@ protocol PastureListManagingRepository: PastureListReader, PastureOrdering {}
 @MainActor
 protocol PastureDetailEditingRepository: PastureDetailRepository, PastureUpdating {}
 @MainActor
-protocol PastureGroupListRepository: PastureGroupListReader, PastureGroupDeleteRepository {}
+protocol PastureGroupListRepository: PastureGroupListReader, PastureGroupDeleting {}
 @MainActor
-protocol PastureGroupDetailRepository: PastureGroupDetailReader, PastureListReader, PastureGroupAssignRepository {}
+protocol PastureGroupDetailRepository: PastureGroupDetailReader, PastureListReader, PastureGroupAssignmentWriting {}
 @MainActor
 protocol PastureGroupEditorRepository: PastureGroupCreating, PastureGroupUpdating {}
 
@@ -126,6 +120,7 @@ protocol PastureGroupEditorRepository: PastureGroupCreating, PastureGroupUpdatin
 protocol PastureRepository: PastureListManagingRepository,
                             PastureDetailEditingRepository,
                             PastureReferenceDataReader,
+                            PastureExistenceChecking,
                             PastureCreating,
                             PastureGroupListRepository,
                             PastureGroupDetailRepository,

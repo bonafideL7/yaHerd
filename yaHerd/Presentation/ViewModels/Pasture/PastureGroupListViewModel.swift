@@ -87,7 +87,7 @@ final class PastureGroupListViewModel {
 
     func deleteGroup(
         id: UUID,
-        using repository: any PastureGroupDeleteRepository & PastureGroupListReader,
+        using repository: any PastureGroupListRepository,
         selection: AppCurrentHerdSelection
     ) {
         guard groupPendingDeletion?.id == id,
@@ -100,7 +100,7 @@ final class PastureGroupListViewModel {
         }
 
         do {
-            try DeletePastureGroupsUseCase(repository: repository).execute(ids: [id])
+            try repository.deleteGroups(ids: [id])
             clearPendingDeletion()
             load(using: repository, selection: selection)
         } catch {

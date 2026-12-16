@@ -114,7 +114,7 @@ final class PastureGroupDetailViewModel {
 
     func toggleAssignment(
         _ row: PastureGroupAssignmentRow,
-        using repository: any PastureGroupAssignRepository & PastureGroupDetailReader & PastureListReader,
+        using repository: any PastureGroupDetailRepository,
         expectedHerdID: UUID,
         expectedSelectionRevision: UInt64,
         selection: AppCurrentHerdSelection
@@ -128,35 +128,14 @@ final class PastureGroupDetailViewModel {
               detail.id == row.groupID,
               assignmentRows.contains(row) else { return }
         let destinationGroupID = row.isAssignedToCurrentGroup ? nil : detail.id
-        assign(
-            row.pasture.id, to: destinationGroupID, using: repository,
-            expectedHerdID: expectedHerdID,
-            expectedSelectionRevision: expectedSelectionRevision,
-            selection: selection
-        )
-    }
-
-    private func assign(
-        _ pastureID: UUID,
-        to groupID: UUID?,
-        using repository: any PastureGroupAssignRepository & PastureGroupDetailReader & PastureListReader,
-        expectedHerdID: UUID,
-        expectedSelectionRevision: UInt64,
-        selection: AppCurrentHerdSelection
-    ) {
         do {
-            try AssignPastureToGroupUseCase(repository: repository).execute(
-                pastureID: pastureID,
-                groupID: groupID
+            try repository.assignPasture(id: row.pasture.id, toGroupID: destinationGroupID)
+            load(
+                groupID: detail.id, using: repository,
+                expectedHerdID: expectedHerdID,
+                expectedSelectionRevision: expectedSelectionRevision,
+                selection: selection
             )
-            if let detail {
-                load(
-                    groupID: detail.id, using: repository,
-                    expectedHerdID: expectedHerdID,
-                    expectedSelectionRevision: expectedSelectionRevision,
-                    selection: selection
-                )
-            }
         } catch {
             errorMessage = UserVisibleErrorMessage.make(error)
         }
