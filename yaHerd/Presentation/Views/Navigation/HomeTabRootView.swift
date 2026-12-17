@@ -16,6 +16,7 @@ struct HomeTabRootView: View {
                         openFieldCheckArea: { navigation.openFieldCheckArea($0) },
                         openWorkArea: { navigation.openWorkArea($0) }
                     )
+                    .id(herdSelection.selectionRevision)
                 } else {
                     // Keep the normal Home navigation and Settings available.
                     // Do not present fake empty records or Herd-scoped actions.
