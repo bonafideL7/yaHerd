@@ -1975,15 +1975,49 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         await previous?.cancelOperations()
     }
 
+    nonisolated static func matchesVerifiedSignIn(
+        _ change: CKSyncEngine.Event.AccountChange.ChangeType, digest: Data
+    ) -> Bool {
+        guard case .signIn(let currentUser) = change else { return false }
+        return Data(SHA256.hash(data: Data(currentUser.recordName.utf8))) == digest
+    }
+
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
         guard engine === syncEngine, !stopped, !storageFailure else { return }
         do {
             switch event {
-            case .accountChange:
-                // Never rebind or re-upload in response to an account event.
-                // The runtime must create a new verified session if appropriate.
+            case .accountChange(let change):
+                // A fresh engine can report sign-in to the same account that
+                // was verified before construction. Retiring it here prevents
+                // its first fetch/state update and repeats on every retry.
+                if Self.matchesVerifiedSignIn(change.changeType, digest: scope.accountDigest) {
+                    do {
+                        try await verifyAccount()
+                        guard engine === syncEngine else { return }
+                        // An account event resets CloudKit's cursor. Rebuild
+                        // previously observed remote graphs before reconciling;
+                        // keep pending writes and the acknowledged ancestor.
+                        var candidate = state
+                        for zone in Array(candidate.zones.keys) {
+                            guard var entry = candidate.zones[zone], !entry.removed,
+                                  !entry.blocked, entry.refreshRequired != true,
+                                  !entry.remote.isEmpty || entry.acknowledged != nil else { continue }
+                            entry.refreshRequired = true
+                            entry.fetched = false
+                            candidate.zones[zone] = entry
+                        }
+                        if candidate.zones != state.zones { try persist(candidate) }
+                        ReliabilityLog.persistenceEvent("replication-engine-verified-sign-in")
+                        return
+                    } catch {
+                        ReliabilityLog.persistenceFailure("replication-engine-sign-in", error: error)
+                    }
+                }
+                // Sign-out, another account, unknown events or failed
+                // re-verification never authorize transfer or cached access.
                 stopped = true
                 accountInvalidated()
+                ReliabilityLog.persistenceEvent("replication-engine-account-invalidated")
                 return
             case .stateUpdate(let update):
                 var candidate = state

@@ -1,5 +1,7 @@
 @preconcurrency import CoreData
 import Foundation
+import CloudKit
+import CryptoKit
 import XCTest
 @testable import yaHerd
 
@@ -46,6 +48,16 @@ final class LocalHerdPersistenceTests: XCTestCase {
             saleDate: nil, salePrice: nil, reasonSold: nil, deathDate: nil,
             causeOfDeath: nil, statusReferenceID: nil
         )
+    }
+
+    func testEngineSignInMustMatchVerifiedAccount() {
+        let original = CKRecord.ID(recordName: "original")
+        let other = CKRecord.ID(recordName: "other")
+        let digest = Data(SHA256.hash(data: Data(original.recordName.utf8)))
+        XCTAssertTrue(HerdRecordTransport.matchesVerifiedSignIn(.signIn(currentUser: original), digest: digest))
+        XCTAssertFalse(HerdRecordTransport.matchesVerifiedSignIn(.signIn(currentUser: other), digest: digest))
+        XCTAssertFalse(HerdRecordTransport.matchesVerifiedSignIn(.signOut(previousUser: original), digest: digest))
+        XCTAssertFalse(HerdRecordTransport.matchesVerifiedSignIn(.switchAccounts(previousUser: original, currentUser: other), digest: digest))
     }
 
     func testReplicationVerificationFailurePreservesOwnedAccessAndRejectsStaleResults() async throws {
