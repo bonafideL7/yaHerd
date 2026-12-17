@@ -3,12 +3,15 @@ import Observation
 
 enum HerdDirectoryError: LocalizedError, Equatable {
     case creationInProgress
+    case deletionInProgress
     case pendingHerdUnavailable
 
     var errorDescription: String? {
         switch self {
         case .creationInProgress:
             return "A Herd is already being created. Finish that request before creating another."
+        case .deletionInProgress:
+            return "A Herd deletion is already in progress."
         case .pendingHerdUnavailable:
             return "This Herd is no longer available. Refresh the list to check for it or choose another Herd."
         }
@@ -48,7 +51,8 @@ final class HerdDirectoryController {
     private(set) var inventoryState: HerdInventoryState = .loading
     private(set) var hasUnresolvedSharingMetadata = false
     private(set) var errorMessage: String?
-
+    private(set) var isDeletingHerd = false
+    
     private var importedIntegrity: [String: ImportedIntegritySummary] = [:]
     @ObservationIgnored private var requestInspection: (() -> UInt64)?
     private var pendingInspectionRevision: UInt64?
@@ -125,7 +129,7 @@ final class HerdDirectoryController {
     }
 
     var canCreateHerd: Bool {
-        guard !hasIncompleteOwnedRoots else { return false }
+        guard !hasIncompleteOwnedRoots, !isDeletingHerd else { return false }
         switch inventoryState {
         case .available, .incomplete, .waitingForImport, .importUnavailable: return true
         case .loading, .unavailable, .accountUnavailable, .accountChanged, .ambiguous: return false
@@ -190,6 +194,7 @@ final class HerdDirectoryController {
     }
 
     func selectHerd(id: UUID) throws {
+        guard !isDeletingHerd else { throw HerdDirectoryError.deletionInProgress }
         accountRecoverySelection = nil
         initialRestorationPending = false
         let accessible = try readAccessibleHerds()
@@ -205,6 +210,7 @@ final class HerdDirectoryController {
         expectedRoot: AccessibleHerd? = nil,
         restoring: Bool = false
     ) async throws {
+        guard !isDeletingHerd else { throw HerdDirectoryError.deletionInProgress }
         if !restoring {
             accountRecoverySelection = nil
             initialRestorationPending = false
@@ -304,6 +310,7 @@ final class HerdDirectoryController {
 
     @discardableResult
     func createOwnedHerd(named name: String) async throws -> HerdSummary {
+        guard !isDeletingHerd else { throw HerdDirectoryError.deletionInProgress }
         guard !isCreatingHerd else { throw HerdDirectoryError.creationInProgress }
         accountRecoverySelection = nil
         initialRestorationPending = false
@@ -330,6 +337,7 @@ final class HerdDirectoryController {
 
     /// Rename the active root without changing the draft or live selection.
     func renameCurrentHerd(to name: String, expectedRoot: AccessibleHerd) async throws {
+        guard !isDeletingHerd else { throw HerdDirectoryError.deletionInProgress }
         try Task.checkCancellation()
         let accessible = try readAccessibleHerds()
         guard selection.currentHerdID == expectedRoot.id,
@@ -345,6 +353,51 @@ final class HerdDirectoryController {
         }
     }
 
+    func deleteOwnedHerd(expectedRoot: AccessibleHerd) async throws {
+        guard !isDeletingHerd else { throw HerdDirectoryError.deletionInProgress }
+        guard !isCreatingHerd else { throw HerdDirectoryError.creationInProgress }
+
+        isDeletingHerd = true
+        defer { isDeletingHerd = false }
+        
+        try Task.checkCancellation()
+        
+        let accessible = try readAccessibleHerds()
+        
+        guard accessible.contains(where: {
+            $0.id == expectedRoot.id &&
+            $0.rootIdentity == expectedRoot.rootIdentity &&
+            $0.category == .owned
+        }) else {
+            throw HerdRepositoryError.deletionNotAuthorized
+        }
+        
+        selectionGeneration &+= 1
+        accountRecoverySelection = nil
+        initialRestorationPending = false
+        
+        do {
+            try await repository.deleteOwnedHerd(
+                id: expectedRoot.id,
+                expectedRoot: expectedRoot.rootIdentity
+            )
+        } catch {
+            refresh(reportErrors: false)
+            throw error
+        }
+        
+        herds.removeAll {
+            $0.id == expectedRoot.id &&
+            $0.rootIdentity == expectedRoot.rootIdentity
+        }
+        
+        selection.forgetDeletedHerd(expectedRoot)
+
+        if !refresh(reportErrors: false) {
+            errorMessage = "The Herd was deleted, but the Herd list could not be reloaded."
+        }
+    }
+    
     private func readAccessibleHerds() throws -> [AccessibleHerd] {
         do {
             let importState = readImportState()

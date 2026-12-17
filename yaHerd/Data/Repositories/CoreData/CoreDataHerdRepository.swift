@@ -275,6 +275,16 @@ final class CoreDataHerdRepository: HerdRepository {
             return try herd.toSummary()
         }
     }
+    
+    func deleteOwnedHerd(
+        id: UUID,
+        expectedRoot: URL
+    ) async throws {
+        try await contextFactory.deleteOwnedHerd(
+            id: id,
+            rootIdentity: expectedRoot
+        )
+    }
 
     func renameCurrentHerd(to name: String) async throws -> HerdSummary {
         try await renameCurrentHerd(to: name, beforeSave: nil)

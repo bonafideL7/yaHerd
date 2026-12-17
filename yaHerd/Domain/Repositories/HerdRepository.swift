@@ -33,6 +33,7 @@ protocol HerdRepository: AnyObject {
     func fetchHerdInventory() throws -> HerdInventory
     func createOwnedHerd(named name: String) async throws -> HerdSummary
     func renameCurrentHerd(to name: String) async throws -> HerdSummary
+    func deleteOwnedHerd(id: UUID, expectedRoot: URL) async throws
 }
 
 enum HerdRepositoryError: LocalizedError, Equatable, Sendable {
@@ -40,6 +41,9 @@ enum HerdRepositoryError: LocalizedError, Equatable, Sendable {
     case missingHerd
     case incompleteOwnedHerdImport
     case accountUnavailable
+    case deletionNotAuthorized
+    case deletionRequiresICloud
+    case deletionPending
 
     var errorDescription: String? {
         switch self {
@@ -51,6 +55,12 @@ enum HerdRepositoryError: LocalizedError, Equatable, Sendable {
             "An existing owned Herd is incomplete. Wait for its import to finish before creating another Herd."
         case .accountUnavailable:
             "iCloud account authorization is unavailable. No Herd changes can be made in this session until access is restored."
+        case .deletionNotAuthorized:
+            "Only the Herd owner can permanently delete this Herd."
+        case .deletionRequiresICloud:
+            "Resume iCloud synchronization before permanently deleting this Herd."
+        case .deletionPending:
+            "Permanent Herd deletion was recorded in iCloud. Cleanup will resume when synchronization is available."
         }
     }
 }

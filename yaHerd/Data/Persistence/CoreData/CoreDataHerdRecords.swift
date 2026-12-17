@@ -604,12 +604,35 @@ actor HerdReplicationPass {
         self.shared = shared
     }
 
+    private func recoverOwnedDeletion(_ zone: HerdTransferZone, generation: UInt64) async throws -> Bool {
+        guard !shared else { return false }
+        guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
+        guard try await transport.reconcileOwnedDeletion(zone) else { return false }
+        try await contextFactory.deleteOwnedHerdRecords(
+            id: zone.herdID, root: nil, access: access, generation: generation
+        )
+        try access.forgetDeletedOwnedZone(zone, generation: generation)
+        return true
+    }
+
     func synchronize(generation: UInt64) async throws -> Set<UUID> {
         if !shared {
             let localIDs = try await contextFactory.replicationHerdIDs(shared: false)
             let known = Set(await transport.knownZones())
             for id in localIDs where !known.contains(.owned(id)) {
                 try await transport.register(.owned(id), allowCreation: true)
+            }
+            // Resume known interrupted removals before fetching. Other zones
+            // are checked after discovery and before any local import.
+            for zone in known {
+                guard await transport.isRemoved(zone) else { continue }
+                do {
+                    _ = try await recoverOwnedDeletion(zone, generation: generation)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    ReliabilityLog.persistenceFailure("herd-deletion-recovery", error: error)
+                }
             }
         }
         try await transport.fetch()
@@ -622,6 +645,9 @@ actor HerdReplicationPass {
             var remoteGraph: HerdRecordGraph?
             do {
                 guard shared || zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
+                if try await recoverOwnedDeletion(zone, generation: generation) {
+                    continue
+                }
                 if await transport.isRemoved(zone) {
                     if shared { try access.removeAccess(to: zone, generation: generation) }
                     throw HerdTransferError.remoteRemoved
@@ -678,6 +704,9 @@ actor HerdReplicationPass {
                 }
                 let root: URL
                 if local != desired {
+                    if try await recoverOwnedDeletion(zone, generation: generation) {
+                        continue
+                    }
                     root = try await contextFactory.applyReplicationHerd(
                         desired, replacing: local, shared: shared, access: access, generation: generation
                     )
@@ -708,6 +737,21 @@ actor HerdReplicationPass {
         }
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
         try await transport.send(allowedZones: writable)
+        if !shared {
+            // The sender rechecks markers during upload. Finish deletions it
+            // observed before reporting the scope's synchronization status.
+            for zone in writable {
+                guard await transport.isRemoved(zone) else { continue }
+                do {
+                    _ = try await recoverOwnedDeletion(zone, generation: generation)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    pendingFailures.insert(zone.herdID)
+                    ReliabilityLog.persistenceFailure("herd-deletion-recovery", error: error)
+                }
+            }
+        }
         let pending = Set(await transport.outstandingZones().map(\.herdID))
         return pending.union(pendingFailures)
     }
@@ -862,6 +906,46 @@ actor HerdReplicationSession {
         let session = try await prepare()
         _ = try await session.shared.accept(invitation)
         guard access.isAuthorized(session.generation) else { throw HerdInvitationError.accountUnavailable }
+    }
+    
+    func deleteOwnedHerd(id: UUID, root: URL) async throws {
+        try await acquireInteractive()
+        defer { busy = false }
+        
+        let session = try await prepare()
+        
+        let ownedID = try await contextFactory.replicationOwnedHerdID(
+            root: root
+        )
+        
+        guard ownedID == id else {
+            throw HerdRepositoryError.deletionNotAuthorized
+        }
+        
+        guard access.isAuthorized(session.generation) else {
+            throw HerdRepositoryError.accountUnavailable
+        }
+        
+        // Validate the exact graph before writing the irreversible marker.
+        guard let capture = try await contextFactory.captureReplicationHerd(id, shared: false),
+              capture.root == root else { throw HerdRepositoryError.deletionNotAuthorized }
+        try await session.owned.deleteOwnedZone(.owned(id))
+        
+        do {
+            try await contextFactory.deleteOwnedHerdRecords(
+                id: id, root: root, access: access, generation: session.generation
+            )
+        } catch {
+            ReliabilityLog.persistenceFailure("herd-deletion-local-cleanup", error: error)
+            throw HerdRepositoryError.deletionPending
+        }
+        do {
+            try access.forgetDeletedOwnedZone(.owned(id), generation: session.generation)
+        } catch {
+            // The local and cloud records are gone. Retry metadata cleanup
+            // during reconciliation rather than reporting a failed deletion.
+            ReliabilityLog.persistenceFailure("herd-deletion-metadata-cleanup", error: error)
+        }
     }
 
     func leave(root: URL) async throws {
