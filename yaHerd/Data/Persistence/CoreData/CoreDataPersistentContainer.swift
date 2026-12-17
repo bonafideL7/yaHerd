@@ -1682,8 +1682,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         ReliabilityLog.persistenceEvent("replication-" + operation + "-started", detail: scopeName)
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await request() }
-                group.addTask { try await self.cancelStalledOperation(engine) }
+                group.addTask { @concurrent in try await request() }
+                group.addTask { @concurrent in try await self.cancelStalledOperation(engine) }
                 defer { group.cancelAll() }
                 _ = try await group.next()
             }
