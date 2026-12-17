@@ -104,6 +104,19 @@ final class AppCurrentHerdSelection: CurrentHerdSelectionReading {
         selectionRevision &+= 1
     }
 
+    /// Only an explicitly confirmed permanent deletion clears the preference.
+    /// A missing or inaccessible imported root is not sufficient.
+    func forgetDeletedHerd(_ herd: AccessibleHerd) {
+        if rememberedAccessibleHerd(from: [herd]) != nil {
+            defaults?.removeObject(forKey: preferenceKey)
+            defaults?.removeObject(forKey: storeCategoryPreferenceKey)
+            defaults?.removeObject(forKey: rootIdentityPreferenceKey)
+        }
+        if currentHerdID == herd.id, selectedRootIdentity == herd.rootIdentity {
+            deferCurrentHerdUntilImportReady()
+        }
+    }
+
     func selectAccessibleHerd(
         _ id: UUID,
         from accessibleHerds: [AccessibleHerd],

@@ -967,8 +967,26 @@ struct HerdDirectoryView: View {
     @State private var renameTarget: AccessibleHerd?
     @State private var renamedHerdName = ""
     @State private var renameTask: Task<Void, Never>?
+    @State private var showsDeleteConfirmation = false
+    @State private var deleteTarget: AccessibleHerd?
+    @State private var deletionTask: Task<Void, Never>?
 
-    private var isEditingHerd: Bool { isCreating || renameTask != nil }
+    private var isEditingHerd: Bool {
+        isCreating || renameTask != nil || deletionTask != nil || directory.isDeletingHerd
+    }
+
+    private var canDeleteCurrentHerd: Bool {
+        guard !dataAccessMode.isRecoveryMode, !hasSelectionChange, !isEditingHerd,
+              !isCommittingSelection, sharingTask == nil,
+              sharing?.isPreparing != true, sharing?.isStopping != true,
+              sharing?.isLeaving != true, directory.selectedHerd?.category == .owned,
+              herdAuthorization?.canDelete == true,
+              storageActivity?.activePreference.isPaused != true else { return false }
+        if let cloud = storageActivity?.snapshot.cloud {
+            return !cloud.accessState.blocksHerdAccess && !cloud.accountVerificationDeferred
+        }
+        return true
+    }
     private var canRenameCurrentHerd: Bool {
         !dataAccessMode.isRecoveryMode && !hasSelectionChange &&
             !isEditingHerd && !isCommittingSelection && sharingTask == nil &&
@@ -1004,6 +1022,7 @@ struct HerdDirectoryView: View {
             ownerSharingSection
             participantSharingSection
             membershipSection
+            deleteHerdSection
         }
         .navigationTitle("Herds")
         .sheet(item: Binding(
@@ -1043,6 +1062,30 @@ struct HerdDirectoryView: View {
         } message: {
             Text("Your access will be removed. The owner's Herd and other participants' access are not deleted. Unsynced changes may not reach the owner.")
         }
+        .confirmationDialog(
+            "Permanently delete this Herd?",
+            isPresented: $showsDeleteConfirmation,
+            titleVisibility: .visible,
+            presenting: deleteTarget
+        ) { herd in
+            Button("Delete Herd and All Records", role: .destructive) {
+                guard canDeleteCurrentHerd,
+                      directory.selectedHerd?.rootIdentity == herd.rootIdentity else { return }
+                deleteTarget = nil
+                deletionTask = Task { @MainActor in
+                    defer { deletionTask = nil }
+                    do {
+                        try await directory.deleteOwnedHerd(expectedRoot: herd)
+                        if draftHerd?.rootIdentity == herd.rootIdentity { draftHerd = nil }
+                    } catch {
+                        directory.report(error)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { deleteTarget = nil }
+        } message: { herd in
+            Text("This permanently deletes \"\(herd.name)\" and its animals, pastures, records and history. If synced, the Herd is removed from iCloud and other devices lose access when they reconnect. This cannot be undone in yaHerd.")
+        }
         .alert("Sharing Unavailable", isPresented: Binding(
             get: { sharing?.errorMessage != nil },
             set: { if !$0 { sharing?.errorMessage = nil } }
@@ -1055,6 +1098,8 @@ struct HerdDirectoryView: View {
             renameTask?.cancel()
             showsRenamePrompt = false
             renameTarget = nil
+            showsDeleteConfirmation = false
+            deleteTarget = nil
             sharingTask?.cancel()
             showsLeaveConfirmation = false
             showsStopConfirmation = false
@@ -1066,6 +1111,8 @@ struct HerdDirectoryView: View {
                 renameTask?.cancel()
                 showsRenamePrompt = false
                 renameTarget = nil
+                showsDeleteConfirmation = false
+                deleteTarget = nil
                 sharingTask?.cancel()
                 sharing?.presentation = nil
             }
@@ -1452,6 +1499,34 @@ struct HerdDirectoryView: View {
                 Text("Shared Herd — \(herd.name)")
             } footer: {
                 Text("Editing uses the last locally known sharing permissions. Changes saved offline may be rejected by iCloud if the owner removes your access before synchronization.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var deleteHerdSection: some View {
+        if !dataAccessMode.isRecoveryMode,
+           let herd = directory.selectedHerd, herd.category == .owned {
+            Section {
+                if deletionTask != nil || directory.isDeletingHerd {
+                    ProgressView("Deleting Herd")
+                } else {
+                    Button(role: .destructive) {
+                        deleteTarget = herd
+                        showsDeleteConfirmation = true
+                    } label: {
+                        Label("Delete Herd", systemImage: "trash")
+                    }
+                    .disabled(!canDeleteCurrentHerd)
+                }
+            } footer: {
+                if storageActivity?.activePreference.isPaused == true {
+                    Text("Resume iCloud synchronization before deleting this Herd.")
+                } else if storageActivity?.snapshot.cloud != nil {
+                    Text("An active, verified iCloud connection is required for permanent deletion. If interrupted after deletion begins, synchronization will retry.")
+                } else {
+                    Text("Permanently removes this Herd and all its associated records.")
+                }
             }
         }
     }

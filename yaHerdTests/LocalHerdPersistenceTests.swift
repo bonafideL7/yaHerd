@@ -455,6 +455,94 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(events.count, 1)
     }
 
+    func testDeleteOwnedLocalHerdRemovesGraphAndPreservesOtherHerd() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let directory = HerdDirectoryController(repository: repository, selection: selection)
+        let deleted = try await directory.createOwnedHerd(named: "Delete")
+        let retained = try await directory.createOwnedHerd(named: "Retain")
+        let target = try XCTUnwrap(directory.herds.first { $0.id == deleted.id })
+        let other = try XCTUnwrap(directory.herds.first { $0.id == retained.id })
+        try directory.selectHerd(id: deleted.id)
+        let pastures = CoreDataPastureRepository(selection: selection, assembly: assembly)
+        let pasture = try pastures.create(input: .init(
+            name: "West", acreage: 20, usableAcreage: 12, targetAcresPerHead: 2
+        ))
+        let animals = CoreDataAnimalRepository(selection: selection, assembly: assembly)
+        let damID = UUID()
+        let calfID = UUID()
+        _ = try await animals.createAnimal(.init(
+            animalID: damID,
+            attributes: attributes(name: "Dam", birthDate: Date(timeIntervalSince1970: 1_600_000_000),
+                                   pastureID: pasture.id), tags: []
+        ))
+        _ = try await animals.createAnimal(.init(
+            animalID: calfID,
+            attributes: attributes(name: "Calf", birthDate: Date(timeIntervalSince1970: 1_700_000_000),
+                                   pastureID: pasture.id, damID: damID), tags: []
+        ))
+        _ = try animals.addHealthRecord(animalID: calfID, input: .init(
+            date: Date(timeIntervalSince1970: 1_710_000_000), treatment: "Vaccination", notes: "Recorded history"
+        ))
+        let factory = assembly.contextFactory
+        let beforeDeleted = try await factory.captureReplicationHerd(deleted.id, shared: false)
+        let beforeRetained = try await factory.captureReplicationHerd(retained.id, shared: false)
+        XCTAssertNotNil(beforeDeleted)
+        XCTAssertNotNil(beforeRetained)
+        do {
+            try await repository.deleteOwnedHerd(id: deleted.id, expectedRoot: other.rootIdentity)
+            XCTFail("A mismatched root must not authorize deletion.")
+        } catch {
+            XCTAssertEqual(error as? HerdRepositoryError, .deletionNotAuthorized)
+        }
+        try await directory.deleteOwnedHerd(expectedRoot: target)
+        XCTAssertEqual(directory.herds.map(\.id), [retained.id])
+        XCTAssertNil(selection.currentHerdID)
+        let afterDeleted = try await factory.captureReplicationHerd(deleted.id, shared: false)
+        let afterRetained = try await factory.captureReplicationHerd(retained.id, shared: false)
+        XCTAssertNil(afterDeleted)
+        XCTAssertEqual(afterRetained?.graph, beforeRetained?.graph)
+
+        let context = try factory.makeReadContext()
+        let counts = try await context.perform {
+            let entities = context.persistentStoreCoordinator?.managedObjectModel.entities ?? []
+            return try Dictionary(uniqueKeysWithValues: entities.compactMap { entity -> (String, Int)? in
+                guard let name = entity.name, name == CDHerd.coreDataEntityName ||
+                      entity.relationshipsByName["herd"] != nil else { return nil }
+                return (name, try context.count(for: NSFetchRequest<NSFetchRequestResult>(entityName: name)))
+            })
+        }
+        XCTAssertEqual(counts[CDHerd.coreDataEntityName], 1)
+        XCTAssertEqual(counts[CDAnimal.coreDataEntityName], 0)
+        XCTAssertEqual(counts[CDPasture.coreDataEntityName], 0)
+        XCTAssertEqual(counts[CDHealthRecord.coreDataEntityName], 0)
+
+        try directory.selectHerd(id: retained.id)
+        try await directory.deleteOwnedHerd(expectedRoot: other)
+        XCTAssertTrue(directory.herds.isEmpty)
+        XCTAssertNil(selection.currentHerdID)
+        XCTAssertTrue(try repository.fetchAccessibleHerds().isEmpty)
+    }
+
+    func testDeletionRecoveryCannotRunWithoutVerifiedAccount() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        let herd = try await repository.createOwnedHerd(named: "Keep")
+        let access = try XCTUnwrap(assembly.contextFactory.replicationAccess)
+        XCTAssertFalse(access.isAuthorized(access.generation))
+        do {
+            try await assembly.contextFactory.deleteOwnedHerdRecords(
+                id: herd.id, root: nil, access: access, generation: access.generation
+            )
+            XCTFail("Recovery must require account authorization.")
+        } catch {
+            XCTAssertEqual(error as? HerdRepositoryError, .accountUnavailable)
+        }
+        XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [herd.id])
+    }
+
     func testOwnedHerdCreationAndBackupRestorePreserveExistingRecords() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()

@@ -1322,6 +1322,7 @@ private struct HerdTransferZoneState: Codable, Equatable, Sendable {
     // tombstones. Preserve evidence across local edits and lost send replies.
     var initialPublicationBase: [String: HerdTransferValue] = [:]
     var removed = false
+    var permanentlyDeleted: Bool?
     var fetched = false
     var mayCreate = false
     var blocked = false
@@ -1378,6 +1379,7 @@ enum HerdTransferError: LocalizedError, Equatable, Sendable {
 /// the exact remote revision before queuing outgoing work.
 actor HerdRecordTransport: CKSyncEngineDelegate {
     fileprivate static let recordType = "YaHerdRecordV1"
+    private static let deletionRecordType = "YaHerdDeletionV1"
     private static let maxPayloadBytes = 750_000
     private let cloud: CKContainer
     private let scope: HerdTransferScope
@@ -1389,6 +1391,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private var storageFailure = false
     private var refreshRecords: [HerdTransferZone: [String: HerdTransferVersion]] = [:]
     private var completedRefreshes: Set<HerdTransferZone> = []
+    private var availableZones: Set<HerdTransferZone> = []
     private(set) var olderCloudFormatPresent = false
     private let accountInvalidated: @Sendable () -> Void
 
@@ -1566,7 +1569,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     func outstandingZones() -> Set<HerdTransferZone> {
         Set(state.zones.compactMap { zone, entry in
-            !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true ? zone : nil
+            guard entry.permanentlyDeleted != true else { return nil }
+            return !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true ? zone : nil
         })
     }
 
@@ -1683,6 +1687,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         let remoteZones = try await database.allRecordZones()
         let available = Set(remoteZones.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
         try await verifyAccount()
+        availableZones = available
         olderCloudFormatPresent = remoteZones.contains {
             HerdTransferZone(zoneID: $0.zoneID) == nil &&
                 $0.zoneID.zoneName.hasPrefix("com.apple.coredata.cloudkit")
@@ -1781,9 +1786,17 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         let engine = try await verifiedEngine()
         var zones: [CKSyncEngine.PendingDatabaseChange] = []
         var changes: [CKSyncEngine.PendingRecordZoneChange] = []
+        var sendingOwnedZones = Set<HerdTransferZone>()
         for (zone, entry) in state.zones where entry.fetched && !entry.removed && !entry.blocked && entry.failure == nil {
             if let allowedZones, !allowedZones.contains(zone) { continue }
             if scope.shared && allowedZones == nil { continue }
+            if !scope.shared, !entry.pending.isEmpty {
+                if try await hasDeletionMarker(for: zone.herdID) {
+                    try suspendForDeletion(zone)
+                    continue
+                }
+                sendingOwnedZones.insert(zone)
+            }
             if !scope.shared, entry.mayCreate, entry.remote.isEmpty, !entry.pending.isEmpty {
                 zones.append(.saveZone(CKRecordZone(zoneID: zone.zoneID)))
             }
@@ -1810,12 +1823,101 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         try await engine.sendChanges()
         try await verifyAccount()
         guard !storageFailure else { throw HerdTransferError.invalidState }
+        // A marker may have been written while CloudKit processed the request.
+        // Keep pending recovery visible; the next pass removes the zone again.
+        for zone in sendingOwnedZones {
+            if try await hasDeletionMarker(for: zone.herdID) {
+                try suspendForDeletion(zone)
+            }
+        }
+    }
+
+    private func suspendForDeletion(_ zone: HerdTransferZone) throws {
+        try updateZone(zone) {
+            $0.removed = true
+            $0.mayCreate = false
+            $0.pending.removeAll()
+            $0.queuedGraph = nil
+            $0.failure = "Permanent Herd deletion is pending."
+        }
     }
 
     func isRemoved(_ zone: HerdTransferZone) -> Bool { state.zones[zone]?.removed == true }
 
     private var database: CKDatabase { scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase }
 
+    private func deletionRecordID(for herdID: UUID) -> CKRecord.ID {
+        CKRecord.ID(
+            recordName: "DeletedHerd." + herdID.uuidString
+        )
+    }
+    
+    func hasDeletionMarker(for herdID: UUID) async throws -> Bool {
+        guard !scope.shared else {
+            throw HerdTransferError.unavailable
+        }
+        
+        try await verifyAccount()
+        
+        do {
+            let record = try await database.record(
+                for: deletionRecordID(for: herdID)
+            )
+            
+            try await verifyAccount()
+            
+            guard record.recordType == Self.deletionRecordType else {
+                throw HerdTransferError.invalidState
+            }
+            
+            return true
+        } catch let error as CKError where error.code == .unknownItem {
+            try await verifyAccount()
+            return false
+        }
+    }
+    
+    /// Only an account-private marker authorizes permanent deletion. An
+    /// absent zone or revoked share is not evidence of deletion intent.
+    func reconcileOwnedDeletion(_ zone: HerdTransferZone) async throws -> Bool {
+        guard !scope.shared, zone == .owned(zone.herdID) else {
+            throw HerdTransferError.invalidState
+        }
+        if state.zones[zone]?.permanentlyDeleted == true {
+            if availableZones.contains(zone) {
+                // A stale device may have recreated the zone while deleting.
+                try await deleteOwnedZone(zone)
+            }
+            return true
+        }
+        guard try await hasDeletionMarker(for: zone.herdID) else { return false }
+        try await deleteOwnedZone(zone)
+        return true
+    }
+
+    private func writeDeletionMarker(for herdID: UUID) async throws {
+        if try await hasDeletionMarker(for: herdID) {
+            return
+        }
+        
+        let record = CKRecord(
+            recordType: Self.deletionRecordType,
+            recordID: deletionRecordID(for: herdID)
+        )
+        
+        try await verifyAccount()
+        
+        do {
+            _ = try await database.save(record)
+        } catch let error as CKError where error.code == .serverRecordChanged {
+            guard try await hasDeletionMarker(for: herdID) else {
+                throw error
+            }
+        }
+        
+        try await verifyAccount()
+    }
+    
     private func shareID(for zone: HerdTransferZone) -> CKRecord.ID {
         CKRecord.ID(recordName: CKRecordNameZoneWideShare, zoneID: zone.zoneID)
     }
@@ -1865,6 +1967,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
               try snapshot(for: zone).remote == local else {
             throw CoreDataHerdSharingError.awaitingPrivateImport
         }
+        guard try await hasDeletionMarker(for: zone.herdID) == false else {
+            throw HerdTransferError.remoteRemoved
+        }
         if let share = try await fetchShare(zone) {
             guard share.currentUserParticipant?.role == .owner else { throw CoreDataHerdSharingError.notOwned }
             return CoreDataPersistentContainer.sharingMetadata(for: share)
@@ -1888,6 +1993,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     func manageShare(_ zone: HerdTransferZone, action: HerdSharingAction) async throws -> (HerdSharingRoster, HerdSharingMetadata) {
         guard !scope.shared, !processing, !stopped else { throw HerdTransferError.unavailable }
+        guard try await hasDeletionMarker(for: zone.herdID) == false else {
+            throw HerdTransferError.remoteRemoved
+        }
         guard let share = try await fetchShare(zone) else {
             if case .load = action { return (.empty, .noCachedShare) }
             throw CoreDataHerdSharingError.incompleteMembership
@@ -1956,12 +2064,66 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return zone
     }
 
+    func deleteOwnedZone(_ zone: HerdTransferZone) async throws {
+        guard !scope.shared,
+              zone.owner == CKCurrentUserDefaultName,
+              !processing,
+              !stopped,
+              !storageFailure else {
+            throw HerdTransferError.unavailable
+        }
+        
+        processing = true
+        defer { processing = false }
+        
+        try await verifyAccount()
+        
+        if let share = try await fetchShare(zone) {
+            guard share.currentUserParticipant?.role == .owner else {
+                throw CoreDataHerdSharingError.notOwned
+            }
+        }
+        
+        try await writeDeletionMarker(for: zone.herdID)
+
+        // The marker is the irreversible decision. Disable stale publication
+        // even if the zone deletion or the local transaction is interrupted.
+        do {
+            try suspendForDeletion(zone)
+            try await verifyAccount()
+
+            do {
+                _ = try await database.deleteRecordZone(withID: zone.zoneID)
+            } catch let error as CKError where error.code == .zoneNotFound {
+                // The zone has already been deleted.
+            }
+
+            try await verifyAccount()
+
+            try updateZone(zone) { entry in
+                entry = HerdTransferZoneState()
+                entry.removed = true
+                entry.permanentlyDeleted = true
+            }
+            availableZones.remove(zone)
+        } catch {
+            ReliabilityLog.persistenceFailure("herd-deletion-cloud-cleanup", error: error)
+            throw HerdRepositoryError.deletionPending
+        }
+    }
+    
     func leave(_ zone: HerdTransferZone) async throws {
-        guard scope.shared, !processing, !stopped else { throw HerdInvitationError.unavailable }
+        guard scope.shared, !processing, !stopped else {
+            throw HerdInvitationError.unavailable
+        }
+        
         let permission = try await membership(zone)
-        guard permission.access == .readOnly || permission.access == .readWrite else {
+        
+        guard permission.access == .readOnly ||
+                permission.access == .readWrite else {
             throw HerdInvitationError.invalid
         }
+        
         try await verifyAccount()
         _ = try await database.deleteRecord(withID: shareID(for: zone))
         try await verifyAccount()
@@ -2059,7 +2221,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     try acceptRemote(modification.record, isAcknowledgement: false)
                 }
                 for deletion in changes.deletions {
-                    guard let zone = HerdTransferZone(zoneID: deletion.recordID.zoneID) else { continue }
+                    guard let zone = HerdTransferZone(zoneID: deletion.recordID.zoneID),
+                          state.zones[zone]?.removed != true else { continue }
                     // Physical record deletion is not an application tombstone.
                     // Refuse to infer the intent or resurrect missing data.
                     try updateZone(zone) {
@@ -2073,7 +2236,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     try acceptRemote(saved, isAcknowledgement: true)
                 }
                 for failure in changes.failedRecordSaves {
-                    guard let zone = HerdTransferZone(zoneID: failure.record.recordID.zoneID) else { continue }
+                    guard let zone = HerdTransferZone(zoneID: failure.record.recordID.zoneID),
+                          state.zones[zone]?.removed != true else { continue }
                     switch failure.error.code {
                     case .serverRecordChanged:
                         if let server = failure.error.serverRecord {
@@ -2103,6 +2267,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     }
 
     private func markRemoved(_ zone: HerdTransferZone) throws {
+        guard state.zones[zone]?.permanentlyDeleted != true else { return }
         try updateZone(zone) {
             $0.removed = true
             $0.mayCreate = false
@@ -2115,6 +2280,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private func acceptRemote(_ record: CKRecord, isAcknowledgement: Bool) throws {
         guard let zone = HerdTransferZone(zoneID: record.recordID.zoneID),
               record.recordType == Self.recordType else { return }
+        // Removed zones remain inaccessible until an explicit shared
+        // reacceptance. Late callbacks cannot reactivate their ledger.
+        guard state.zones[zone]?.removed != true else { return }
         guard let payload = record["payload"] as? Data,
               payload.count <= Self.maxPayloadBytes,
               let changeTag = record.recordChangeTag else { throw HerdTransferError.invalidState }
@@ -2195,7 +2363,24 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         }
         var records: [CKRecord] = []
         var bytes = 0
+        var checkedZones = Set<HerdTransferZone>()
+        var blockedZones = Set<HerdTransferZone>()
         for id in eligible.prefix(100) {
+            if !scope.shared, let zone = HerdTransferZone(zoneID: id.zoneID) {
+                if checkedZones.insert(zone).inserted {
+                    do {
+                        if try await hasDeletionMarker(for: zone.herdID) {
+                            try suspendForDeletion(zone)
+                            blockedZones.insert(zone)
+                        }
+                    } catch {
+                        blockedZones.insert(zone)
+                        // Never send when the account-private marker could
+                        // not be checked. Retain pending work for retry.
+                    }
+                }
+                guard !blockedZones.contains(zone) else { continue }
+            }
             guard let record = recordToSend(id), let payload = record["payload"] as? Data else { continue }
             if bytes + payload.count > 1_500_000 { break }
             bytes += payload.count
@@ -2413,6 +2598,23 @@ final class HerdReplicationAccess: Sendable {
             $0.ledger = ledger
         }
         publish()
+    }
+
+    func forgetDeletedOwnedZone(_ zone: HerdTransferZone, generation: UInt64) throws {
+        guard zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
+        try state.withLock {
+            guard $0.authorized, $0.generation == generation, var ledger = $0.ledger else {
+                throw HerdTransferError.unavailable
+            }
+            $0.ownedConflicts.removeValue(forKey: zone)
+            let members = ledger.members.filter { $0.value.zone != zone }
+            guard members.count != ledger.members.count else { return }
+            ledger.members = members
+            try JSONEncoder().encode(ledger).write(
+                to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            $0.ledger = ledger
+        }
     }
 
     func removeAccess(to zone: HerdTransferZone, generation: UInt64) throws {

@@ -200,6 +200,29 @@ final class CoreDataContextFactory: Sendable {
         guard let access = replicationAccess else { throw HerdInvitationError.accountUnavailable }
         return access.invitationIdentities(roots: roots).intersection(identities)
     }
+    
+    func deleteOwnedHerd(
+        id: UUID,
+        rootIdentity: URL
+    ) async throws {
+        try beginNativeOperation()
+        defer { endNativeOperation() }
+        
+        try Task.checkCancellation()
+        try validateWritableMode()
+        try validateHerdAccess()
+        try validateSelectedHerdAccess(rootIdentity: rootIdentity)
+        
+        if let session = session() {
+            try await session.deleteOwnedHerd(id: id, root: rootIdentity)
+        } else {
+            // A paused, previously bound store may still have a cloud copy.
+            // Never delete it locally without a durable account-private marker.
+            try await deleteOwnedHerdRecords(id: id, root: rootIdentity)
+        }
+        
+        historyWakeups?.requestProcessing()
+    }
 
     func leaveJoinedHerd(rootIdentity: URL) async throws {
         try beginNativeOperation()
@@ -421,6 +444,74 @@ final class CoreDataContextFactory: Sendable {
                   !object.isDeleted else { throw CoreDataHerdSharingError.notOwned }
             return try object.requiredID()
         }
+    }
+    
+    private func validateOwnedDeletionAccess(
+        access: HerdReplicationAccess?, generation: UInt64?
+    ) throws {
+        try validateWritableMode()
+        try validateHerdAccess()
+        if let access, let generation {
+            guard replicationAccess === access, access.isAuthorized(generation) else {
+                throw HerdRepositoryError.accountUnavailable
+            }
+        } else {
+            guard access == nil, generation == nil, replicationAccess == nil,
+                  try persistence.withLock({ try $0.backupRestoreRequiresCopies() }) == false else {
+                throw HerdRepositoryError.deletionRequiresICloud
+            }
+        }
+    }
+
+    /// A nil root is reserved for marker-driven recovery in the verified
+    /// owned store. The user-initiated path must match the exact confirmed root.
+    func deleteOwnedHerdRecords(
+        id: UUID, root: URL?, access: HerdReplicationAccess? = nil,
+        generation: UInt64? = nil
+    ) async throws {
+        guard root != nil || access != nil else { throw HerdRepositoryError.deletionNotAuthorized }
+        try validateOwnedDeletionAccess(access: access, generation: generation)
+        let identity = try replicationStoreIdentity(shared: false)
+        let context = try makeWriteContext(expectedHerdRoot: root)
+        let deleted = try await context.perform {
+            try self.withCommitGate {
+                do {
+                    try self.validateOwnedDeletionAccess(access: access, generation: generation)
+                    guard try self.replicationStoreIdentity(shared: false) == identity,
+                          let store = context.persistentStoreCoordinator?.persistentStores.first(where: {
+                              $0.identifier == identity
+                          }) else { throw HerdRepositoryError.deletionNotAuthorized }
+                    let request = NSFetchRequest<CDHerd>(entityName: CDHerd.coreDataEntityName)
+                    request.affectedStores = [store]
+                    request.predicate = NSPredicate(format: "id == %@", id as NSUUID)
+                    request.fetchLimit = 2
+                    let roots = try context.fetch(request)
+                    if roots.isEmpty, root == nil, access != nil { return false }
+                    guard roots.count == 1, let herd = roots.first,
+                          root == nil || herd.objectID.uriRepresentation() == root,
+                          herd.objectID.persistentStore === store else {
+                        throw HerdRepositoryError.deletionNotAuthorized
+                    }
+                    let records = try CoreDataLookup().objectsForSharing(root: herd, in: context)
+                    let expectedIDs = Set(records.map(\.objectID)).union([herd.objectID])
+                    context.transactionAuthor = "yaHerd.replication.import"
+                    for record in records where record !== herd { context.delete(record) }
+                    context.delete(herd)
+                    context.processPendingChanges()
+                    guard Set(context.deletedObjects.map(\.objectID)) == expectedIDs,
+                          context.insertedObjects.isEmpty, context.updatedObjects.isEmpty else {
+                        throw HerdRecordError.invalidGraph
+                    }
+                    try self.validateOwnedDeletionAccess(access: access, generation: generation)
+                    try context.save()
+                    return true
+                } catch {
+                    context.rollback()
+                    throw error
+                }
+            }
+        }
+        if deleted { historyWakeups?.requestProcessing() }
     }
 
     func applyReplicationHerd(

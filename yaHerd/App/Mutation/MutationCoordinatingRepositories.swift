@@ -350,6 +350,20 @@ final class MutationPublishingHerdRepository: HerdRepository {
         mutationRecorder.recordSuccessfulMutation(reason: .herd)
         return created
     }
+    
+    func deleteOwnedHerd(
+        id: UUID,
+        expectedRoot: URL
+    ) async throws {
+        try writePolicy.validateCanWrite()
+        
+        try await base.deleteOwnedHerd(
+            id: id,
+            expectedRoot: expectedRoot
+        )
+        
+        mutationRecorder.recordSuccessfulMutation(reason: .herd)
+    }
 
     func renameCurrentHerd(to name: String) async throws -> HerdSummary {
         try writePolicy.validateCanWrite()
