@@ -1358,6 +1358,7 @@ enum HerdTransferError: LocalizedError, Equatable, Sendable {
     case remoteRemoved
     case incompleteRemoteGraph
     case oversizedRecord
+    case stalled
 
     var errorDescription: String? {
         switch self {
@@ -1367,6 +1368,7 @@ enum HerdTransferError: LocalizedError, Equatable, Sendable {
         case .remoteRemoved: "The remote Herd is no longer available. Local records were retained."
         case .incompleteRemoteGraph: "The remote Herd has not finished downloading."
         case .oversizedRecord: "A record exceeds the supported iCloud transfer size."
+        case .stalled: "iCloud stopped responding. Local changes were retained; synchronization can be retried."
         }
     }
 }
@@ -1391,12 +1393,18 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private var completedRefreshes: Set<HerdTransferZone> = []
     private(set) var olderCloudFormatPresent = false
     private let accountInvalidated: @Sendable () -> Void
+    private let authorizationIsCurrent: @Sendable () -> Bool
+    private let clock = ContinuousClock()
+    private var lastEngineProgress: ContinuousClock.Instant?
+    private var engineStalled = false
 
     init(
         storeURL: URL, storeIdentity: String, authorization: CloudMirroringAuthorization,
-        shared: Bool, accountInvalidated: @escaping @Sendable () -> Void = {}
+        shared: Bool, authorizationIsCurrent: @escaping @Sendable () -> Bool,
+        accountInvalidated: @escaping @Sendable () -> Void
     ) throws {
         self.accountInvalidated = accountInvalidated
+        self.authorizationIsCurrent = authorizationIsCurrent
         guard authorization.privateStoreURL == storeURL.standardizedFileURL.resolvingSymlinksInPath(),
               !storeIdentity.isEmpty, authorization.accountDigest.count == 32 else {
             throw HerdTransferError.invalidState
@@ -1428,7 +1436,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     /// account. Automatic sends are disabled: a stale process must not
     /// schedule a private-zone creation under a different Apple Account.
     private func verifiedEngine() async throws -> CKSyncEngine {
+        ReliabilityLog.persistenceEvent("replication-engine-account-check-started", detail: scopeName)
         try await verifyAccount()
+        ReliabilityLog.persistenceEvent("replication-engine-account-check-completed", detail: scopeName)
         if let engine { return engine }
         var configuration = CKSyncEngine.Configuration(
             database: scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase,
@@ -1440,8 +1450,12 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return created
     }
 
+    var canReuse: Bool { !stopped && !storageFailure && authorizationIsCurrent() }
+
+    private var scopeName: String { scope.shared ? "shared" : "owned" }
+
     private func verifyAccount() async throws {
-        guard !stopped, !storageFailure else { throw HerdTransferError.unavailable }
+        guard canReuse else { throw HerdTransferError.unavailable }
         let status = try await cloud.accountStatus()
         if status == .temporarilyUnavailable || status == .couldNotDetermine {
             throw CloudKitStoreAccessError.accountTemporarilyUnavailable
@@ -1453,7 +1467,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         }
         let user = try await cloud.userRecordID()
         let digest = Data(SHA256.hash(data: Data(user.recordName.utf8)))
-        guard !stopped, !storageFailure else { throw HerdTransferError.unavailable }
+        guard canReuse else { throw HerdTransferError.unavailable }
         guard digest == scope.accountDigest else {
             stopped = true
             accountInvalidated()
@@ -1651,6 +1665,64 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return pending
     }
 
+    // Keep the transport serialized until CloudKit actually returns, even
+    // after requesting cancellation. Never start another engine operation
+    // over a possibly unfinished transfer.
+    private func performEngineOperation(
+        _ engine: CKSyncEngine, operation: String,
+        request: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        lastEngineProgress = clock.now
+        engineStalled = false
+        defer { lastEngineProgress = nil }
+        ReliabilityLog.persistenceEvent("replication-" + operation + "-started", detail: scopeName)
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { try await request() }
+                group.addTask { try await self.cancelStalledOperation(engine) }
+                defer { group.cancelAll() }
+                _ = try await group.next()
+            }
+        } catch {
+            if engineStalled { throw HerdTransferError.stalled }
+            throw error
+        }
+        if engineStalled { throw HerdTransferError.stalled }
+        ReliabilityLog.persistenceEvent("replication-" + operation + "-completed", detail: scopeName)
+    }
+
+    private func cancelStalledOperation(_ engine: CKSyncEngine) async throws {
+        while true {
+            try await Task.sleep(for: .seconds(15))
+            guard self.engine === engine, let lastEngineProgress else { return }
+            // Allow large imports to keep running while events are arriving.
+            guard clock.now - lastEngineProgress >= .seconds(120) else { continue }
+            engineStalled = true
+            ReliabilityLog.persistenceEvent("replication-engine-stalled", detail: scopeName)
+            await engine.cancelOperations()
+            throw HerdTransferError.stalled
+        }
+    }
+
+    private func operationGroup(_ operation: String) -> CKOperationGroup {
+        let group = CKOperationGroup()
+        group.name = "yaHerd-" + scopeName + "-" + operation
+        let configuration = CKOperation.Configuration()
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 120
+        group.defaultConfiguration = configuration
+        return group
+    }
+
+    private func fetchChanges(using engine: CKSyncEngine) async throws {
+        var options = CKSyncEngine.FetchChangesOptions()
+        options.operationGroup = operationGroup("fetch")
+        let request = options
+        try await performEngineOperation(engine, operation: "fetch") {
+            try await engine.fetchChanges(request)
+        }
+    }
+
     /// Fetch then reconcile through the caller before any send. A successful
     /// complete fetch makes missing remote zones distinguishable from an
     /// interrupted fetch. Existing owned records remain untouched.
@@ -1665,7 +1737,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         if !needsFullRefresh {
             let engine = try await verifiedEngine()
             do {
-                try await engine.fetchChanges()
+                try await fetchChanges(using: engine)
             } catch {
                 guard needsFullRefresh, (error as? CKError)?.code == .changeTokenExpired else { throw error }
             }
@@ -1673,14 +1745,16 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         if needsFullRefresh {
             try await beginFullRefresh()
             let engine = try await verifiedEngine()
-            try await engine.fetchChanges()
+            try await fetchChanges(using: engine)
         }
         try await verifyAccount()
         // Only a successful per-zone completion establishes a fetched
         // existing zone. The explicit inventory below establishes absence
         // for a newly requested owned zone, never for a previously seen one.
         let database = scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase
+        ReliabilityLog.persistenceEvent("replication-zone-inventory-started", detail: scopeName)
         let remoteZones = try await database.allRecordZones()
+        ReliabilityLog.persistenceEvent("replication-zone-inventory-completed", detail: scopeName)
         let available = Set(remoteZones.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
         try await verifyAccount()
         olderCloudFormatPresent = remoteZones.contains {
@@ -1807,7 +1881,12 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         guard !zones.isEmpty || !changes.isEmpty else { return }
         if !zones.isEmpty { engine.state.add(pendingDatabaseChanges: zones) }
         if !changes.isEmpty { engine.state.add(pendingRecordZoneChanges: changes) }
-        try await engine.sendChanges()
+        var options = CKSyncEngine.SendChangesOptions()
+        options.operationGroup = operationGroup("send")
+        let request = options
+        try await performEngineOperation(engine, operation: "send") {
+            try await engine.sendChanges(request)
+        }
         try await verifyAccount()
         guard !storageFailure else { throw HerdTransferError.invalidState }
     }
@@ -1983,38 +2062,31 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     }
 
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
-        guard engine === syncEngine, !stopped, !storageFailure else { return }
+        guard engine === syncEngine, canReuse else { return }
+        if lastEngineProgress != nil { lastEngineProgress = clock.now }
         do {
             switch event {
             case .accountChange(let change):
-                // A fresh engine can report sign-in to the same account that
-                // was verified before construction. Retiring it here prevents
-                // its first fetch/state update and repeats on every retry.
+                // The event contains the exact CloudKit user identity. The
+                // explicit fetch/send verifies the account before and after
+                // the operation; awaiting another CloudKit request inside
+                // this serial delegate callback delays engine completion.
                 if Self.matchesVerifiedSignIn(change.changeType, digest: scope.accountDigest) {
-                    do {
-                        try await verifyAccount()
-                        guard engine === syncEngine else { return }
-                        // An account event resets CloudKit's cursor. Rebuild
-                        // previously observed remote graphs before reconciling;
-                        // keep pending writes and the acknowledged ancestor.
-                        var candidate = state
-                        for zone in Array(candidate.zones.keys) {
-                            guard var entry = candidate.zones[zone], !entry.removed,
-                                  !entry.blocked, entry.refreshRequired != true,
-                                  !entry.remote.isEmpty || entry.acknowledged != nil else { continue }
-                            entry.refreshRequired = true
-                            entry.fetched = false
-                            candidate.zones[zone] = entry
-                        }
-                        if candidate.zones != state.zones { try persist(candidate) }
-                        ReliabilityLog.persistenceEvent("replication-engine-verified-sign-in")
-                        return
-                    } catch {
-                        ReliabilityLog.persistenceFailure("replication-engine-sign-in", error: error)
+                    var candidate = state
+                    for zone in Array(candidate.zones.keys) {
+                        guard var entry = candidate.zones[zone], !entry.removed,
+                              !entry.blocked, entry.refreshRequired != true,
+                              !entry.remote.isEmpty || entry.acknowledged != nil else { continue }
+                        entry.refreshRequired = true
+                        entry.fetched = false
+                        candidate.zones[zone] = entry
                     }
+                    if candidate.zones != state.zones { try persist(candidate) }
+                    ReliabilityLog.persistenceEvent("replication-engine-verified-sign-in", detail: scopeName)
+                    return
                 }
-                // Sign-out, another account, unknown events or failed
-                // re-verification never authorize transfer or cached access.
+                // Sign-out, another account and unknown events never
+                // authorize transfer or cached access.
                 stopped = true
                 accountInvalidated()
                 ReliabilityLog.persistenceEvent("replication-engine-account-invalidated")
@@ -2177,9 +2249,11 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     func nextRecordZoneChangeBatch(
         _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        guard engine === syncEngine, !stopped, !storageFailure else { return nil }
+        guard engine === syncEngine, canReuse, !engineStalled else { return nil }
+        if lastEngineProgress != nil { lastEngineProgress = clock.now }
         do { try await verifyAccount() }
         catch { return nil }
+        guard engine === syncEngine, canReuse, !engineStalled else { return nil }
         // Root-last initial publication: a second device cannot mistake a
         // partially uploaded set of children for a ready Herd. Bound batches
         // keep individual requests under CloudKit's operation limits.
@@ -2494,7 +2568,8 @@ final class HerdReplicationAccess: Sendable {
 
     func report(start: Date, owned: HerdImportState, shared: HerdImportState,
                 olderCloudFormatPresent: Bool, generation: UInt64,
-                verificationError: CloudKitStoreAccessError? = nil) {
+                verificationError: CloudKitStoreAccessError? = nil,
+                ownedIssue: CloudStoreActivity.Issue? = nil, sharedIssue: CloudStoreActivity.Issue? = nil) {
         state.withLock {
             guard $0.generation == generation else { return }
             $0.verificationError = verificationError
@@ -2504,10 +2579,10 @@ final class HerdReplicationAccess: Sendable {
             // A conflict without a readable cached root is still a failure;
             // its record details are withheld until that root is authorized.
             let sharedState: HerdImportState = $0.sharedConflicts.isEmpty ? shared : .failed
-            $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState)
-            $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState)
-            $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState)
-            $0.shared.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState)
+            $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState, issue: ownedIssue)
+            $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState, issue: sharedIssue)
+            $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState, issue: ownedIssue)
+            $0.shared.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState, issue: sharedIssue)
             // Transfer failures never block authorized local Herd access.
             if ownedState == .failed || sharedState == .failed {
                 $0.status = .failed

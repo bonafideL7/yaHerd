@@ -91,6 +91,28 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [owned.id])
     }
 
+    func testStalledTransferReportsServiceIssueWithoutBlockingOwnedRecords() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let access = try XCTUnwrap(assembly.contextFactory.replicationAccess)
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
+        let owned = try await repository.createOwnedHerd(named: "Offline")
+        let generation = access.generation
+
+        access.report(start: Date(), owned: .failed, shared: .waiting,
+                      olderCloudFormatPresent: false, generation: generation, ownedIssue: .service)
+        XCTAssertEqual(access.activity.owned?.importing?.issue, .service)
+        XCTAssertEqual(access.activity.shared?.importing?.state, .waiting)
+        XCTAssertEqual(access.activity.accessState, .failed)
+        XCTAssertFalse(access.activity.accessState.blocksHerdAccess)
+        XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [owned.id])
+
+        access.invalidate()
+        access.report(start: Date(), owned: .failed, shared: .failed,
+                      olderCloudFormatPresent: false, generation: access.generation)
+        XCTAssertNil(access.activity.owned?.importing?.issue)
+        XCTAssertTrue(access.activity.accountVerificationDeferred)
+    }
+
     func testPastureWritesEnforceInputRulesAndPreserveExpectedState() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()

@@ -605,6 +605,8 @@ actor HerdReplicationPass {
     }
 
     func synchronize(generation: UInt64) async throws -> Set<UUID> {
+        guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
+        ReliabilityLog.persistenceEvent("replication-pass-started", detail: shared ? "shared" : "owned")
         if !shared {
             let localIDs = try await contextFactory.replicationHerdIDs(shared: false)
             let known = Set(await transport.knownZones())
@@ -612,6 +614,7 @@ actor HerdReplicationPass {
                 try await transport.register(.owned(id), allowCreation: true)
             }
         }
+        guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
         try await transport.fetch()
         var pendingFailures = Set<UUID>()
         var writable = Set<HerdTransferZone>()
@@ -735,7 +738,8 @@ actor HerdReplicationSession {
     private func prepare() async throws -> Active {
         guard !stopped else { throw HerdTransferError.unavailable }
         let generation = access.generation
-        if let active, active.generation == generation, access.isAuthorized(generation) {
+        if let active, active.generation == generation, access.isAuthorized(generation),
+           await active.owned.canReuse, await active.shared.canReuse {
             try await active.owned.verifySession()
             return active
         }
@@ -750,16 +754,19 @@ actor HerdReplicationSession {
         guard !stopped else { throw CancellationError() }
         try access.establish(authorization, generation: generation)
         let projection = access
+        let isCurrent: @Sendable () -> Bool = {
+            projection.isAuthorized(generation)
+        }
         let invalidate: @Sendable () -> Void = {
             projection.invalidate(generation: generation)
         }
         let owned = try HerdRecordTransport(
             storeURL: access.privateURL, storeIdentity: access.ownedStoreID, authorization: authorization,
-            shared: false, accountInvalidated: invalidate
+            shared: false, authorizationIsCurrent: isCurrent, accountInvalidated: invalidate
         )
         let shared = try HerdRecordTransport(
             storeURL: access.privateURL, storeIdentity: access.sharedStoreID, authorization: authorization,
-            shared: true, accountInvalidated: invalidate
+            shared: true, authorizationIsCurrent: isCurrent, accountInvalidated: invalidate
         )
         let created = Active(generation: generation, owned: owned, shared: shared)
         active = created
@@ -768,6 +775,7 @@ actor HerdReplicationSession {
 
     func synchronize(userInitiated: Bool = false) async {
         if userInitiated {
+            ReliabilityLog.persistenceEvent("replication-manual-retry", detail: busy ? "waiting for active operation" : "starting")
             do { try await acquireInteractive() }
             catch { return }
         } else {
@@ -779,21 +787,31 @@ actor HerdReplicationSession {
         let generation = access.generation
         var ownedState: HerdImportState = .failed
         var sharedState: HerdImportState = .failed
+        var ownedIssue: CloudStoreActivity.Issue?
+        var sharedIssue: CloudStoreActivity.Issue?
         var verificationError: CloudKitStoreAccessError?
         do {
+            ReliabilityLog.persistenceEvent("replication-session-preparing")
             let session = try await prepare()
+            ReliabilityLog.persistenceEvent("replication-session-prepared")
             let owned = HerdReplicationPass(contextFactory: contextFactory, transport: session.owned, access: access, shared: false)
             let shared = HerdReplicationPass(contextFactory: contextFactory, transport: session.shared, access: access, shared: true)
             do {
                 let pending = try await owned.synchronize(generation: session.generation)
                 ownedState = pending.isEmpty ? .complete : .waiting
             } catch is CancellationError { throw CancellationError() }
-              catch { ReliabilityLog.persistenceFailure("owned-replication", error: error) }
+              catch {
+                if (error as? HerdTransferError) == .stalled { ownedIssue = .service }
+                ReliabilityLog.persistenceFailure("owned-replication", error: error)
+            }
             do {
                 let pending = try await shared.synchronize(generation: session.generation)
                 sharedState = pending.isEmpty ? .complete : .waiting
             } catch is CancellationError { throw CancellationError() }
-              catch { ReliabilityLog.persistenceFailure("shared-replication", error: error) }
+              catch {
+                if (error as? HerdTransferError) == .stalled { sharedIssue = .service }
+                ReliabilityLog.persistenceFailure("shared-replication", error: error)
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -808,7 +826,7 @@ actor HerdReplicationSession {
         let olderShared = await active?.shared.olderCloudFormatPresent ?? false
         access.report(start: start, owned: ownedState, shared: sharedState,
                       olderCloudFormatPresent: olderOwned || olderShared, generation: generation,
-                      verificationError: verificationError)
+                      verificationError: verificationError, ownedIssue: ownedIssue, sharedIssue: sharedIssue)
         contextFactory.historyWakeups?.requestProcessing()
     }
 
