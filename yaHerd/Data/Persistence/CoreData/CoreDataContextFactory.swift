@@ -34,11 +34,11 @@ final class CoreDataContextFactory: Sendable {
         }
     }
 
-    func synchronizeReplication() async {
+    func synchronizeReplication(userInitiated: Bool = false) async {
         do {
             try beginNativeOperation()
             defer { endNativeOperation() }
-            await session()?.synchronize()
+            await session()?.synchronize(userInitiated: userInitiated)
         } catch { }
     }
 

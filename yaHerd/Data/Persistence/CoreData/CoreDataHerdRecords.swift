@@ -751,7 +751,7 @@ actor HerdReplicationSession {
         try access.establish(authorization, generation: generation)
         let projection = access
         let invalidate: @Sendable () -> Void = {
-            if projection.isAuthorized(generation) { projection.invalidate() }
+            projection.invalidate(generation: generation)
         }
         let owned = try HerdRecordTransport(
             storeURL: access.privateURL, storeIdentity: access.ownedStoreID, authorization: authorization,
@@ -766,14 +766,20 @@ actor HerdReplicationSession {
         return created
     }
 
-    func synchronize() async {
-        guard !busy, !stopped else { return }
-        busy = true
+    func synchronize(userInitiated: Bool = false) async {
+        if userInitiated {
+            do { try await acquireInteractive() }
+            catch { return }
+        } else {
+            guard !busy, !stopped else { return }
+            busy = true
+        }
         defer { busy = false }
         let start = Date()
         let generation = access.generation
         var ownedState: HerdImportState = .failed
         var sharedState: HerdImportState = .failed
+        var verificationError: CloudKitStoreAccessError?
         do {
             let session = try await prepare()
             let owned = HerdReplicationPass(contextFactory: contextFactory, transport: session.owned, access: access, shared: false)
@@ -791,14 +797,18 @@ actor HerdReplicationSession {
         } catch is CancellationError {
             return
         } catch {
-            if let account = error as? CloudKitStoreAccessError,
-               account == .differentAccount || account == .accountUnavailable { access.invalidate() }
+            verificationError = error as? CloudKitStoreAccessError
+            if let account = verificationError,
+               account == .differentAccount || account == .accountUnavailable {
+                access.invalidate(generation: generation, verificationError: account)
+            }
             ReliabilityLog.persistenceFailure("replication-session", error: error)
         }
         let olderOwned = await active?.owned.olderCloudFormatPresent ?? false
         let olderShared = await active?.shared.olderCloudFormatPresent ?? false
         access.report(start: start, owned: ownedState, shared: sharedState,
-                      olderCloudFormatPresent: olderOwned || olderShared, generation: generation)
+                      olderCloudFormatPresent: olderOwned || olderShared, generation: generation,
+                      verificationError: verificationError)
         contextFactory.historyWakeups?.requestProcessing()
     }
 

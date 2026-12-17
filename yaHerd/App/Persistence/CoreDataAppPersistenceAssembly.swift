@@ -32,8 +32,8 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
         try await assembly.contextFactory.restoreOwnedBackup(archive)
     }
 
-    func synchronizeReplication() async {
-        await assembly.contextFactory.synchronizeReplication()
+    func synchronizeReplication(userInitiated: Bool = false) async {
+        await assembly.contextFactory.synchronizeReplication(userInitiated: userInitiated)
     }
 
     func closeForRuntimeReload() async -> Bool {
