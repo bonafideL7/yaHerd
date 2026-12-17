@@ -199,6 +199,15 @@ private struct StorageActivityView: View {
         List {
             syncSection
             if !dataAccessMode.isRecoveryMode,
+               storageActivity?.snapshot.cloud?.olderCloudFormatPresent == true {
+                Section {
+                    Label("Earlier development iCloud format", systemImage: "exclamationmark.icloud")
+                    Text("Older native-mirroring zones remain untouched. Owned local records can synchronize in the new format. Earlier cloud-only records and invitations are not converted automatically.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if !dataAccessMode.isRecoveryMode,
                storageActivity?.snapshot.cloud?.accessState.blocksHerdAccess == false,
                let herdDirectory,
                herdDirectory.observedIntegrityConflicts > 0 || herdDirectory.observedIncompleteRecords > 0 {
@@ -619,9 +628,6 @@ private struct StorageStatusPresentation {
         }
         if [cloud.owned, cloud.shared].compactMap({ $0 }).contains(where: { !$0.reconciliationConflicts.isEmpty }) {
             return Self(title: "Herd sync conflict", guidance: "Conflicting changes require review in Synchronization Details. Local records are retained and other Herds can continue syncing.", symbol: "exclamationmark.icloud", requiresAttention: true)
-        }
-        if cloud.olderCloudFormatPresent {
-            return Self(title: "Earlier development iCloud format", guidance: "Older native-mirroring zones remain untouched. Owned local records are retained and can synchronize in the new format. Earlier cloud-only records and invitations are not converted automatically.", symbol: "exclamationmark.icloud", requiresAttention: true)
         }
         let outcomes = [cloud.owned, cloud.shared].compactMap { $0 }.flatMap {
             [$0.setup, $0.importing, $0.exporting].compactMap { $0 }
