@@ -93,16 +93,17 @@ final class StorageActivityController {
     private(set) var snapshot: StorageActivitySnapshot
     let activePreference: ICloudStoragePreference
     private(set) var restartRequested = false
+    private(set) var isRetrying = false
     var startupStatus: StorageStartupStatus?
 
     @ObservationIgnored private let assembly: any PersistenceAssembly
-    @ObservationIgnored private let retryStorage: @MainActor () -> Void
+    @ObservationIgnored private let retryStorage: @MainActor () async -> Void
     @ObservationIgnored private let mutationCenter: ApplicationMutationCenter
 
     init(
         assembly: any PersistenceAssembly, activePreference: ICloudStoragePreference,
         mutationCenter: ApplicationMutationCenter,
-        startupStatus: StorageStartupStatus? = nil, retryStorage: @escaping @MainActor () -> Void = {}
+        startupStatus: StorageStartupStatus? = nil, retryStorage: @escaping @MainActor () async -> Void = {}
     ) {
         self.assembly = assembly
         self.activePreference = activePreference
@@ -133,8 +134,12 @@ final class StorageActivityController {
     }
 
     func retryPendingStorage() {
-        guard startupStatus?.isChecking != true else { return }
-        retryStorage()
+        guard startupStatus?.isChecking != true, !isRetrying else { return }
+        isRetrying = true
+        Task { @MainActor in
+            defer { isRetrying = false; refresh() }
+            await retryStorage()
+        }
     }
 
     /// The existing runtime owns storage changes; confirmation requests a

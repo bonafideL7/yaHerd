@@ -48,6 +48,37 @@ final class LocalHerdPersistenceTests: XCTestCase {
         )
     }
 
+    func testReplicationVerificationFailurePreservesOwnedAccessAndRejectsStaleResults() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let access = try XCTUnwrap(assembly.contextFactory.replicationAccess)
+        let repository = CoreDataHerdRepository(selection: AppCurrentHerdSelection(), assembly: assembly)
+        let owned = try await repository.createOwnedHerd(named: "Offline")
+        let originalGeneration = access.generation
+
+        access.invalidate(generation: originalGeneration, verificationError: .differentAccount)
+        XCTAssertTrue(access.activity.accountVerificationDeferred)
+        XCTAssertEqual(access.activity.accountVerificationError, .differentAccount)
+        XCTAssertFalse(access.activity.accessState.blocksHerdAccess)
+        XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [owned.id])
+
+        // An obsolete attempt must not replace a newer account event or grant access.
+        access.invalidate()
+        let currentGeneration = access.generation
+        access.invalidate(generation: originalGeneration, verificationError: .differentAccount)
+        access.report(start: Date(), owned: .complete, shared: .complete,
+                      olderCloudFormatPresent: false, generation: originalGeneration)
+        XCTAssertEqual(access.generation, currentGeneration)
+        XCTAssertNil(access.activity.accountVerificationError)
+        XCTAssertTrue(access.activity.accountVerificationDeferred)
+
+        access.report(start: Date(), owned: .failed, shared: .failed,
+                      olderCloudFormatPresent: false, generation: currentGeneration,
+                      verificationError: .accountTemporarilyUnavailable)
+        XCTAssertEqual(access.activity.accountVerificationError, .accountTemporarilyUnavailable)
+        XCTAssertFalse(access.activity.accessState.blocksHerdAccess)
+        XCTAssertEqual(try repository.fetchAccessibleHerds().map(\.id), [owned.id])
+    }
+
     func testPastureWritesEnforceInputRulesAndPreserveExpectedState() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()

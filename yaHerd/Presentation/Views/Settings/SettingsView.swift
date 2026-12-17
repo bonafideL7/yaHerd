@@ -290,9 +290,16 @@ private struct StorageActivityView: View {
             if storageActivity?.startupStatus?.isChecking == false ||
                 (storageActivity?.startupStatus == nil && preference.isEnabled &&
                  storageActivity?.snapshot.cloud != nil) {
-                Button(storageActivity?.startupStatus?.canResumeMirroring == true ? "Resume iCloud Sync" : "Retry iCloud Connection") {
+                Button {
                     storageActivity?.retryPendingStorage()
+                } label: {
+                    if storageActivity?.isRetrying == true {
+                        ProgressView("Retrying iCloud Connection")
+                    } else {
+                        Text(storageActivity?.startupStatus?.canResumeMirroring == true ? "Resume iCloud Sync" : "Retry iCloud Connection")
+                    }
                 }
+                .disabled(storageActivity?.isRetrying == true)
             }
         } header: {
             Text("Synchronization")
@@ -473,9 +480,16 @@ private struct StorageDiagnosticsView: View {
                     Text("For a field conflict, compare the values and agree with other Herd members on the correct value. Use the normal record editor on this device to match iCloud, or ask an authorized editor on another device to make the agreed correction. Then retry synchronization. For deletion or missing-history conflicts, confirm the record history with the owner before changing anything. Do not delete records to clear a warning.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Button("Retry Synchronization") {
+                    Button {
                         storageActivity?.retryPendingStorage()
+                    } label: {
+                        if storageActivity?.isRetrying == true {
+                            ProgressView("Retrying Synchronization")
+                        } else {
+                            Text("Retry Synchronization")
+                        }
                     }
+                    .disabled(storageActivity?.isRetrying == true)
                 }
             } else {
                 Text("Store activity unavailable")
@@ -584,6 +598,23 @@ private struct StorageStatusPresentation {
             return Self(title: "Sync off", guidance: "Records are saved on this device only. Enable iCloud to synchronize with other devices or join shared Herds.", symbol: "icloud.slash")
         }
         if cloud.accountVerificationDeferred {
+            if let error = cloud.accountVerificationError {
+                let title: String
+                switch error {
+                case .differentAccount: title = "Original Apple Account required"
+                case .accountUnavailable: title = "iCloud account unavailable"
+                case .accountTemporarilyUnavailable: title = "iCloud temporarily unavailable"
+                default: title = "iCloud account verification failed"
+                }
+                let guidance = error == .differentAccount
+                    ? "Owned Herds remain available on this device. Sign in to the original Apple Account and retry. Shared Herds and transfers remain unavailable until verified."
+                    : "Owned Herds remain available on this device. " + error.localizedDescription
+                return Self(title: title, guidance: guidance,
+                            symbol: "exclamationmark.icloud", requiresAttention: true)
+            }
+            if cloud.accessState == .failed {
+                return Self(title: "iCloud verification failed", guidance: "Owned Herds remain available on this device. Retry the connection to verify the account and resume synchronization.", symbol: "exclamationmark.icloud", requiresAttention: true)
+            }
             return Self(title: "Waiting for iCloud", guidance: "Available Herd records remain usable on this device. Account verification and synchronization will resume when iCloud is available.", symbol: "icloud.slash", requiresAttention: true)
         }
         if [cloud.owned, cloud.shared].compactMap({ $0 }).contains(where: { !$0.reconciliationConflicts.isEmpty }) {

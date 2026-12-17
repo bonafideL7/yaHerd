@@ -494,6 +494,7 @@ struct CloudStorageActivity: Equatable, Sendable {
     let owned: CloudStoreActivity?
     let shared: CloudStoreActivity?
     var accountVerificationDeferred = false
+    var accountVerificationError: CloudKitStoreAccessError? = nil
     var olderCloudFormatPresent = false
 }
 
@@ -2232,6 +2233,7 @@ final class HerdReplicationAccess: Sendable {
         var ownedConflicts: [HerdTransferZone: HerdReconciliationConflict] = [:]
         var sharedConflicts: [HerdTransferZone: HerdReconciliationConflict] = [:]
         var status: HerdImportState = .waiting
+        var verificationError: CloudKitStoreAccessError?
         var olderCloudFormatPresent = false
     }
 
@@ -2274,11 +2276,14 @@ final class HerdReplicationAccess: Sendable {
         }
     }
 
-    func invalidate(notify: Bool = true) {
-        state.withLock {
+    func invalidate(notify: Bool = true, generation: UInt64? = nil,
+                    verificationError: CloudKitStoreAccessError? = nil) {
+        let invalidated = state.withLock {
+            if let generation, $0.generation != generation { return false }
             $0.generation &+= 1
             $0.authorized = false
             $0.status = .waiting
+            $0.verificationError = verificationError
             $0.ownedConflicts.removeAll()
             $0.sharedConflicts.removeAll()
             if var ledger = $0.ledger {
@@ -2291,8 +2296,9 @@ final class HerdReplicationAccess: Sendable {
                     try? FileManager.default.removeItem(at: url)
                 }
             }
+            return true
         }
-        if notify { publish() }
+        if invalidated && notify { publish() }
     }
 
     func establish(_ authorization: CloudMirroringAuthorization, generation: UInt64) throws {
@@ -2310,6 +2316,7 @@ final class HerdReplicationAccess: Sendable {
             try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             $0.ledger = ledger
             $0.authorized = true
+            $0.verificationError = nil
         }
         publish()
     }
@@ -2446,14 +2453,17 @@ final class HerdReplicationAccess: Sendable {
             }
             return CloudStorageActivity(accessState: $0.status, owned: owned, shared: shared,
                                         accountVerificationDeferred: !$0.authorized,
+                                        accountVerificationError: $0.verificationError,
                                         olderCloudFormatPresent: $0.olderCloudFormatPresent)
         }
     }
 
     func report(start: Date, owned: HerdImportState, shared: HerdImportState,
-                olderCloudFormatPresent: Bool, generation: UInt64) {
+                olderCloudFormatPresent: Bool, generation: UInt64,
+                verificationError: CloudKitStoreAccessError? = nil) {
         state.withLock {
             guard $0.generation == generation else { return }
+            $0.verificationError = verificationError
             let end = Date()
             $0.olderCloudFormatPresent = olderCloudFormatPresent
             let ownedState: HerdImportState = $0.ownedConflicts.isEmpty ? owned : .failed

@@ -745,7 +745,18 @@ private struct RunningAppView: View {
         self._storageActivity = State(initialValue: StorageActivityController(
             assembly: runtime.persistenceLifetime, activePreference: runtime.activePreference,
             mutationCenter: runtime.dependencies.applicationMutationCenter,
-            startupStatus: startupStatus ?? runtime.cloudStartupStatus, retryStorage: restartStorage
+            startupStatus: startupStatus ?? runtime.cloudStartupStatus,
+            retryStorage: {
+                if runtime.activePreference == applicationSettings.iCloudStoragePreference,
+                   runtime.cloudStartupStatus == nil,
+                   !runtime.dataAccessMode.isRecoveryMode,
+                   let persistence = runtime.persistenceLifetime as? CoreDataAppPersistenceAssembly,
+                   persistence.usesReplication {
+                    await persistence.synchronizeReplication(userInitiated: true)
+                } else {
+                    restartStorage()
+                }
+            }
         ))
         self._herdSharing = State(initialValue: HerdSharingController(assembly: runtime.persistenceLifetime))
         self._herdAuthorization = State(initialValue: SelectedHerdAuthorizationController(
