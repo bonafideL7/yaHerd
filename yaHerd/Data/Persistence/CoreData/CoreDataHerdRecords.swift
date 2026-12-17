@@ -767,9 +767,8 @@ actor HerdReplicationSession {
     }
 
     func synchronize() async {
-        do {
-            try await acquireInteractive()
-        } catch { return }
+        guard !busy, !stopped else { return }
+        busy = true
         defer { busy = false }
         let start = Date()
         let generation = access.generation
