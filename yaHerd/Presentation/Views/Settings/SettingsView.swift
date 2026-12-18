@@ -1062,30 +1062,7 @@ struct HerdDirectoryView: View {
         } message: {
             Text("Your access will be removed. The owner's Herd and other participants' access are not deleted. Unsynced changes may not reach the owner.")
         }
-        .confirmationDialog(
-            "Permanently delete this Herd?",
-            isPresented: $showsDeleteConfirmation,
-            titleVisibility: .visible,
-            presenting: deleteTarget
-        ) { herd in
-            Button("Delete Herd and All Records", role: .destructive) {
-                guard canDeleteCurrentHerd,
-                      directory.selectedHerd?.rootIdentity == herd.rootIdentity else { return }
-                deleteTarget = nil
-                deletionTask = Task { @MainActor in
-                    defer { deletionTask = nil }
-                    do {
-                        try await directory.deleteOwnedHerd(expectedRoot: herd)
-                        if draftHerd?.rootIdentity == herd.rootIdentity { draftHerd = nil }
-                    } catch {
-                        directory.report(error)
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) { deleteTarget = nil }
-        } message: { herd in
-            Text("This permanently deletes \"\(herd.name)\" and its animals, pastures, records and history. If synced, the Herd is removed from iCloud and other devices lose access when they reconnect. This cannot be undone in yaHerd.")
-        }
+        
         .alert("Sharing Unavailable", isPresented: Binding(
             get: { sharing?.errorMessage != nil },
             set: { if !$0 { sharing?.errorMessage = nil } }
@@ -1518,6 +1495,30 @@ struct HerdDirectoryView: View {
                         Label("Delete Herd", systemImage: "trash")
                     }
                     .disabled(!canDeleteCurrentHerd)
+                    .confirmationDialog(
+                        "Permanently delete this Herd?",
+                        isPresented: $showsDeleteConfirmation,
+                        titleVisibility: .visible,
+                        presenting: deleteTarget
+                    ) { herd in
+                        Button("Delete Herd and All Records", role: .destructive) {
+                            guard canDeleteCurrentHerd,
+                                  directory.selectedHerd?.rootIdentity == herd.rootIdentity else { return }
+                            deleteTarget = nil
+                            deletionTask = Task { @MainActor in
+                                defer { deletionTask = nil }
+                                do {
+                                    try await directory.deleteOwnedHerd(expectedRoot: herd)
+                                    if draftHerd?.rootIdentity == herd.rootIdentity { draftHerd = nil }
+                                } catch {
+                                    directory.report(error)
+                                }
+                            }
+                        }
+                        Button("Cancel", role: .cancel) { deleteTarget = nil }
+                    } message: { herd in
+                        Text("This permanently deletes \"\(herd.name)\" and its animals, pastures, records and history. If synced, the Herd is removed from iCloud and other devices lose access when they reconnect. This cannot be undone in yaHerd.")
+                    }
                 }
             } footer: {
                 if storageActivity?.activePreference.isPaused == true {
