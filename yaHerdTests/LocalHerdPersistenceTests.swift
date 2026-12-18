@@ -496,9 +496,31 @@ final class LocalHerdPersistenceTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? HerdRepositoryError, .deletionNotAuthorized)
         }
+        let navigation = AppNavigationState()
+        navigation.resetForHerdChange(to: deleted.id, rootIdentity: target.rootIdentity)
+        navigation.selectedTab = .herd
+        navigation.herdRouter.openAnimal(calfID)
+        navigation.herdRouter.searchText = "old herd"
+        navigation.herdRouter.searchPath = [.pasture(pasture.id)]
+        navigation.present(.settings)
+        navigation.isHerdDirectoryVisible = true
+
+        let revision = selection.selectionRevision
         try await directory.deleteOwnedHerd(expectedRoot: target)
         XCTAssertEqual(directory.herds.map(\.id), [retained.id])
-        XCTAssertNil(selection.currentHerdID)
+        XCTAssertEqual(selection.currentHerdID, retained.id)
+        XCTAssertEqual(selection.selectedRootIdentity, other.rootIdentity)
+        XCTAssertNotEqual(selection.selectionRevision, revision)
+        XCTAssertEqual(directory.deletionSelectionRevision, selection.selectionRevision)
+        navigation.resetForHerdChange(
+            to: selection.currentHerdID, rootIdentity: selection.selectedRootIdentity,
+            force: true, allowHerdDirectoryToRemainOpen: true
+        )
+        XCTAssertEqual(navigation.presentedSheet, .settings)
+        XCTAssertEqual(navigation.selectedTab, .home)
+        XCTAssertTrue(navigation.herdRouter.path.isEmpty)
+        XCTAssertTrue(navigation.herdRouter.searchPath.isEmpty)
+        XCTAssertTrue(navigation.herdRouter.searchText.isEmpty)
         let afterDeleted = try await factory.captureReplicationHerd(deleted.id, shared: false)
         let afterRetained = try await factory.captureReplicationHerd(retained.id, shared: false)
         XCTAssertNil(afterDeleted)
@@ -518,11 +540,69 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertEqual(counts[CDPasture.coreDataEntityName], 0)
         XCTAssertEqual(counts[CDHealthRecord.coreDataEntityName], 0)
 
-        try directory.selectHerd(id: retained.id)
         try await directory.deleteOwnedHerd(expectedRoot: other)
         XCTAssertTrue(directory.herds.isEmpty)
         XCTAssertNil(selection.currentHerdID)
+        XCTAssertTrue(directory.canCreateHerd)
+        XCTAssertEqual(directory.deletionSelectionRevision, selection.selectionRevision)
+        navigation.resetForHerdChange(
+            to: selection.currentHerdID, rootIdentity: selection.selectedRootIdentity,
+            force: true, allowHerdDirectoryToRemainOpen: true
+        )
+        XCTAssertEqual(navigation.presentedSheet, .settings)
         XCTAssertTrue(try repository.fetchAccessibleHerds().isEmpty)
+    }
+
+    func testDeletionFallbackSkipsHerdThatFailsReadiness() async throws {
+        let assembly = try await makeAssembly()
+        let selection = AppCurrentHerdSelection()
+        let repository = CoreDataHerdRepository(selection: selection, assembly: assembly)
+        var unreadyID: UUID?
+        let directory = HerdDirectoryController(
+            repository: repository, selection: selection,
+            validateReadiness: { herd in
+                if herd.id == unreadyID { throw HerdRepositoryError.missingHerd }
+            }
+        )
+        let deleted = try await directory.createOwnedHerd(named: "Delete")
+        _ = try await directory.createOwnedHerd(named: "First")
+        _ = try await directory.createOwnedHerd(named: "Second")
+        let target = try XCTUnwrap(directory.herds.first { $0.id == deleted.id })
+        let remaining = directory.herds.filter { $0.id != deleted.id }
+        XCTAssertEqual(remaining.count, 2)
+        unreadyID = try XCTUnwrap(remaining.first).id
+        let ready = try XCTUnwrap(remaining.last)
+        try directory.selectHerd(id: deleted.id)
+
+        try await directory.deleteOwnedHerd(expectedRoot: target)
+
+        XCTAssertEqual(selection.currentHerdID, ready.id)
+        XCTAssertEqual(selection.selectedRootIdentity, ready.rootIdentity)
+        XCTAssertEqual(directory.herds, remaining)
+    }
+
+    func testHerdDirectoryPreservationDoesNotKeepOtherPresentations() {
+        let navigation = AppNavigationState()
+        navigation.present(.settings)
+        navigation.isHerdDirectoryVisible = true
+        // Ordinary selection changes, storage restarts and blocked accounts
+        // do not request the deletion-specific presentation exception.
+        navigation.resetForHerdChange(to: nil, force: true)
+        XCTAssertNil(navigation.presentedSheet)
+
+        navigation.isHerdDirectoryVisible = false
+        navigation.present(.settings)
+        navigation.resetForHerdChange(to: nil, force: true, allowHerdDirectoryToRemainOpen: true)
+        XCTAssertNil(navigation.presentedSheet)
+
+        navigation.present(.addAnimal)
+        navigation.resetForHerdChange(to: nil, force: true, allowHerdDirectoryToRemainOpen: true)
+        XCTAssertNil(navigation.presentedSheet)
+
+        navigation.startWorkingSession()
+        navigation.resetForHerdChange(to: nil, force: true, allowHerdDirectoryToRemainOpen: true)
+        XCTAssertNil(navigation.fullScreenWorkflow)
+        XCTAssertNil(navigation.workflowRouter.route)
     }
 
     func testDeletionRecoveryCannotRunWithoutVerifiedAccount() async throws {

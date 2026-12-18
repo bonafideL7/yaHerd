@@ -24,7 +24,8 @@ private enum LiveWorkflowRevalidationPlan {
 @MainActor
 extension AppNavigationState {
     func revalidateIdentityBoundState(
-        using validator: any AppNavigationRestorationValidating
+        using validator: any AppNavigationRestorationValidating,
+        allowHerdDirectoryToRemainOpen: Bool = false
     ) {
         do {
             let currentHerdID = try validator.currentHerdID()
@@ -34,7 +35,11 @@ extension AppNavigationState {
             // UUIDs: a matching UUID in the new Herd does not identify the
             // same record, and a read failure cannot reinstate the old Herd.
             if selectedHerdID != currentHerdID || selectedHerdRootIdentity != currentRootIdentity {
-                resetForHerdChange(to: currentHerdID, rootIdentity: currentRootIdentity)
+                resetForHerdChange(
+                    to: currentHerdID,
+                    rootIdentity: currentRootIdentity,
+                    allowHerdDirectoryToRemainOpen: allowHerdDirectoryToRemainOpen
+                )
                 return
             }
             guard currentHerdID != nil, currentRootIdentity != nil else {

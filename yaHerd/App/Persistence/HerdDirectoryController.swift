@@ -52,6 +52,7 @@ final class HerdDirectoryController {
     private(set) var hasUnresolvedSharingMetadata = false
     private(set) var errorMessage: String?
     private(set) var isDeletingHerd = false
+    private(set) var deletionSelectionRevision: UInt64?
     
     private var importedIntegrity: [String: ImportedIntegritySummary] = [:]
     @ObservationIgnored private var requestInspection: (() -> UInt64)?
@@ -119,6 +120,8 @@ final class HerdDirectoryController {
     var hasObservedIntegrity: Bool { !importedIntegrity.isEmpty }
 
     var selectedHerdID: UUID? { selection.currentHerdID }
+
+    var blocksHerdAccess: Bool { readImportState().blocksHerdAccess }
 
     /// Use the store-qualified root, not a name or an application UUID alone.
     var selectedHerd: AccessibleHerd? {
@@ -211,6 +214,14 @@ final class HerdDirectoryController {
         restoring: Bool = false
     ) async throws {
         guard !isDeletingHerd else { throw HerdDirectoryError.deletionInProgress }
+        try await activateHerdWhenReady(id: id, expectedRoot: expectedRoot, restoring: restoring)
+    }
+
+    private func activateHerdWhenReady(
+        id: UUID,
+        expectedRoot: AccessibleHerd?,
+        restoring: Bool
+    ) async throws {
         if !restoring {
             accountRecoverySelection = nil
             initialRestorationPending = false
@@ -358,6 +369,7 @@ final class HerdDirectoryController {
         guard !isCreatingHerd else { throw HerdDirectoryError.creationInProgress }
 
         isDeletingHerd = true
+        deletionSelectionRevision = nil
         defer { isDeletingHerd = false }
         
         try Task.checkCancellation()
@@ -372,6 +384,9 @@ final class HerdDirectoryController {
             throw HerdRepositoryError.deletionNotAuthorized
         }
         
+        let deletedSelection = selection.snapshot
+        let wasSelected = deletedSelection.id == expectedRoot.id &&
+            deletedSelection.rootIdentity == expectedRoot.rootIdentity
         selectionGeneration &+= 1
         accountRecoverySelection = nil
         initialRestorationPending = false
@@ -393,8 +408,38 @@ final class HerdDirectoryController {
         
         selection.forgetDeletedHerd(expectedRoot)
 
-        if !refresh(reportErrors: false) {
+        // Keep the directory open across the cleared selection and a possible
+        // replacement. Record the final revision before ending the operation.
+        defer {
+            if wasSelected && selection.selectionRevision != deletedSelection.revision {
+                deletionSelectionRevision = selection.selectionRevision
+            }
+        }
+        guard refresh(reportErrors: false) else {
             errorMessage = "The Herd was deleted, but the Herd list could not be reloaded."
+            return
+        }
+        guard wasSelected, selection.currentHerdID == nil,
+              selection.selectionRevision == deletedSelection.revision &+ 1,
+              !blocksHerdAccess, !initialRestorationPending else { return }
+
+        // Inventory order is oldest first, with UUID as the tie-breaker.
+        // Use the same readiness and store-qualified authorization checks as
+        // manual selection; if a root cannot open, try the next accessible one.
+        for candidate in herds where candidate.id != expectedRoot.id {
+            do {
+                try await activateHerdWhenReady(
+                    id: candidate.id, expectedRoot: candidate, restoring: false
+                )
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, !blocksHerdAccess,
+                      selection.currentHerdID == nil,
+                      selection.selectionRevision == deletedSelection.revision &+ 1,
+                      !initialRestorationPending else { return }
+            }
         }
     }
     

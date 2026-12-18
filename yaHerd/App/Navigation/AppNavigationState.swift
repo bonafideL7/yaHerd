@@ -531,6 +531,7 @@ final class AppNavigationState {
     // Transient visibility of the actual Home navigation root. A selected
     // Home tab alone does not imply that its nested editors are closed.
     var isHomeRootVisible = false
+    var isHerdDirectoryVisible = false
     var selectedHerdID: UUID?
     var selectedHerdRootIdentity: URL?
     let herdRouter = HerdRouter()
@@ -603,7 +604,12 @@ final class AppNavigationState {
     /// Called after the selected Herd has been validated and changed by the
     /// application's authoritative Herd selection. No old record identity,
     /// modal workflow, or search filter is safe to carry across Herds.
-    func resetForHerdChange(to herdID: UUID?, rootIdentity: URL? = nil, force: Bool = false) {
+    func resetForHerdChange(
+        to herdID: UUID?,
+        rootIdentity: URL? = nil,
+        force: Bool = false,
+        allowHerdDirectoryToRemainOpen: Bool = false
+    ) {
         // A new selection revision invalidates the prior navigation even when
         // a rapid Herd A → B → A switch ends on the original UUID.
         guard force || selectedHerdID != herdID || selectedHerdRootIdentity != rootIdentity else { return }
@@ -611,7 +617,11 @@ final class AppNavigationState {
         selectedHerdRootIdentity = rootIdentity
         selectedTab = .home
         herdRouter.resetForHerdChange()
-        resetTransientPresentations()
+        // Keep the already-open directory during deletion and fallback
+        // selection. Record paths, filters and workflows are still stale.
+        let keepSettings = allowHerdDirectoryToRemainOpen &&
+            isHerdDirectoryVisible && presentedSheet == .settings
+        resetTransientPresentations(keepingSettings: keepSettings)
     }
 
     func restorationPayload() -> String? {
@@ -874,8 +884,8 @@ final class AppNavigationState {
         return snapshot
     }
 
-    private func resetTransientPresentations() {
-        presentedSheet = nil
+    private func resetTransientPresentations(keepingSettings: Bool = false) {
+        if !keepingSettings { presentedSheet = nil }
         fullScreenWorkflow = nil
         workflowRouter.reset()
     }
