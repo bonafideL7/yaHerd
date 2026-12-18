@@ -46,7 +46,6 @@ struct MainTabView: View {
         .yaherdTabViewBottomAccessory(isVisible: hasSelectedHerd && navigation.showsAnimalListAccessory) {
             HerdTabBottomAccessory()
         }
-        .appNavigationPresentations()
         .onChange(of: applicationSettings.isDashboardEnabled) { _, isEnabled in
             if !isEnabled && navigation.selectedTab == .dashboard {
                 navigation.selectedTab = .home

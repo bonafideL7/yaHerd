@@ -1062,8 +1062,17 @@ private struct RootAppView: View {
         )
     }
 
+    private var canKeepHerdDirectoryOpen: Bool {
+        !dataAccessMode.isRecoveryMode &&
+            (herdDirectory.isDeletingHerd ||
+             herdDirectory.deletionSelectionRevision == herdSelection.selectionRevision) &&
+            !herdDirectory.blocksHerdAccess &&
+            storageActivity.snapshot.cloud?.accessState.blocksHerdAccess != true
+    }
+
     var body: some View {
-        Group {
+        // Present app-scoped Settings outside the selection-keyed tab hierarchy.
+        ZStack {
             if !dataAccessMode.isRecoveryMode && herdSelection.currentHerdID != nil && (
                 !hasRestoredNavigation || navigation.selectedHerdID != herdSelection.currentHerdID ||
                 navigation.selectedHerdRootIdentity != herdSelection.selectedRootIdentity
@@ -1075,6 +1084,7 @@ private struct RootAppView: View {
                     .id(herdSelection.selectionRevision)
             }
         }
+            .appNavigationPresentations()
             .environment(navigation)
             .task(id: canAutomaticallyResumeMirroring) {
                 guard !Task.isCancelled, canAutomaticallyResumeMirroring else { return }
@@ -1128,7 +1138,8 @@ private struct RootAppView: View {
                 navigation.resetForHerdChange(
                     to: herdSelection.currentHerdID,
                     rootIdentity: herdSelection.selectedRootIdentity,
-                    force: true
+                    force: true,
+                    allowHerdDirectoryToRemainOpen: canKeepHerdDirectoryOpen
                 )
                 hasRestoredNavigation = true
                 navigationRestorationDeferred = false
@@ -1168,7 +1179,10 @@ private struct RootAppView: View {
                     retryDeferredNavigationRestoration()
                     return
                 }
-                navigation.revalidateIdentityBoundState(using: navigationRestorationValidator)
+                navigation.revalidateIdentityBoundState(
+                    using: navigationRestorationValidator,
+                    allowHerdDirectoryToRemainOpen: canKeepHerdDirectoryOpen
+                )
                 if !preservesCloudNavigation,
                    let payload = AppNavigationSceneStorageAccess.payload(
                     for: navigation,

@@ -1025,6 +1025,7 @@ struct HerdDirectoryView: View {
             deleteHerdSection
         }
         .navigationTitle("Herds")
+        .onAppear { navigation.isHerdDirectoryVisible = true }
         .sheet(item: Binding(
             get: { sharing?.presentation },
             set: { sharing?.presentation = $0 }
@@ -1125,6 +1126,7 @@ struct HerdDirectoryView: View {
             if phase == .active { directory.refresh(reportErrors: false) }
         }
         .onDisappear {
+            navigation.isHerdDirectoryVisible = false
             // Invalidate the old attempt immediately, even if its validation
             // callback does not cooperate with Task cancellation.
             validationTask?.cancel()
