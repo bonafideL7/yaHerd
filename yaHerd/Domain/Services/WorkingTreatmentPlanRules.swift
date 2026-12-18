@@ -2,27 +2,26 @@ import Foundation
 
 enum WorkingTreatmentPlanRules {
     static func validate(_ items: [WorkingTreatmentPlanItem]) throws {
-        let ids = items.map(\.id)
+        try validate(
+            ids: items.map(\.id),
+            amounts: items.map(\.suggestedDose.amount)
+        )
+    }
+
+    static func validate(_ entries: [WorkingTreatmentEntryInput]) throws {
+        try validate(
+            ids: entries.map(\.treatmentItemID),
+            amounts: entries.map(\.dose.amount)
+        )
+    }
+
+    private static func validate(ids: [UUID], amounts: [Double?]) throws {
         guard Set(ids).count == ids.count else {
             throw WorkingRepositoryError.duplicateTreatmentItemIdentifiers
         }
 
-        guard items.allSatisfy({ item in
-            guard let amount = item.suggestedDose.amount else { return true }
-            return amount >= 0
-        }) else {
-            throw WorkingRepositoryError.invalidTreatmentDose
-        }
-    }
-
-    static func validate(_ entries: [WorkingTreatmentEntryInput]) throws {
-        let entryIDs = entries.map(\.treatmentItemID)
-        guard Set(entryIDs).count == entryIDs.count else {
-            throw WorkingRepositoryError.duplicateTreatmentItemIdentifiers
-        }
-
-        guard entries.allSatisfy({ entry in
-            guard let amount = entry.dose.amount else { return true }
+        guard amounts.allSatisfy({ amount in
+            guard let amount else { return true }
             return amount >= 0
         }) else {
             throw WorkingRepositoryError.invalidTreatmentDose

@@ -20,6 +20,14 @@ Before changing production code:
 - If a fix grows into repeated workarounds, reassess the design rather than stacking patches.
 - Do not modify unrelated features or restore files or infrastructure intentionally removed by the user.
 
+## Clean Code and Clean Architecture
+
+- Respect the existing Domain, Data, App composition, and Presentation boundaries. Keep business policies in Domain, persistence and transport in Data, dependency assembly in App, and UI state/rendering in Presentation. Data must not depend on presentation frameworks; the native invitation delegate's UIKit dependency is the existing narrowly scoped exception.
+- Review functions above 40 code lines, types above 300, files above 400, cyclomatic complexity above 10, functions with more than 5 parameters, and nesting above 2. SwiftLint reports error thresholds of 75, 500, 600, 15, 7, and 3 respectively. These thresholds apply to production and test code; review large or complex SwiftUI views and view models for distinct responsibilities even below those limits.
+- Run `swiftlint lint --no-cache yaHerd yaHerdTests` with SwiftLint 0.65.1 installed before submitting changes. CI checks the entire source tree, and all error-level violations, including existing debt, block verification. Review warnings for meaningful improvements rather than mechanically splitting cohesive files.
+- Do not add suppression directives, exclusions, or raise thresholds to hide violations. Any justified exception must be explicit and reviewed. Prefer a single source of business rules, independently testable behavior, low coupling and meaningful cohesion over meeting a line count mechanically.
+- SwiftLint is a metric check, not proof of architectural correctness; reviewers must inspect dependencies, responsibilities and affected execution paths.
+
 ## Production verification
 
 Application regression tests are authorized. Restore historical tests only after reviewing their expectations and fixtures against current production behavior and user requirements. Use isolated local stores and deterministic fixtures; do not restore obsolete migration or mirroring assumptions, generated matrices, or redundant contract infrastructure. Run restored tests in the verification workflow. A failing valid test requires investigation of production behavior; do not weaken assertions merely to pass CI.
