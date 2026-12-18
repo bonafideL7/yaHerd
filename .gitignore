@@ -7,3 +7,4 @@ xcuserdata/
 
 # Local build products
 DerivedData/
+.build/
