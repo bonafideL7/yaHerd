@@ -615,9 +615,10 @@ actor HerdReplicationPass {
         return true
     }
 
-    func synchronize(generation: UInt64) async throws -> Set<UUID> {
+    func synchronize(generation: UInt64) async throws -> (state: HerdImportState, issue: CloudStoreActivity.Issue?) {
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
         ReliabilityLog.persistenceEvent("replication-pass-started", detail: shared ? "shared" : "owned")
+        var issue: CloudStoreActivity.Issue?
         if !shared {
             let localIDs = try await contextFactory.replicationHerdIDs(shared: false)
             let known = Set(await transport.knownZones())
@@ -633,6 +634,7 @@ actor HerdReplicationPass {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    issue = .combining(issue, .classify(error))
                     ReliabilityLog.persistenceFailure("herd-deletion-recovery", error: error)
                 }
             }
@@ -652,14 +654,20 @@ actor HerdReplicationPass {
                     continue
                 }
                 if await transport.isRemoved(zone) {
-                    if shared { try access.removeAccess(to: zone, generation: generation) }
+                    if shared {
+                        // Complete local permission revocation before treating the
+                        // retained zone tombstone as terminal. Never reimport it.
+                        try access.removeAccess(to: zone, generation: generation)
+                        continue
+                    }
                     throw HerdTransferError.remoteRemoved
                 }
 
                 let membership = try await transport.membership(zone)
                 if shared, membership.access != .readOnly && membership.access != .readWrite {
                     try access.removeAccess(to: zone, generation: generation)
-                    throw HerdTransferError.remoteRemoved
+                    try await transport.recordSharedAccessRemoval(zone)
+                    continue
                 }
                 let capture = try await contextFactory.captureReplicationHerd(zone.herdID, shared: shared)
                 let local = capture?.graph
@@ -725,6 +733,11 @@ actor HerdReplicationPass {
                 throw CancellationError()
             } catch {
                 pendingFailures.insert(zone.herdID)
+                if (error as? HerdTransferError) != .incompleteRemoteGraph,
+                   (error as? HerdTransferError) != .staleVersion,
+                   (error as? HerdRecordError) != .staleLocalGraph {
+                    issue = .combining(issue, .classify(error))
+                }
                 if let recordError = error as? HerdRecordError,
                    case .conflict(let identity, let property) = recordError {
                     access.recordConflict(
@@ -751,12 +764,15 @@ actor HerdReplicationPass {
                     throw CancellationError()
                 } catch {
                     pendingFailures.insert(zone.herdID)
+                    issue = .combining(issue, .classify(error))
                     ReliabilityLog.persistenceFailure("herd-deletion-recovery", error: error)
                 }
             }
         }
         let pending = Set(await transport.outstandingZones().map(\.herdID))
-        return pending.union(pendingFailures)
+        issue = .combining(issue, await transport.transferIssue)
+        if let issue { return (.failed, issue) }
+        return (pending.union(pendingFailures).isEmpty ? .complete : .waiting, nil)
     }
 }
 
@@ -829,6 +845,8 @@ actor HerdReplicationSession {
         defer { busy = false }
         let start = Date()
         let generation = access.generation
+        access.beginSynchronization(start: start, generation: generation)
+        defer { access.endSynchronization(generation: generation) }
         var ownedState: HerdImportState = .failed
         var sharedState: HerdImportState = .failed
         var ownedIssue: CloudStoreActivity.Issue?
@@ -841,25 +859,29 @@ actor HerdReplicationSession {
             let owned = HerdReplicationPass(contextFactory: contextFactory, transport: session.owned, access: access, shared: false)
             let shared = HerdReplicationPass(contextFactory: contextFactory, transport: session.shared, access: access, shared: true)
             do {
-                let pending = try await owned.synchronize(generation: session.generation)
-                ownedState = pending.isEmpty ? .complete : .waiting
+                let result = try await owned.synchronize(generation: session.generation)
+                ownedState = result.state
+                ownedIssue = result.issue
             } catch is CancellationError { throw CancellationError() }
               catch {
-                if (error as? HerdTransferError) == .stalled { ownedIssue = .service }
+                ownedIssue = .classify(error)
                 ReliabilityLog.persistenceFailure("owned-replication", error: error)
             }
             do {
-                let pending = try await shared.synchronize(generation: session.generation)
-                sharedState = pending.isEmpty ? .complete : .waiting
+                let result = try await shared.synchronize(generation: session.generation)
+                sharedState = result.state
+                sharedIssue = result.issue
             } catch is CancellationError { throw CancellationError() }
               catch {
-                if (error as? HerdTransferError) == .stalled { sharedIssue = .service }
+                sharedIssue = .classify(error)
                 ReliabilityLog.persistenceFailure("shared-replication", error: error)
             }
         } catch is CancellationError {
             return
         } catch {
             verificationError = error as? CloudKitStoreAccessError
+            ownedIssue = .classify(error)
+            sharedIssue = ownedIssue
             if let account = verificationError,
                account == .differentAccount || account == .accountUnavailable {
                 access.invalidate(generation: generation, verificationError: account)

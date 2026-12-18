@@ -468,6 +468,25 @@ struct CloudStoreActivity: Equatable, Sendable {
         case storageQuota
         case service
         case multiple
+        case other
+
+        static func classify(_ error: Error) -> Self {
+            if (error as? HerdTransferError) == .stalled { return .service }
+            guard let cloudError = error as? CKError else { return .other }
+            switch cloudError.code {
+            case .networkUnavailable, .networkFailure: return .network
+            case .permissionFailure, .notAuthenticated: return .permission
+            case .quotaExceeded: return .storageQuota
+            case .serviceUnavailable, .zoneBusy, .requestRateLimited: return .service
+            default: return .other
+            }
+        }
+
+        static func combining(_ first: Self?, _ second: Self?) -> Self? {
+            guard let first else { return second }
+            guard let second else { return first }
+            return first == second ? first : .multiple
+        }
     }
 
     struct Outcome: Equatable, Sendable {
@@ -496,6 +515,8 @@ struct CloudStorageActivity: Equatable, Sendable {
     var accountVerificationDeferred = false
     var accountVerificationError: CloudKitStoreAccessError? = nil
     var olderCloudFormatPresent = false
+    var synchronizationStarted: Date? = nil
+    var lastSuccessfulSynchronization: Date? = nil
 }
 
 struct StorageActivitySnapshot: Equatable, Sendable {
@@ -1263,6 +1284,12 @@ struct HerdTransferScope: Codable, Equatable, Sendable {
     let environment: String
     let storeIdentity: String
     let shared: Bool
+
+    // Removed participant zones are retained as tombstones until an explicit
+    // invitation is accepted. Owned removals still need deletion recovery.
+    func tracksOutstandingZone(removed: Bool, permanentlyDeleted: Bool) -> Bool {
+        !permanentlyDeleted && !(shared && removed)
+    }
 }
 
 struct HerdTransferZone: Codable, Hashable, Sendable {
@@ -1395,6 +1422,18 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private var completedRefreshes: Set<HerdTransferZone> = []
     private var availableZones: Set<HerdTransferZone> = []
     private(set) var olderCloudFormatPresent = false
+    private var transferIssues: [HerdTransferZone: CloudStoreActivity.Issue] = [:]
+
+    var transferIssue: CloudStoreActivity.Issue? {
+        transferIssues.reduce(nil as CloudStoreActivity.Issue?) { combined, pair in
+            let (zone, issue) = pair
+            if let entry = state.zones[zone],
+               !scope.tracksOutstandingZone(removed: entry.removed, permanentlyDeleted: entry.permanentlyDeleted == true) {
+                return combined
+            }
+            return CloudStoreActivity.Issue.combining(combined, issue)
+        }
+    }
     private let accountInvalidated: @Sendable () -> Void
     private let authorizationIsCurrent: @Sendable () -> Bool
     private let clock = ContinuousClock()
@@ -1583,7 +1622,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     func outstandingZones() -> Set<HerdTransferZone> {
         Set(state.zones.compactMap { zone, entry in
-            guard entry.permanentlyDeleted != true else { return nil }
+            guard scope.tracksOutstandingZone(removed: entry.removed, permanentlyDeleted: entry.permanentlyDeleted == true) else { return nil }
             return !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true ? zone : nil
         })
     }
@@ -1732,6 +1771,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     /// interrupted fetch. Existing owned records remain untouched.
     func fetch() async throws {
         guard !processing else { throw HerdTransferError.unavailable }
+        transferIssues.removeAll()
         processing = true
         defer {
             processing = false
@@ -2269,6 +2309,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 }
             case .didFetchRecordZoneChanges(let change):
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
+                    if let error = change.error, error.code != .changeTokenExpired {
+                        transferIssues[zone] = .combining(transferIssues[zone], .classify(error))
+                    }
                     try updateZone(zone) {
                         $0.fetched = change.error == nil && !$0.removed && $0.refreshRequired != true
                         if change.error?.code == .changeTokenExpired,
@@ -2310,6 +2353,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 for failure in changes.failedRecordSaves {
                     guard let zone = HerdTransferZone(zoneID: failure.record.recordID.zoneID),
                           state.zones[zone]?.removed != true else { continue }
+                    if failure.error.code != .serverRecordChanged {
+                        transferIssues[zone] = .combining(transferIssues[zone], .classify(failure.error))
+                    }
                     switch failure.error.code {
                     case .serverRecordChanged:
                         if let server = failure.error.serverRecord {
@@ -2336,6 +2382,11 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             storageFailure = true
             ReliabilityLog.persistenceFailure("herd-record-transfer-state", error: error)
         }
+    }
+
+    func recordSharedAccessRemoval(_ zone: HerdTransferZone) throws {
+        guard scope.shared, !processing, canReuse else { throw HerdTransferError.unavailable }
+        try markRemoved(zone)
     }
 
     private func markRemoved(_ zone: HerdTransferZone) throws {
@@ -2515,6 +2566,7 @@ final class HerdReplicationAccess: Sendable {
         var members: [URL: Member]
         var sharedZones: [UUID: HerdTransferZone]
         var authorizedOffline: Bool
+        var lastSuccessfulSynchronization: Date? = nil
     }
 
     private struct State: Sendable {
@@ -2526,6 +2578,7 @@ final class HerdReplicationAccess: Sendable {
         var ownedConflicts: [HerdTransferZone: HerdReconciliationConflict] = [:]
         var sharedConflicts: [HerdTransferZone: HerdReconciliationConflict] = [:]
         var status: HerdImportState = .waiting
+        var synchronizationStarted: Date?
         var verificationError: CloudKitStoreAccessError?
         var olderCloudFormatPresent = false
     }
@@ -2566,6 +2619,7 @@ final class HerdReplicationAccess: Sendable {
         state.withLock {
             $0.generation &+= 1
             $0.authorized = false
+            $0.synchronizationStarted = nil
         }
     }
 
@@ -2576,6 +2630,7 @@ final class HerdReplicationAccess: Sendable {
             $0.generation &+= 1
             $0.authorized = false
             $0.status = .waiting
+            $0.synchronizationStarted = nil
             $0.verificationError = verificationError
             $0.ownedConflicts.removeAll()
             $0.sharedConflicts.removeAll()
@@ -2696,11 +2751,14 @@ final class HerdReplicationAccess: Sendable {
             guard $0.authorized, $0.generation == generation, var ledger = $0.ledger else {
                 throw HerdTransferError.unavailable
             }
-            for (root, member) in ledger.members where member.zone == zone {
-                ledger.members[root] = Member(zone: zone, metadata: .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil))
-            }
-            // Revoke in memory even if writing the permission cache fails.
             $0.sharedConflicts.removeValue(forKey: zone)
+            let removed = Member(zone: zone, metadata: .shared(access: .removed, acceptedParticipants: nil, pendingInvitations: nil))
+            let roots = ledger.members.compactMap { root, member in
+                member.zone == zone && member != removed ? root : nil
+            }
+            guard !roots.isEmpty else { return }
+            for root in roots { ledger.members[root] = removed }
+            // Revoke in memory even if writing the permission cache fails.
             $0.ledger = ledger
             do {
                 try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -2764,8 +2822,37 @@ final class HerdReplicationAccess: Sendable {
             return CloudStorageActivity(accessState: $0.status, owned: owned, shared: shared,
                                         accountVerificationDeferred: !$0.authorized,
                                         accountVerificationError: $0.verificationError,
-                                        olderCloudFormatPresent: $0.olderCloudFormatPresent)
+                                        olderCloudFormatPresent: $0.olderCloudFormatPresent,
+                                        synchronizationStarted: $0.synchronizationStarted,
+                                        lastSuccessfulSynchronization: $0.authorized ? $0.ledger?.lastSuccessfulSynchronization : nil)
         }
+    }
+
+    func beginSynchronization(start: Date, generation: UInt64) {
+        let changed = state.withLock {
+            guard $0.generation == generation else { return false }
+            $0.synchronizationStarted = start
+            return true
+        }
+        if changed { NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil) }
+    }
+
+    func endSynchronization(generation: UInt64) {
+        let changed = state.withLock {
+            guard $0.generation == generation, $0.synchronizationStarted != nil else { return false }
+            $0.synchronizationStarted = nil
+            return true
+        }
+        if changed { NotificationCenter.default.post(name: CoreDataPersistentContainer.storageActivityChanged, object: nil) }
+    }
+
+    private static func outcome(
+        previous: CloudStoreActivity.Outcome?, start: Date, end: Date,
+        state: HerdImportState, issue: CloudStoreActivity.Issue?
+    ) -> CloudStoreActivity.Outcome {
+        .init(startDate: start, endDate: end, state: state, issue: issue,
+              consecutiveFailures: state == .failed ? (previous?.consecutiveFailures ?? 0) + 1 : 0,
+              lastSuccessfulCompletion: state == .complete ? end : previous?.lastSuccessfulCompletion)
     }
 
     func report(start: Date, owned: HerdImportState, shared: HerdImportState,
@@ -2781,15 +2868,30 @@ final class HerdReplicationAccess: Sendable {
             // A conflict without a readable cached root is still a failure;
             // its record details are withheld until that root is authorized.
             let sharedState: HerdImportState = $0.sharedConflicts.isEmpty ? shared : .failed
-            $0.owned.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState, issue: ownedIssue)
-            $0.shared.importing = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState, issue: sharedIssue)
-            $0.owned.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: ownedState, issue: ownedIssue)
-            $0.shared.exporting = CloudStoreActivity.Outcome(startDate: start, endDate: end, state: sharedState, issue: sharedIssue)
+            $0.synchronizationStarted = nil
+            let ownedOutcome = Self.outcome(previous: $0.owned.importing, start: start, end: end,
+                                           state: ownedState, issue: ownedIssue)
+            let sharedOutcome = Self.outcome(previous: $0.shared.importing, start: start, end: end,
+                                            state: sharedState, issue: sharedIssue)
+            $0.owned.importing = ownedOutcome
+            $0.shared.importing = sharedOutcome
+            $0.owned.exporting = ownedOutcome
+            $0.shared.exporting = sharedOutcome
             // Transfer failures never block authorized local Herd access.
             if ownedState == .failed || sharedState == .failed {
                 $0.status = .failed
             } else {
                 $0.status = ownedState == .complete && sharedState == .complete ? .complete : .waiting
+            }
+            if $0.status == .complete, $0.authorized, var ledger = $0.ledger {
+                ledger.lastSuccessfulSynchronization = end
+                $0.ledger = ledger
+                do {
+                    try JSONEncoder().encode(ledger).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch {
+                    // Diagnostic metadata must not invalidate existing account access.
+                    ReliabilityLog.persistenceFailure("replication-success-time", error: error)
+                }
             }
         }
         publish()

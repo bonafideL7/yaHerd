@@ -113,6 +113,87 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertTrue(access.activity.accountVerificationDeferred)
     }
 
+    func testCompletedSharedRemovalIsNotOutstandingButOwnedRemovalRequiresRecovery() {
+        let digest = Data(repeating: 1, count: 32)
+        let shared = HerdTransferScope(accountDigest: digest, environment: "Development",
+                                       storeIdentity: "participant", shared: true)
+        let owned = HerdTransferScope(accountDigest: digest, environment: "Development",
+                                      storeIdentity: "owner", shared: false)
+        XCTAssertFalse(shared.tracksOutstandingZone(removed: true, permanentlyDeleted: false))
+        XCTAssertTrue(shared.tracksOutstandingZone(removed: false, permanentlyDeleted: false))
+        XCTAssertTrue(owned.tracksOutstandingZone(removed: true, permanentlyDeleted: false))
+        XCTAssertFalse(owned.tracksOutstandingZone(removed: true, permanentlyDeleted: true))
+    }
+
+    func testSynchronizationActivityTracksAttemptsAndPreservesPreviousSuccess() async throws {
+        let assembly = try await makeAssembly(replication: true)
+        let access = try XCTUnwrap(assembly.contextFactory.replicationAccess)
+        let generation = access.generation
+        let start = Date()
+        access.beginSynchronization(start: start, generation: generation)
+        XCTAssertEqual(access.activity.synchronizationStarted, start)
+
+        access.report(start: start, owned: .complete, shared: .complete,
+                      olderCloudFormatPresent: false, generation: generation)
+        XCTAssertNil(access.activity.synchronizationStarted)
+        let success = try XCTUnwrap(access.activity.owned?.importing?.lastSuccessfulCompletion)
+        // An unverified fixture must not publish an account-wide success timestamp.
+        XCTAssertNil(access.activity.lastSuccessfulSynchronization)
+
+        access.beginSynchronization(start: Date(), generation: generation)
+        access.report(start: Date(), owned: .failed, shared: .waiting,
+                      olderCloudFormatPresent: false, generation: generation, ownedIssue: .network)
+        XCTAssertNil(access.activity.synchronizationStarted)
+        XCTAssertEqual(access.activity.owned?.importing?.lastSuccessfulCompletion, success)
+        XCTAssertEqual(access.activity.owned?.importing?.consecutiveFailures, 1)
+
+        access.beginSynchronization(start: Date(), generation: generation)
+        access.invalidate()
+        let newGeneration = access.generation
+        let newStart = Date()
+        access.beginSynchronization(start: newStart, generation: newGeneration)
+        access.endSynchronization(generation: generation)
+        XCTAssertEqual(access.activity.synchronizationStarted, newStart)
+        access.endSynchronization(generation: newGeneration)
+        XCTAssertNil(access.activity.synchronizationStarted)
+    }
+
+    func testStorageStatusDistinguishesActivePendingFailedAndCompletedSync() {
+        let start = Date(timeIntervalSince1970: 100)
+        let outcome = CloudStoreActivity.Outcome(startDate: start, endDate: start.addingTimeInterval(1), state: .complete)
+        var cloud = CloudStorageActivity(accessState: .complete,
+            owned: CloudStoreActivity(importing: outcome), shared: CloudStoreActivity(importing: outcome),
+            olderCloudFormatPresent: true)
+        func status(_ cloud: CloudStorageActivity, saved: Date? = nil) -> StorageStatusPresentation {
+            StorageStatusPresentation.resolve(
+                activity: .init(lastLocalSave: saved, cloud: cloud),
+                isRecovery: false, inventory: nil, startupStatus: nil, isPaused: false
+            )
+        }
+        XCTAssertEqual(status(cloud).title, "Up to date")
+        XCTAssertNil(status(cloud).retryTitle)
+        XCTAssertEqual(status(cloud, saved: start.addingTimeInterval(2)).title, "Synchronization pending")
+        XCTAssertNotNil(status(cloud, saved: start.addingTimeInterval(2)).retryTitle)
+
+        cloud.synchronizationStarted = start
+        XCTAssertEqual(status(cloud).title, "Synchronizing")
+        XCTAssertNil(status(cloud).retryTitle)
+        cloud.synchronizationStarted = nil
+        var pending = CloudStorageActivity(accessState: .waiting, owned: nil, shared: nil)
+        XCTAssertEqual(status(pending).title, "Synchronization pending")
+        pending.accountVerificationDeferred = true
+        XCTAssertEqual(status(pending).retryTitle, "Retry iCloud Connection")
+        pending.synchronizationStarted = start
+        XCTAssertEqual(status(pending).title, "Connecting to iCloud")
+        XCTAssertNil(status(pending).retryTitle)
+
+        let failure = CloudStoreActivity.Outcome(startDate: start, endDate: start, state: .failed, issue: .storageQuota)
+        let failed = CloudStorageActivity(accessState: .failed, owned: CloudStoreActivity(importing: failure), shared: nil)
+        XCTAssertEqual(status(failed).title, "iCloud storage full")
+        XCTAssertEqual(status(failed).retryTitle, "Retry Synchronization")
+        XCTAssertEqual(CloudStoreActivity.Issue.classify(NSError(domain: CKErrorDomain, code: CKError.Code.networkUnavailable.rawValue)), .network)
+    }
+
     func testPastureWritesEnforceInputRulesAndPreserveExpectedState() async throws {
         let assembly = try await makeAssembly()
         let selection = AppCurrentHerdSelection()
