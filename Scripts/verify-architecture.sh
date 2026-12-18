@@ -92,6 +92,22 @@ for path in presentation_root.rglob("*.swift"):
                 f"{path}:{line_number}: Presentation must not use SwiftUI Core Data accessor {match.group(0)}"
             )
 
+# Data adapters must not depend on presentation frameworks. The existing native
+# invitation delegate lives with the CloudKit adapter and requires UIKit.
+native_invitation_adapter = Path("yaHerd/Data/Persistence/CoreData/CoreDataPersistentContainer.swift")
+for path in Path("yaHerd/Data").rglob("*.swift"):
+    for line_number, line in enumerate(path.read_text().splitlines(), start=1):
+        imported = swift_import.match(line.split("//", 1)[0])
+        if not imported:
+            continue
+        module = imported.group("module")
+        if module in {"SwiftUI", "Charts", "LucideIcons", "UIKit"}:
+            if module == "UIKit" and path == native_invitation_adapter:
+                continue
+            failures.append(
+                f"{path}:{line_number}: Data must not import presentation framework {module}"
+            )
+
 # App may compose the persistence assembly without importing or exchanging
 # managed contexts. The Core Data recovery probe is the one existing exception:
 # it inspects the local store read-only for recovery diagnostics.

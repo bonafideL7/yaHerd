@@ -1,0 +1,39 @@
+# Review thresholds, not a reason to split cohesive code mechanically.
+only_rules:
+  - file_length
+  - type_body_length
+  - function_body_length
+  - cyclomatic_complexity
+  - function_parameter_count
+  - nesting
+
+file_length:
+  warning: 400
+  error: 600
+  ignore_comment_only_lines: true
+
+type_body_length:
+  warning: 300
+  error: 500
+  excluded_types: []
+
+function_body_length:
+  warning: 40
+  error: 75
+
+cyclomatic_complexity:
+  warning: 10
+  error: 15
+
+function_parameter_count:
+  warning: 5
+  error: 7
+  ignores_default_parameters: false
+
+nesting:
+  type_level:
+    warning: 2
+    error: 3
+  function_level:
+    warning: 2
+    error: 3

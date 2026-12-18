@@ -1,7 +1,6 @@
 @preconcurrency import CoreData
 import Synchronization
 import Foundation
-import UIKit
 
 enum HerdMutationKind: Sendable {
     case insert, update, delete
