@@ -6,6 +6,7 @@ cd "$ROOT_DIR"
 
 python3 - <<'PYTHON'
 from pathlib import Path
+from typing import Optional
 import plistlib
 import re
 import sys
@@ -154,7 +155,7 @@ app_target_id = "8D40A2892EDAA29E00C89DD2"
 app_root_group_id = "8D40A28C2EDAA29E00C89DD2"
 expected_app_exclusions = {"Info.plist"}
 
-def pbx_object_body(identifier: str) -> str | None:
+def pbx_object_body(identifier: str) -> Optional[str]:
     found = re.search(
         rf"(?ms)^\s*{identifier}\b[^\n]*=\s*\{{(?P<body>.*?)^\s*\}};",
         project_text,
