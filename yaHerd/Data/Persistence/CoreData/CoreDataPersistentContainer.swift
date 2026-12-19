@@ -468,17 +468,19 @@ struct CloudStoreActivity: Equatable, Sendable {
         case storageQuota
         case service
         case multiple
-        case other
+        case other(domain: String, code: Int)
 
         static func classify(_ error: Error) -> Self {
             if (error as? HerdTransferError) == .stalled { return .service }
-            guard let cloudError = error as? CKError else { return .other }
+            let failure = error as NSError
+            let unclassified = Self.other(domain: failure.domain, code: failure.code)
+            guard let cloudError = error as? CKError else { return unclassified }
             switch cloudError.code {
             case .networkUnavailable, .networkFailure: return .network
             case .permissionFailure, .notAuthenticated: return .permission
             case .quotaExceeded: return .storageQuota
             case .serviceUnavailable, .zoneBusy, .requestRateLimited: return .service
-            default: return .other
+            default: return unclassified
             }
         }
 
@@ -507,7 +509,7 @@ struct CloudStoreActivity: Equatable, Sendable {
     var reconciliationConflicts: [HerdReconciliationConflict] = []
 }
 
-/// Application-facing values only; never expose store UUIDs or server errors.
+/// Application-facing values only; never expose store UUIDs or raw server error details.
 struct CloudStorageActivity: Equatable, Sendable {
     let accessState: HerdImportState
     let owned: CloudStoreActivity?
@@ -1311,6 +1313,12 @@ struct HerdTransferZone: Codable, Hashable, Sendable {
         self.owner = owner
     }
 
+    // Legacy mirroring and other non-Herd zones are not part of this transport.
+    // Include newly discovered Herd zones while excluding known unrelated zones.
+    static func fetchScope(for inventory: [CKRecordZone.ID]) -> CKSyncEngine.FetchChangesOptions.Scope {
+        .allExcluding(inventory.filter { Self(zoneID: $0) == nil })
+    }
+
     init?(zoneID: CKRecordZone.ID) {
         guard zoneID.zoneName.hasPrefix(Self.prefix),
               let herdID = UUID(uuidString: String(zoneID.zoneName.dropFirst(Self.prefix.count))),
@@ -1758,12 +1766,30 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     }
 
     private func fetchChanges(using engine: CKSyncEngine) async throws {
-        var options = CKSyncEngine.FetchChangesOptions()
-        options.operationGroup = operationGroup("fetch")
-        let request = options
+        // Inventory before fetching so a clean installation does not ask the
+        // engine to download old mirroring zones. Inventory again after fetch
+        // before making any absence or deletion decisions.
+        let inventory = try await fetchZoneInventory()
+        let request = CKSyncEngine.FetchChangesOptions(
+            scope: HerdTransferZone.fetchScope(for: inventory.map(\.zoneID)),
+            operationGroup: operationGroup("fetch")
+        )
         try await performEngineOperation(engine, operation: "fetch") {
             try await engine.fetchChanges(request)
         }
+    }
+
+    private func fetchZoneInventory() async throws -> [CKRecordZone] {
+        try await verifyAccount()
+        ReliabilityLog.persistenceEvent("replication-zone-inventory-started", detail: scopeName)
+        let zones = try await database.allRecordZones()
+        try await verifyAccount()
+        ReliabilityLog.persistenceEvent("replication-zone-inventory-completed", detail: scopeName)
+        olderCloudFormatPresent = zones.contains {
+            HerdTransferZone(zoneID: $0.zoneID) == nil &&
+                $0.zoneID.zoneName.hasPrefix("com.apple.coredata.cloudkit")
+        }
+        return zones
     }
 
     /// Fetch then reconcile through the caller before any send. A successful
@@ -1791,21 +1817,12 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             let engine = try await verifiedEngine()
             try await fetchChanges(using: engine)
         }
-        try await verifyAccount()
         // Only a successful per-zone completion establishes a fetched
         // existing zone. The explicit inventory below establishes absence
         // for a newly requested owned zone, never for a previously seen one.
-        let database = scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase
-        ReliabilityLog.persistenceEvent("replication-zone-inventory-started", detail: scopeName)
-        let remoteZones = try await database.allRecordZones()
-        ReliabilityLog.persistenceEvent("replication-zone-inventory-completed", detail: scopeName)
+        let remoteZones = try await fetchZoneInventory()
         let available = Set(remoteZones.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
-        try await verifyAccount()
         availableZones = available
-        olderCloudFormatPresent = remoteZones.contains {
-            HerdTransferZone(zoneID: $0.zoneID) == nil &&
-                $0.zoneID.zoneName.hasPrefix("com.apple.coredata.cloudkit")
-        }
         var candidate = state
         for zone in available where candidate.zones[zone] == nil {
             candidate.zones[zone] = HerdTransferZoneState()
