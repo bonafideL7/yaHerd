@@ -1314,10 +1314,10 @@ struct HerdTransferZone: Codable, Hashable, Sendable {
         self.owner = owner
     }
 
-    // Legacy mirroring and other non-Herd zones are not part of this transport.
-    // Include newly discovered Herd zones while excluding known unrelated zones.
-    static func fetchScope(for inventory: [CKRecordZone.ID]) -> CKSyncEngine.FetchChangesOptions.Scope {
-        .allExcluding(inventory.filter { Self(zoneID: $0) == nil })
+    // Each pass inventories the database again. Never fetch a zone outside
+    // that verified inventory, including newly created unrelated zones.
+    static func fetchZoneIDs(for inventory: [CKRecordZone.ID]) -> [CKRecordZone.ID] {
+        inventory.filter { Self(zoneID: $0) != nil }
     }
 
     init?(zoneID: CKRecordZone.ID) {
@@ -1683,9 +1683,13 @@ actor HerdRecordTransport {
         // engine to download old mirroring zones. Inventory again after fetch
         // before making any absence or deletion decisions.
         let inventory = try await fetchZoneInventory()
+        let zoneIDs = HerdTransferZone.fetchZoneIDs(for: inventory.map(\.zoneID))
+        guard !zoneIDs.isEmpty else {
+            ReliabilityLog.persistenceEvent("replication-fetch-skipped-no-herd-zones", detail: scopeName)
+            return
+        }
         let request = CKSyncEngine.FetchChangesOptions(
-            scope: HerdTransferZone.fetchScope(for: inventory.map(\.zoneID)),
-            operationGroup: operationGroup("fetch")
+            scope: .zoneIDs(zoneIDs), operationGroup: operationGroup("fetch")
         )
         try await performEngineOperation(engine, operation: "fetch") {
             try await engine.fetchChanges(request)
@@ -2260,12 +2264,14 @@ actor HerdRecordTransport {
         }
     }
 
-    private func acceptRemote(_ record: CKRecord, isAcknowledgement: Bool) throws {
+    private func acceptRemote(
+        _ record: CKRecord, isAcknowledgement: Bool, into candidate: inout HerdTransferState
+    ) throws {
         guard let zone = HerdTransferZone(zoneID: record.recordID.zoneID),
               record.recordType == Self.recordType else { return }
         // Removed zones remain inaccessible until an explicit shared
         // reacceptance. Late callbacks cannot reactivate their ledger.
-        guard state.zones[zone]?.removed != true else { return }
+        guard candidate.zones[zone]?.removed != true else { return }
         guard let payload = record["payload"] as? Data,
               payload.count <= HerdTransferValue.maxPayloadBytes,
               let changeTag = record.recordChangeTag else { throw HerdTransferError.invalidState }
@@ -2287,11 +2293,11 @@ actor HerdRecordTransport {
         record.encodeSystemFields(with: coder)
         coder.finishEncoding()
         let version = HerdTransferVersion(value: value, systemFields: coder.encodedData, changeTag: changeTag)
-        if state.zones[zone]?.refreshRequired == true {
+        if candidate.zones[zone]?.refreshRequired == true {
             // Observing a remote record revokes creation authorization even
             // if the refresh is interrupted or the zone subsequently vanishes.
-            if state.zones[zone]?.mayCreate == true {
-                try updateZone(zone) { $0.mayCreate = false }
+            if candidate.zones[zone]?.mayCreate == true {
+                candidate.zones[zone]?.mayCreate = false
             }
             // Incomplete refreshes never replace the durable remote cache.
             // An expiration during an ordinary fetch has no staging buffer.
@@ -2300,29 +2306,9 @@ actor HerdRecordTransport {
             }
             return
         }
-        try updateZone(zone) {
-            guard !$0.removed else { throw HerdTransferError.remoteRemoved }
-            $0.remote[value.recordName] = version
-            $0.mayCreate = false
-            if isAcknowledgement, $0.pending[value.recordName]?.value == value {
-                if $0.acknowledged == nil, value.identity.entity != "Herd" {
-                    $0.initialPublicationBase[value.recordName] = value
-                }
-                $0.pending.removeValue(forKey: value.recordName)
-                // Once the full outgoing graph is acknowledged, retain its
-                // exact remote baseline for later independent local edits.
-                if $0.pending.isEmpty {
-                    guard let sent = $0.queuedGraph else { throw HerdTransferError.invalidState }
-                    _ = try sent.indexedRecords()
-                    // Only the graph actually queued by the local transaction
-                    // is acknowledged. Remote changes that arrived during a
-                    // send must still be reconciled into the local database.
-                    $0.acknowledged = sent
-                    $0.queuedGraph = nil
-                    $0.initialPublicationBase = [:]
-                }
-            }
-        }
+        try candidate.zones[zone, default: HerdTransferZoneState()].accept(
+            version, isAcknowledgement: isAcknowledgement
+        )
     }
 
     private func recordToSend(_ id: CKRecord.ID) -> CKRecord? {
@@ -2391,6 +2377,7 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
                     completedRefreshes.remove(zone)
                     try updateZone(zone) { $0.fetched = false }
                 }
+                ReliabilityLog.persistenceEvent("replication-fetch-zone-ready", detail: scopeName)
             case .didFetchRecordZoneChanges(let change):
                 ReliabilityLog.persistenceEvent("replication-fetch-zone-completed", detail: scopeName)
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
@@ -2417,49 +2404,9 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
                     }
                 }
             case .fetchedRecordZoneChanges(let changes):
-                for modification in changes.modifications {
-                    try acceptRemote(modification.record, isAcknowledgement: false)
-                }
-                for deletion in changes.deletions {
-                    guard let zone = HerdTransferZone(zoneID: deletion.recordID.zoneID),
-                          state.zones[zone]?.removed != true else { continue }
-                    // Physical record deletion is not an application tombstone.
-                    // Refuse to infer the intent or resurrect missing data.
-                    try updateZone(zone) {
-                        $0.blocked = true
-                        $0.refreshRequired = nil
-                        $0.failure = "A remote record was removed outside yaHerd."
-                    }
-                }
+                try handleFetchedRecords(changes)
             case .sentRecordZoneChanges(let changes):
-                for saved in changes.savedRecords {
-                    try acceptRemote(saved, isAcknowledgement: true)
-                }
-                for failure in changes.failedRecordSaves {
-                    guard let zone = HerdTransferZone(zoneID: failure.record.recordID.zoneID),
-                          state.zones[zone]?.removed != true else { continue }
-                    if failure.error.code != .serverRecordChanged {
-                        transferIssues[zone] = .combining(transferIssues[zone], .classify(failure.error))
-                    }
-                    switch failure.error.code {
-                    case .serverRecordChanged:
-                        if let server = failure.error.serverRecord {
-                            try acceptRemote(server, isAcknowledgement: false)
-                        }
-                        try updateZone(zone) { $0.failure = "Remote changes require reconciliation." }
-                    case .zoneNotFound, .unknownItem, .permissionFailure:
-                        try updateZone(zone) {
-                            $0.blocked = true
-                            $0.refreshRequired = nil
-                            $0.failure = "The remote Herd or record is unavailable."
-                        }
-                    case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
-                         .notAuthenticated, .operationCancelled, .requestRateLimited:
-                        break
-                    default:
-                        try updateZone(zone) { $0.failure = "A record could not synchronize." }
-                    }
-                }
+                try handleSentRecords(changes)
             default:
                 break
             }
@@ -2467,6 +2414,54 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
             storageFailure = true
             ReliabilityLog.persistenceFailure("herd-record-transfer-state", error: error)
         }
+    }
+
+    private func handleFetchedRecords(_ changes: CKSyncEngine.Event.FetchedRecordZoneChanges) throws {
+        // Commit the entire callback before allowing the engine to
+        // advance its cursor. Rewriting the ledger per record holds
+        // CloudKit's serial delegate for the duration of every write.
+        var candidate = state
+        for modification in changes.modifications {
+            try acceptRemote(modification.record, isAcknowledgement: false, into: &candidate)
+        }
+        for deletion in changes.deletions {
+            guard let zone = HerdTransferZone(zoneID: deletion.recordID.zoneID),
+                  candidate.zones[zone]?.removed != true else { continue }
+            // Physical record deletion is not an application tombstone.
+            // Refuse to infer the intent or resurrect missing data.
+            candidate.zones[zone, default: HerdTransferZoneState()].markPhysicalDeletion()
+        }
+        if candidate.zones != state.zones { try persist(candidate) }
+        ReliabilityLog.persistenceEvent("replication-fetch-page-persisted", detail: scopeName)
+    }
+
+    private func handleSentRecords(_ changes: CKSyncEngine.Event.SentRecordZoneChanges) throws {
+        var candidate = state
+        for saved in changes.savedRecords {
+            try acceptRemote(saved, isAcknowledgement: true, into: &candidate)
+        }
+        for failure in changes.failedRecordSaves {
+            guard let zone = HerdTransferZone(zoneID: failure.record.recordID.zoneID),
+                  candidate.zones[zone]?.removed != true else { continue }
+            if failure.error.code != .serverRecordChanged {
+                transferIssues[zone] = .combining(transferIssues[zone], .classify(failure.error))
+            }
+            switch failure.error.code {
+            case .serverRecordChanged:
+                if let server = failure.error.serverRecord {
+                    try acceptRemote(server, isAcknowledgement: false, into: &candidate)
+                }
+                candidate.zones[zone, default: HerdTransferZoneState()].failure = "Remote changes require reconciliation."
+            case .zoneNotFound, .unknownItem, .permissionFailure:
+                candidate.zones[zone, default: HerdTransferZoneState()].markUnavailable()
+            case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
+                 .notAuthenticated, .operationCancelled, .requestRateLimited:
+                break
+            default:
+                candidate.zones[zone, default: HerdTransferZoneState()].failure = "A record could not synchronize."
+            }
+        }
+        if candidate.zones != state.zones { try persist(candidate) }
     }
 
     private func handleAccountChange(_ change: CKSyncEngine.Event.AccountChange.ChangeType) throws {
