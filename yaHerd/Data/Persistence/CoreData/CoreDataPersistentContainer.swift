@@ -1341,45 +1341,6 @@ struct HerdTransferZone: Codable, Hashable, Sendable {
     }
 }
 
-/// A tombstone is saved as a record rather than a blind CloudKit deletion.
-/// It retains the change tag so an offline delete cannot erase a competing edit.
-private struct HerdTransferValue: Codable, Equatable, Sendable {
-    let identity: HerdRecordIdentity
-    let record: HerdRecord?
-
-    var recordName: String { identity.entity + "." + identity.id.uuidString }
-}
-
-private struct HerdTransferVersion: Codable, Equatable, Sendable {
-    let value: HerdTransferValue
-    let systemFields: Data
-    let changeTag: String
-}
-
-private struct HerdTransferPending: Codable, Equatable, Sendable {
-    let value: HerdTransferValue
-    /// The exact remote version against which the application reconciled.
-    let expectedChangeTag: String?
-}
-
-private struct HerdTransferZoneState: Codable, Equatable, Sendable {
-    var remote: [String: HerdTransferVersion] = [:]
-    var pending: [String: HerdTransferPending] = [:]
-    var acknowledged: HerdRecordGraph?
-    var queuedGraph: HerdRecordGraph?
-    // Confirmed values of an unfinished first publication, including
-    // tombstones. Preserve evidence across local edits and lost send replies.
-    var initialPublicationBase: [String: HerdTransferValue] = [:]
-    var removed = false
-    var permanentlyDeleted: Bool?
-    var fetched = false
-    var mayCreate = false
-    var blocked = false
-    // Durable until a fresh engine has completed and validated the whole zone.
-    var refreshRequired: Bool?
-    var failure: String?
-}
-
 private struct HerdTransferState: Codable, Sendable {
     let scope: HerdTransferScope
     var engine: CKSyncEngine.State.Serialization?
@@ -1432,7 +1393,6 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     fileprivate static let recordType = "YaHerdRecordV1"
     fileprivate static let deletionRecordType = "YaHerdDeletionV1"
     fileprivate static let deletionDateField = "deletedAt"
-    private static let maxPayloadBytes = 750_000
     private let cloud: CKContainer
     private let scope: HerdTransferScope
     private let stateURL: URL
@@ -1628,7 +1588,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
               }) else { return false }
 
         let records = try local.indexedRecords()
-        let pending = try Self.pendingChanges(for: records, against: entry.remote)
+        let pending = try HerdTransferZoneState.pendingChanges(for: records, against: entry.remote)
         try updateZone(zone) {
             $0.initialPublicationBase = entry.remote.mapValues(\.value)
             $0.pending = pending
@@ -1638,37 +1598,9 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return true
     }
 
-    /// An established graph can temporarily be incomplete between atomic
-    /// batches. Finish only the exact durable upload, never merge or import
-    /// the incomplete remote graph or authorize a new write against it.
     func resumeInterruptedUpdate(_ zone: HerdTransferZone) throws -> Bool {
-        guard !processing, !stopped, !storageFailure,
-              let entry = state.zones[zone], entry.fetched, !entry.removed, !entry.blocked,
-              entry.refreshRequired != true, let base = entry.acknowledged,
-              let queued = entry.queuedGraph, !entry.pending.isEmpty else { return false }
-        let records = entry.remote.values.compactMap(\.value.record)
-        let remote = HerdRecordGraph.canonical(herdID: zone.herdID, records: records)
-        guard (try? remote.indexedRecords()) == nil else { return false }
-        guard try HerdRecordGraph.matchesInterruptedUpdate(
-            base: base, queued: queued, remote: remote,
-            pending: Set(entry.pending.values.map(\.value.identity))
-        ) else { return false }
-        // Physical disappearance is not an application tombstone.
-        guard base.records.allSatisfy({
-            entry.remote[HerdTransferValue(identity: $0.identity, record: nil).recordName] != nil
-        }) else { return false }
-        let queuedRecords = try queued.indexedRecords()
-        var remaining = entry.pending
-        for (name, change) in entry.pending {
-            guard name == change.value.recordName,
-                  change.value.record == queuedRecords[change.value.identity] else { return false }
-            if entry.remote[name]?.value == change.value {
-                remaining.removeValue(forKey: name)
-            } else if entry.remote[name]?.changeTag != change.expectedChangeTag {
-                return false
-            }
-        }
-        guard !remaining.isEmpty else { return false }
+        guard !processing, !stopped, !storageFailure, let entry = state.zones[zone],
+              let remaining = try entry.interruptedUpdatePending(herdID: zone.herdID) else { return false }
         try updateZone(zone) {
             $0.pending = remaining
             $0.failure = nil
@@ -1741,40 +1673,12 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             }
             entry.acknowledged = snapshot.remote
             entry.initialPublicationBase = snapshot.remote == nil ? entry.remote.mapValues(\.value) : [:]
-            let pending = try Self.pendingChanges(for: records, against: entry.remote)
+            let pending = try HerdTransferZoneState.pendingChanges(for: records, against: entry.remote)
             entry.pending = pending
             entry.queuedGraph = pending.isEmpty ? nil : local
             if pending.isEmpty { entry.acknowledged = local }
             entry.failure = nil
         }
-    }
-
-    private static func pendingChanges(
-        for records: [HerdRecordIdentity: HerdRecord],
-        against previous: [String: HerdTransferVersion]
-    ) throws -> [String: HerdTransferPending] {
-        var pending: [String: HerdTransferPending] = [:]
-        for record in records.values {
-            let value = HerdTransferValue(identity: record.identity, record: record)
-            if previous[value.recordName]?.value != value {
-                guard try JSONEncoder().encode(value).count <= maxPayloadBytes else {
-                    throw HerdTransferError.oversizedRecord
-                }
-                pending[value.recordName] = HerdTransferPending(
-                    value: value, expectedChangeTag: previous[value.recordName]?.changeTag
-                )
-            }
-        }
-        for (name, version) in previous where version.value.record != nil && records[version.value.identity] == nil {
-            guard version.value.identity.entity != "Herd" else {
-                throw HerdTransferError.remoteRemoved
-            }
-            pending[name] = HerdTransferPending(
-                value: HerdTransferValue(identity: version.value.identity, record: nil),
-                expectedChangeTag: version.changeTag
-            )
-        }
-        return pending
     }
 
     // Keep the transport serialized until CloudKit actually returns, even
@@ -2494,7 +2398,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         // reacceptance. Late callbacks cannot reactivate their ledger.
         guard state.zones[zone]?.removed != true else { return }
         guard let payload = record["payload"] as? Data,
-              payload.count <= Self.maxPayloadBytes,
+              payload.count <= HerdTransferValue.maxPayloadBytes,
               let changeTag = record.recordChangeTag else { throw HerdTransferError.invalidState }
         let value = try JSONDecoder().decode(HerdTransferValue.self, from: payload)
         guard value.recordName == record.recordID.recordName,
@@ -2625,7 +2529,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                 record = CKRecord(recordType: Self.recordType, recordID: id)
             }
             let payload = try JSONEncoder().encode(pending.value)
-            guard payload.count <= Self.maxPayloadBytes else { throw HerdTransferError.oversizedRecord }
+            guard payload.count <= HerdTransferValue.maxPayloadBytes else { throw HerdTransferError.oversizedRecord }
             record["payload"] = payload as NSData
             return record
         } catch {
