@@ -1638,6 +1638,44 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return true
     }
 
+    /// An established graph can temporarily be incomplete between atomic
+    /// batches. Finish only the exact durable upload, never merge or import
+    /// the incomplete remote graph or authorize a new write against it.
+    func resumeInterruptedUpdate(_ zone: HerdTransferZone) throws -> Bool {
+        guard !processing, !stopped, !storageFailure,
+              let entry = state.zones[zone], entry.fetched, !entry.removed, !entry.blocked,
+              entry.refreshRequired != true, let base = entry.acknowledged,
+              let queued = entry.queuedGraph, !entry.pending.isEmpty else { return false }
+        let records = entry.remote.values.compactMap(\.value.record)
+        let remote = HerdRecordGraph.canonical(herdID: zone.herdID, records: records)
+        guard (try? remote.indexedRecords()) == nil else { return false }
+        guard try HerdRecordGraph.matchesInterruptedUpdate(
+            base: base, queued: queued, remote: remote,
+            pending: Set(entry.pending.values.map(\.value.identity))
+        ) else { return false }
+        // Physical disappearance is not an application tombstone.
+        guard base.records.allSatisfy({
+            entry.remote[HerdTransferValue(identity: $0.identity, record: nil).recordName] != nil
+        }) else { return false }
+        let queuedRecords = try queued.indexedRecords()
+        var remaining = entry.pending
+        for (name, change) in entry.pending {
+            guard name == change.value.recordName,
+                  change.value.record == queuedRecords[change.value.identity] else { return false }
+            if entry.remote[name]?.value == change.value {
+                remaining.removeValue(forKey: name)
+            } else if entry.remote[name]?.changeTag != change.expectedChangeTag {
+                return false
+            }
+        }
+        guard !remaining.isEmpty else { return false }
+        try updateZone(zone) {
+            $0.pending = remaining
+            $0.failure = nil
+        }
+        return true
+    }
+
     func suspend(_ zone: HerdTransferZone, reason: String) throws {
         guard !processing, !stopped, !storageFailure else { throw HerdTransferError.unavailable }
         try updateZone(zone) { $0.failure = reason }
