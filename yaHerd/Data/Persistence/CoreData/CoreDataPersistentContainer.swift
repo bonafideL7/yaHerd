@@ -1803,6 +1803,7 @@ actor HerdRecordTransport {
     }
 
     private func beginFullRefresh() async throws {
+        try await recoverEngineIfDrained()
         // Engine serialization is opaque and database-wide. Retire it
         // outside delegate callbacks and rebuild every usable zone from a
         // fresh cursor, without clearing the durable reconciliation ledger.
