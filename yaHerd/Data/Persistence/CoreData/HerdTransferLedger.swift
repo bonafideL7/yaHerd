@@ -42,6 +42,18 @@ struct HerdTransferZoneState: Codable, Equatable, Sendable {
 }
 
 extension HerdTransferZoneState {
+    /// The next publication batch may contain only current versions. Do
+    /// not publish a new root until all other pending changes are acknowledged.
+    var sendableRecordNames: [String] {
+        pending.keys.filter(isSendableRecord)
+    }
+
+    func isSendableRecord(_ name: String) -> Bool {
+        guard fetched, !removed, !blocked, failure == nil, refreshRequired != true,
+              let change = pending[name], remote[name]?.changeTag == change.expectedChangeTag else { return false }
+        return change.value.identity.entity != "Herd" || remote[name] != nil || pending.count == 1
+    }
+
     static func pendingChanges(
         for records: [HerdRecordIdentity: HerdRecord],
         against previous: [String: HerdTransferVersion]
