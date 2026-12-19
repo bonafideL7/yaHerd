@@ -31,6 +31,48 @@ final class HerdRecordReconciliationTests: XCTestCase {
               remote: remote, revision: [:], removed: false, fetched: true, blocked: false, failure: nil)
     }
 
+    func testFetchedVersionDoesNotAcknowledgePendingWrite() throws {
+        let desired = graph("Updated")
+        let record = try XCTUnwrap(desired.records.first { $0.identity.id == animalID })
+        let value = HerdTransferValue(identity: record.identity, record: record)
+        let version = HerdTransferVersion(value: value, systemFields: Data(), changeTag: "downloaded")
+        var entry = HerdTransferZoneState()
+        entry.queuedGraph = desired
+        entry.pending[value.recordName] = .init(value: value, expectedChangeTag: "old")
+
+        try entry.accept(version, isAcknowledgement: false)
+
+        XCTAssertEqual(entry.remote[value.recordName], version)
+        XCTAssertNotNil(entry.pending[value.recordName])
+        XCTAssertEqual(entry.queuedGraph, desired)
+        XCTAssertNil(entry.acknowledged)
+    }
+
+    func testBatchAcknowledgementsPreserveQueuedGraphUntilFinalWrite() throws {
+        let desired = graph("Updated")
+        var entry = HerdTransferZoneState()
+        entry.queuedGraph = desired
+        let versions = desired.records.map {
+            HerdTransferVersion(value: .init(identity: $0.identity, record: $0),
+                                systemFields: Data(), changeTag: "saved")
+        }
+        for version in versions {
+            entry.pending[version.value.recordName] = .init(value: version.value, expectedChangeTag: nil)
+        }
+
+        for version in versions.dropLast() {
+            try entry.accept(version, isAcknowledgement: true)
+            XCTAssertEqual(entry.queuedGraph, desired)
+            XCTAssertNil(entry.acknowledged)
+        }
+        try entry.accept(XCTUnwrap(versions.last), isAcknowledgement: true)
+
+        XCTAssertTrue(entry.pending.isEmpty)
+        XCTAssertEqual(entry.acknowledged, desired)
+        XCTAssertNil(entry.queuedGraph)
+        XCTAssertTrue(entry.initialPublicationBase.isEmpty)
+    }
+
     func testEmptyDiscoveredZoneWaitsForPublication() {
         XCTAssertThrowsError(try snapshot(remote: nil).reconciledGraph(local: nil, shared: false)) { error in
             XCTAssertEqual(error as? HerdTransferError, .incompleteRemoteGraph)

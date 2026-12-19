@@ -635,6 +635,11 @@ struct StorageStatusPresentation {
             return Self(title: "Waiting for iCloud", guidance: "Available Herd records remain usable on this device. Account verification and synchronization will resume when iCloud is available.", symbol: "icloud.slash", requiresAttention: true, retryTitle: "Retry iCloud Connection")
         }
         if cloud.synchronizationStarted != nil {
+            if cloud.accessState == .failed {
+                return Self(title: "Retrying synchronization",
+                            guidance: "The last synchronization attempt was unsuccessful. Trying again automatically. You can continue working in your available Herds.",
+                            symbol: "exclamationmark.icloud", requiresAttention: true)
+            }
             return Self(title: "Synchronizing", guidance: "Checking for new records and sending available changes. You can continue working in your available Herds.", symbol: "arrow.triangle.2.circlepath.icloud")
         }
         if [cloud.owned, cloud.shared].compactMap({ $0 }).contains(where: { !$0.reconciliationConflicts.isEmpty }) {

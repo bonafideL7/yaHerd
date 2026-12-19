@@ -188,9 +188,13 @@ final class LocalHerdPersistenceTests: XCTestCase {
         XCTAssertNil(status(pending).retryTitle)
 
         let failure = CloudStoreActivity.Outcome(startDate: start, endDate: start, state: .failed, issue: .storageQuota)
-        let failed = CloudStorageActivity(accessState: .failed, owned: CloudStoreActivity(importing: failure), shared: nil)
+        var failed = CloudStorageActivity(accessState: .failed, owned: CloudStoreActivity(importing: failure), shared: nil)
         XCTAssertEqual(status(failed).title, "iCloud storage full")
         XCTAssertEqual(status(failed).retryTitle, "Retry Synchronization")
+        failed.synchronizationStarted = start.addingTimeInterval(1)
+        XCTAssertEqual(status(failed).title, "Retrying synchronization")
+        XCTAssertTrue(status(failed).requiresAttention)
+        XCTAssertNil(status(failed).retryTitle)
         XCTAssertEqual(CloudStoreActivity.Issue.classify(NSError(domain: CKErrorDomain, code: CKError.Code.networkUnavailable.rawValue)), .network)
     }
 

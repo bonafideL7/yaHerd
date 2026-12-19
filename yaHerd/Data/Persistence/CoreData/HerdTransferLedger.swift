@@ -186,3 +186,36 @@ extension HerdTransferZoneState {
         }
     }
 }
+
+extension HerdTransferZoneState {
+    mutating func accept(_ version: HerdTransferVersion, isAcknowledgement: Bool) throws {
+        guard !removed else { throw HerdTransferError.remoteRemoved }
+        let value = version.value
+        remote[value.recordName] = version
+        mayCreate = false
+        guard isAcknowledgement, pending[value.recordName]?.value == value else { return }
+        if acknowledged == nil, value.identity.entity != "Herd" {
+            initialPublicationBase[value.recordName] = value
+        }
+        pending.removeValue(forKey: value.recordName)
+        guard pending.isEmpty else { return }
+        guard let sent = queuedGraph else { throw HerdTransferError.invalidState }
+        _ = try sent.indexedRecords()
+        // Only the graph actually queued by the local transaction is acknowledged.
+        acknowledged = sent
+        queuedGraph = nil
+        initialPublicationBase = [:]
+    }
+
+    mutating func markPhysicalDeletion() {
+        blocked = true
+        refreshRequired = nil
+        failure = "A remote record was removed outside yaHerd."
+    }
+
+    mutating func markUnavailable() {
+        blocked = true
+        refreshRequired = nil
+        failure = "The remote Herd or record is unavailable."
+    }
+}

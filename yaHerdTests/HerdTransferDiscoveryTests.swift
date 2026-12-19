@@ -5,23 +5,23 @@ import XCTest
 
 @MainActor
 final class HerdTransferDiscoveryTests: XCTestCase {
-    func testFreshDiscoveryExcludesUnrelatedZonesAndIncludesNewHerds() {
+    func testFreshDiscoveryIncludesOnlyInventoriedHerdZones() {
         let owned = HerdTransferZone.owned(UUID()).zoneID
         let shared = HerdTransferZone(herdID: UUID(), owner: "other-owner").zoneID
         let legacy = CKRecordZone.ID(zoneName: "com.apple.coredata.cloudkit.zone")
         let probe = CKRecordZone.ID(zoneName: "yaHerd.SchemaProbe.example")
-        let scope = HerdTransferZone.fetchScope(for: [owned, shared, legacy, probe])
+        let unrelated = CKRecordZone.default().zoneID
+        let zones = HerdTransferZone.fetchZoneIDs(for: [owned, shared, legacy, probe, unrelated])
 
-        XCTAssertTrue(scope.contains(owned))
-        XCTAssertTrue(scope.contains(shared))
-        XCTAssertTrue(scope.contains(HerdTransferZone.owned(UUID()).zoneID))
-        XCTAssertFalse(scope.contains(legacy))
-        XCTAssertFalse(scope.contains(probe))
+        XCTAssertEqual(Set(zones), Set([owned, shared]))
+        let newHerd = HerdTransferZone.owned(UUID()).zoneID
+        XCTAssertFalse(zones.contains(newHerd))
+        XCTAssertTrue(HerdTransferZone.fetchZoneIDs(for: [owned, newHerd]).contains(newHerd))
     }
 
-    func testEmptyInventoryStillAllowsNewHerdDiscovery() {
-        let scope = HerdTransferZone.fetchScope(for: [])
-        XCTAssertTrue(scope.contains(HerdTransferZone.owned(UUID()).zoneID))
+    func testEmptyOrUnrelatedInventoryNeedsNoZoneFetch() {
+        XCTAssertTrue(HerdTransferZone.fetchZoneIDs(for: []).isEmpty)
+        XCTAssertTrue(HerdTransferZone.fetchZoneIDs(for: [CKRecordZone.default().zoneID]).isEmpty)
     }
 
     func testSingleRecordPartialFailurePreservesExactItemError() {
