@@ -26,6 +26,53 @@ final class HerdRecordReconciliationTests: XCTestCase {
         return .canonical(herdID: herdID, records: records)
     }
 
+    private func snapshot(remote: HerdRecordGraph?, base: HerdRecordGraph? = nil) -> HerdTransferSnapshot {
+        .init(zone: .owned(herdID), acknowledged: base, previouslyQueued: nil, unacknowledged: [],
+              remote: remote, revision: [:], removed: false, fetched: true, blocked: false, failure: nil)
+    }
+
+    func testEmptyDiscoveredZoneWaitsForPublication() {
+        XCTAssertThrowsError(try snapshot(remote: nil).reconciledGraph(local: nil, shared: false)) { error in
+            XCTAssertEqual(error as? HerdTransferError, .incompleteRemoteGraph)
+        }
+    }
+
+    func testFreshInstallationImportsPublishedGraph() throws {
+        let published = graph("Original")
+        XCTAssertEqual(try snapshot(remote: published).reconciledGraph(local: nil, shared: false), published)
+    }
+
+    func testNewOwnedGraphCanStillPublish() throws {
+        let local = graph("New")
+        XCTAssertEqual(try snapshot(remote: nil).reconciledGraph(local: local, shared: false), local)
+    }
+
+    func testDivergentGraphsWithoutBaselineStillConflict() {
+        XCTAssertThrowsError(try snapshot(remote: graph("Remote")).reconciledGraph(local: graph("Local"), shared: false)) {
+            XCTAssertEqual($0 as? HerdRecordError, .conflict(.init(entity: "Herd", id: self.herdID), "baseline"))
+        }
+    }
+
+    func testMissingPreviouslyAcknowledgedGraphStillConflicts() {
+        XCTAssertThrowsError(try snapshot(remote: nil, base: graph("Original")).reconciledGraph(local: nil, shared: false)) {
+            XCTAssertEqual($0 as? HerdRecordError, .conflict(.init(entity: "Herd", id: self.herdID), "baseline"))
+        }
+    }
+
+    func testRootLastPublicationCannotBeImportedEarly() {
+        let children = graph("Original").records.filter { $0.identity.entity != "Herd" }
+        XCTAssertThrowsError(try HerdRecordTransport.downloadedGraph(
+            herdID: herdID, records: children, hasRemoteHistory: true, hasRootVersion: false, acknowledged: nil
+        )) { error in
+            XCTAssertEqual(error as? HerdTransferError, .incompleteRemoteGraph)
+        }
+        XCTAssertThrowsError(try HerdRecordTransport.downloadedGraph(
+            herdID: herdID, records: children, hasRemoteHistory: true, hasRootVersion: true, acknowledged: nil
+        )) { error in
+            XCTAssertEqual(error as? HerdRecordError, .invalidGraph)
+        }
+    }
+
     func testIndependentFieldEditsSurvive() throws {
         let result = try HerdRecordGraph.reconcile(
             base: graph("Original"), local: graph("Local"), remote: graph("Original", sex: "male")
