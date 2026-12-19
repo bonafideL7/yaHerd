@@ -691,23 +691,10 @@ actor HerdReplicationPass {
                 remoteGraph = snapshot.remote
                 guard !snapshot.removed, !snapshot.blocked else { throw HerdTransferError.remoteRemoved }
                 guard snapshot.fetched else { throw HerdTransferError.incompleteRemoteGraph }
-                let desired: HerdRecordGraph
-                switch (local, snapshot.remote, snapshot.acknowledged) {
-                case (let local?, nil, nil) where !shared:
-                    desired = local
-                case (nil, let remote?, nil):
-                    desired = remote
-                case (let local?, let remote?, let base?):
-                    desired = try HerdRecordGraph.reconcile(
-                        base: base, local: local, remote: remote,
-                        previouslyQueued: snapshot.previouslyQueued,
-                        unacknowledged: snapshot.unacknowledged
-                    )
-                case (let local?, let remote?, nil) where local == remote:
-                    desired = local
-                default:
-                    throw HerdRecordError.conflict(HerdRecordIdentity(entity: "Herd", id: zone.herdID), "baseline")
+                if local == nil, snapshot.remote == nil, snapshot.acknowledged == nil {
+                    access.recordConflict(nil, for: zone, shared: shared, generation: generation)
                 }
+                let desired = try snapshot.reconciledGraph(local: local, shared: shared)
                 try await transport.verifySession()
                 guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
                 if shared {
@@ -773,6 +760,28 @@ actor HerdReplicationPass {
         issue = .combining(issue, await transport.transferIssue)
         if let issue { return (.failed, issue) }
         return (pending.union(pendingFailures).isEmpty ? .complete : .waiting, nil)
+    }
+}
+
+extension HerdTransferSnapshot {
+    func reconciledGraph(local: HerdRecordGraph?, shared: Bool) throws -> HerdRecordGraph {
+        switch (local, remote, acknowledged) {
+        case (nil, nil, nil):
+            throw HerdTransferError.incompleteRemoteGraph
+        case (let local?, nil, nil) where !shared:
+            return local
+        case (nil, let remote?, nil):
+            return remote
+        case (let local?, let remote?, let base?):
+            return try HerdRecordGraph.reconcile(
+                base: base, local: local, remote: remote,
+                previouslyQueued: previouslyQueued, unacknowledged: unacknowledged
+            )
+        case (let local?, let remote?, nil) where local == remote:
+            return local
+        default:
+            throw HerdRecordError.conflict(.init(entity: "Herd", id: zone.herdID), "baseline")
+        }
     }
 }
 

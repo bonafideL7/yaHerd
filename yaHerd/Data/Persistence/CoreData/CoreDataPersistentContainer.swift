@@ -475,6 +475,12 @@ struct CloudStoreActivity: Equatable, Sendable {
             let failure = error as NSError
             let unclassified = Self.other(domain: failure.domain, code: failure.code)
             guard let cloudError = error as? CKError else { return unclassified }
+            if cloudError.code == .partialFailure, let failures = cloudError.partialErrorsByItemID {
+                return failures.values.reduce(nil as Self?) { combined, failure in
+                    let item = (failure as? CKError)?.code == .partialFailure ? unclassified : classify(failure)
+                    return combining(combined, item)
+                } ?? unclassified
+            }
             switch cloudError.code {
             case .networkUnavailable, .networkFailure: return .network
             case .permissionFailure, .notAuthenticated: return .permission
@@ -1649,16 +1655,11 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
               let entry = state.zones[zone] else { throw HerdTransferError.unavailable }
         guard entry.refreshRequired != true else { throw HerdTransferError.incompleteRemoteGraph }
         let records = entry.remote.values.compactMap { $0.value.record }
-        let graph: HerdRecordGraph?
-        if records.isEmpty {
-            graph = nil
-        } else {
-            let candidate = HerdRecordGraph.canonical(herdID: zone.herdID, records: records)
-            // Partial downloads must never be treated as deletions or a new
-            // empty Herd. They remain durable until all references resolve.
-            _ = try candidate.indexedRecords()
-            graph = candidate
-        }
+        let graph = try Self.downloadedGraph(
+            herdID: zone.herdID, records: records, hasRemoteHistory: !entry.remote.isEmpty,
+            hasRootVersion: entry.remote["Herd." + zone.herdID.uuidString] != nil,
+            acknowledged: entry.acknowledged
+        )
         return HerdTransferSnapshot(
             zone: zone, acknowledged: entry.acknowledged,
             previouslyQueued: entry.queuedGraph,
@@ -1666,6 +1667,19 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             remote: graph, revision: entry.remote.mapValues(\.changeTag), removed: entry.removed,
             fetched: entry.fetched, blocked: entry.blocked, failure: entry.failure
         )
+    }
+
+    nonisolated static func downloadedGraph(
+        herdID: UUID, records: [HerdRecord], hasRemoteHistory: Bool,
+        hasRootVersion: Bool, acknowledged: HerdRecordGraph?
+    ) throws -> HerdRecordGraph? {
+        if !hasRemoteHistory { return nil }
+        // The root is published last. Children without a root version are
+        // not a complete graph and cannot authorize importing or uploading.
+        if !hasRootVersion, acknowledged == nil { throw HerdTransferError.incompleteRemoteGraph }
+        let graph = HerdRecordGraph.canonical(herdID: herdID, records: records)
+        _ = try graph.indexedRecords()
+        return graph
     }
 
     /// Acknowledge the remote graph only after the caller has committed its
@@ -2001,12 +2015,27 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         CKRecord.ID(recordName: "DeletedHerd." + herdID.uuidString)
     }
     
+    nonisolated static func recordFailure(_ error: Error, for id: CKRecord.ID) -> Error {
+        guard let cloudError = error as? CKError, cloudError.code == .partialFailure,
+              let failures = cloudError.partialErrorsByItemID, failures.count == 1,
+              let itemError = failures[id] else { return error }
+        return itemError
+    }
+
+    private func fetchRecord(_ id: CKRecord.ID) async throws -> CKRecord {
+        do {
+            return try await database.record(for: id)
+        } catch {
+            throw Self.recordFailure(error, for: id)
+        }
+    }
+
     func hasDeletionMarker(for herdID: UUID) async throws -> Bool {
         guard !scope.shared else { throw HerdTransferError.unavailable }
         try await verifyAccount()
 
         do {
-            let record = try await database.record(for: deletionRecordID(for: herdID))
+            let record = try await fetchRecord(deletionRecordID(for: herdID))
             
             try await verifyAccount()
             
@@ -2048,10 +2077,10 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         
         do {
             _ = try await database.save(record)
-        } catch let error as CKError where error.code == .serverRecordChanged {
-            guard try await hasDeletionMarker(for: herdID) else {
-                throw error
-            }
+        } catch {
+            let failure = Self.recordFailure(error, for: record.recordID)
+            guard (failure as? CKError)?.code == .serverRecordChanged,
+                  try await hasDeletionMarker(for: herdID) else { throw failure }
         }
         
         try await verifyAccount()
@@ -2064,7 +2093,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private func fetchShare(_ zone: HerdTransferZone) async throws -> CKShare? {
         try await verifyAccount()
         do {
-            let record = try await database.record(for: shareID(for: zone))
+            let record = try await fetchRecord(shareID(for: zone))
             try await verifyAccount()
             guard let share = record as? CKShare, share.publicPermission == .none else {
                 throw CoreDataHerdSharingError.publicShareUnsupported

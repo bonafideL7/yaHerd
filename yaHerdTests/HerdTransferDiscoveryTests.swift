@@ -24,6 +24,44 @@ final class HerdTransferDiscoveryTests: XCTestCase {
         XCTAssertTrue(scope.contains(HerdTransferZone.owned(UUID()).zoneID))
     }
 
+    func testSingleRecordPartialFailurePreservesExactItemError() {
+        let id = CKRecord.ID(recordName: "marker")
+        let missing = NSError(domain: CKErrorDomain, code: CKError.Code.unknownItem.rawValue)
+        let failure = NSError(domain: CKErrorDomain, code: CKError.Code.partialFailure.rawValue, userInfo: [
+            CKPartialErrorsByItemIDKey: [id: missing]
+        ])
+
+        XCTAssertEqual((HerdRecordTransport.recordFailure(failure, for: id) as NSError).code, missing.code)
+        let other = CKRecord.ID(recordName: "other")
+        XCTAssertEqual((HerdRecordTransport.recordFailure(failure, for: other) as NSError).code, failure.code)
+
+        let denied = NSError(domain: CKErrorDomain, code: CKError.Code.permissionFailure.rawValue)
+        let deniedFailure = NSError(domain: CKErrorDomain, code: CKError.Code.partialFailure.rawValue, userInfo: [
+            CKPartialErrorsByItemIDKey: [id: denied]
+        ])
+        XCTAssertEqual((HerdRecordTransport.recordFailure(deniedFailure, for: id) as NSError).code, denied.code)
+    }
+
+    func testMixedPartialFailureIsNotTreatedAsMissingRecord() {
+        let id = CKRecord.ID(recordName: "marker")
+        let missing = NSError(domain: CKErrorDomain, code: CKError.Code.unknownItem.rawValue)
+        let denied = NSError(domain: CKErrorDomain, code: CKError.Code.permissionFailure.rawValue)
+        let failure = NSError(domain: CKErrorDomain, code: CKError.Code.partialFailure.rawValue, userInfo: [
+            CKPartialErrorsByItemIDKey: [id: missing, CKRecord.ID(recordName: "other"): denied]
+        ])
+
+        XCTAssertEqual((HerdRecordTransport.recordFailure(failure, for: id) as NSError).code, failure.code)
+    }
+
+    func testPartialFailureReportsUnderlyingIssue() {
+        let id = CKRecord.ID(recordName: "marker")
+        let denied = NSError(domain: CKErrorDomain, code: CKError.Code.permissionFailure.rawValue)
+        let failure = NSError(domain: CKErrorDomain, code: CKError.Code.partialFailure.rawValue, userInfo: [
+            CKPartialErrorsByItemIDKey: [id: denied]
+        ])
+        XCTAssertEqual(CloudStoreActivity.Issue.classify(failure), .permission)
+    }
+
     func testUnclassifiedCloudErrorRetainsDiagnosticCode() {
         let error = NSError(domain: CKErrorDomain, code: CKError.Code.serverRejectedRequest.rawValue)
         XCTAssertEqual(
