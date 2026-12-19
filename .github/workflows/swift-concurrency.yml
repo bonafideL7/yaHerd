@@ -96,23 +96,6 @@ jobs:
           set -euo pipefail
           bash Scripts/verify-architecture.sh
 
-      - name: Verify code quality
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_architecture }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Pin SwiftLint so quality thresholds are reproducible.
-          LINT_DIR="$(mktemp -d)"
-          trap 'rm -rf "$LINT_DIR"' EXIT
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip \
-            --output "$LINT_DIR/swiftlint.zip"
-          echo "c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0  $LINT_DIR/swiftlint.zip" | shasum -a 256 --check
-          unzip -q "$LINT_DIR/swiftlint.zip" -d "$LINT_DIR"
-          export PATH="$LINT_DIR:$PATH"
-          swiftlint version
-          swiftlint lint --no-cache yaHerd yaHerdTests
-
       - name: Verify Swift 6 concurrency
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_concurrency }}
         shell: bash
@@ -183,3 +166,20 @@ jobs:
             ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Verify code quality
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_architecture }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pin SwiftLint so quality thresholds are reproducible.
+          LINT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$LINT_DIR"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip \
+            --output "$LINT_DIR/swiftlint.zip"
+          echo "c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0  $LINT_DIR/swiftlint.zip" | shasum -a 256 --check
+          unzip -q "$LINT_DIR/swiftlint.zip" -d "$LINT_DIR"
+          export PATH="$LINT_DIR:$PATH"
+          swiftlint version
+          swiftlint lint --no-cache yaHerd yaHerdTests
