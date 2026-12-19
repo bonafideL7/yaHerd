@@ -1,5 +1,58 @@
 import Foundation
 
+/// Cloud identity belongs to a transfer session, never to the owned database.
+/// The adapter is scoped to an existing verified account and environment.
+struct HerdTransferScope: Codable, Equatable, Sendable {
+    let accountDigest: Data
+    let environment: String
+    let storeIdentity: String
+    let shared: Bool
+
+    // Removed participant zones are retained as tombstones until an explicit
+    // invitation is accepted. Owned removals still need deletion recovery.
+    func tracksOutstandingZone(removed: Bool, permanentlyDeleted: Bool) -> Bool {
+        !permanentlyDeleted && !(shared && removed)
+    }
+}
+
+/// Values exposed to the local reconciliation transaction. Missing graphs
+/// are explicitly distinguished from complete remote graphs or lost access.
+struct HerdTransferSnapshot: Sendable {
+    let zone: HerdTransferZone
+    let acknowledged: HerdRecordGraph?
+    let previouslyQueued: HerdRecordGraph?
+    let unacknowledged: Set<HerdRecordIdentity>
+    let remote: HerdRecordGraph?
+    let revision: [String: String]
+    let removed: Bool
+    let fetched: Bool
+    let blocked: Bool
+    let failure: String?
+}
+
+enum HerdTransferError: LocalizedError, Equatable, Sendable {
+    case unavailable
+    case invalidState
+    case staleVersion
+    case remoteRemoved
+    case incompleteRemoteGraph
+    case oversizedRecord
+    case stalled
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "iCloud synchronization is not authorized."
+        case .invalidState: "The synchronization state could not be verified. Local records were retained."
+        case .staleVersion: "iCloud records changed during reconciliation. Retry synchronization."
+        case .remoteRemoved: "The remote Herd is no longer available. Local records were retained."
+        case .incompleteRemoteGraph: "The remote Herd has not finished downloading."
+        case .oversizedRecord: "A record exceeds the supported iCloud transfer size."
+        case .stalled: "iCloud stopped responding. Local changes were retained; synchronization can be retried."
+        }
+    }
+}
+
+
 /// A tombstone is saved as a record rather than a blind CloudKit deletion.
 /// It retains the change tag so an offline delete cannot erase a competing edit.
 struct HerdTransferValue: Codable, Equatable, Sendable {

@@ -712,7 +712,7 @@ final class CoreDataPersistentContainer {
 
     #if DEBUG
     static func developmentSchemaFingerprint() throws -> String {
-        let hashes = try loadModel().entityVersionHashesByName
+        let hashes = try bundledModel.get().entityVersionHashesByName
         let signature = hashes.keys.sorted().map { name in
             name + ":" + (hashes[name]?.base64EncodedString() ?? "")
         }.joined(separator: "|")
@@ -726,7 +726,7 @@ final class CoreDataPersistentContainer {
     /// Only a deliberate signed development command creates a schema probe.
     static func runDevelopmentSchemaValidation(initialize: Bool) async throws {
         #if YAHERD_ICLOUD_DEVELOPMENT
-        let model = try loadModel()
+        let model = try bundledModel.get()
         for entity in model.entities {
             guard entity.attributesByName["id"]?.type == .uuid else { throw HerdRecordError.invalidIdentity }
             for attribute in entity.attributesByName.values {
@@ -793,7 +793,7 @@ final class CoreDataPersistentContainer {
            CloudKitStoreAccountBinding.mayContainCloudRecords(at: storeURL) {
             throw CloudKitStoreAccessError.mirroredStoreRequiresCloudKit
         }
-        let model = try loadModel()
+        let model = try bundledModel.get()
         let container = NSPersistentContainer(name: modelName, managedObjectModel: model)
 
         let description: NSPersistentStoreDescription
@@ -1144,10 +1144,6 @@ final class CoreDataPersistentContainer {
         }
         return model
     }
-
-    private static func loadModel() throws -> NSManagedObjectModel {
-        try bundledModel.get()
-    }
 }
 
 /// An immutable native delivery envelope. Metadata is supplied by UIKit and
@@ -1299,21 +1295,6 @@ final class HerdInvitationInbox: ObservableObject {
 
 // MARK: - Application-owned record transport
 
-/// Cloud identity belongs to a transfer session, never to the owned database.
-/// The adapter is scoped to an existing verified account and environment.
-struct HerdTransferScope: Codable, Equatable, Sendable {
-    let accountDigest: Data
-    let environment: String
-    let storeIdentity: String
-    let shared: Bool
-
-    // Removed participant zones are retained as tombstones until an explicit
-    // invitation is accepted. Owned removals still need deletion recovery.
-    func tracksOutstandingZone(removed: Bool, permanentlyDeleted: Bool) -> Bool {
-        !permanentlyDeleted && !(shared && removed)
-    }
-}
-
 struct HerdTransferZone: Codable, Hashable, Sendable {
     let herdID: UUID
     let owner: String
@@ -1353,49 +1334,12 @@ private struct HerdTransferState: Codable, Sendable {
     var zones: [HerdTransferZone: HerdTransferZoneState] = [:]
 }
 
-/// Values exposed to the local reconciliation transaction. Missing graphs
-/// are explicitly distinguished from complete remote graphs or lost access.
-struct HerdTransferSnapshot: Sendable {
-    let zone: HerdTransferZone
-    let acknowledged: HerdRecordGraph?
-    let previouslyQueued: HerdRecordGraph?
-    let unacknowledged: Set<HerdRecordIdentity>
-    let remote: HerdRecordGraph?
-    let revision: [String: String]
-    let removed: Bool
-    let fetched: Bool
-    let blocked: Bool
-    let failure: String?
-}
-
-enum HerdTransferError: LocalizedError, Equatable, Sendable {
-    case unavailable
-    case invalidState
-    case staleVersion
-    case remoteRemoved
-    case incompleteRemoteGraph
-    case oversizedRecord
-    case stalled
-
-    var errorDescription: String? {
-        switch self {
-        case .unavailable: "iCloud synchronization is not authorized."
-        case .invalidState: "The synchronization state could not be verified. Local records were retained."
-        case .staleVersion: "iCloud records changed during reconciliation. Retry synchronization."
-        case .remoteRemoved: "The remote Herd is no longer available. Local records were retained."
-        case .incompleteRemoteGraph: "The remote Herd has not finished downloading."
-        case .oversizedRecord: "A record exceeds the supported iCloud transfer size."
-        case .stalled: "iCloud stopped responding. Local changes were retained; synchronization can be retried."
-        }
-    }
-}
-
 /// Apple's sync engine handles scheduling primitives, change tokens and
 /// retries. This actor owns durable application-level state, scoped to one
 /// account, store and database. It never deletes or opens the local database.
 /// The caller may reconcile/apply only complete graphs, then acknowledge
 /// the exact remote revision before queuing outgoing work.
-actor HerdRecordTransport: CKSyncEngineDelegate {
+actor HerdRecordTransport {
     fileprivate static let recordType = "YaHerdRecordV1"
     fileprivate static let deletionRecordType = "YaHerdDeletionV1"
     fileprivate static let deletionDateField = "deletedAt"
@@ -2299,44 +2243,138 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return Data(SHA256.hash(data: Data(currentUser.recordName.utf8))) == digest
     }
 
-    func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
-        guard engine === syncEngine, canReuse else { return }
-        if let operation = engineOperation {
-            let acceptsEvent = await operation.recordProgress()
-            guard engine === syncEngine, canReuse else { return }
-            if !acceptsEvent {
-                // Account changes must still revoke authorization while a
-                // cancelled operation's other callbacks are quarantined.
-                guard case .accountChange = event else { return }
+    func recordSharedAccessRemoval(_ zone: HerdTransferZone) throws {
+        guard scope.shared, !processing, canReuse else { throw HerdTransferError.unavailable }
+        try markRemoved(zone)
+    }
+
+    private func markRemoved(_ zone: HerdTransferZone) throws {
+        guard state.zones[zone]?.permanentlyDeleted != true else { return }
+        try updateZone(zone) {
+            $0.removed = true
+            $0.mayCreate = false
+            $0.fetched = false
+            $0.refreshRequired = nil
+            $0.failure = "The remote Herd is no longer available."
+        }
+    }
+
+    private func acceptRemote(_ record: CKRecord, isAcknowledgement: Bool) throws {
+        guard let zone = HerdTransferZone(zoneID: record.recordID.zoneID),
+              record.recordType == Self.recordType else { return }
+        // Removed zones remain inaccessible until an explicit shared
+        // reacceptance. Late callbacks cannot reactivate their ledger.
+        guard state.zones[zone]?.removed != true else { return }
+        guard let payload = record["payload"] as? Data,
+              payload.count <= HerdTransferValue.maxPayloadBytes,
+              let changeTag = record.recordChangeTag else { throw HerdTransferError.invalidState }
+        let value = try JSONDecoder().decode(HerdTransferValue.self, from: payload)
+        guard value.recordName == record.recordID.recordName,
+              value.record?.identity == nil || value.record?.identity == value.identity else {
+            throw HerdTransferError.invalidState
+        }
+        if value.identity.entity == "Herd" {
+            guard value.identity.id == zone.herdID, value.record != nil else {
+                throw HerdTransferError.invalidState
+            }
+        } else if let record = value.record {
+            guard record.links["herd"] == .record(HerdRecordIdentity(entity: "Herd", id: zone.herdID)) else {
+                throw HerdTransferError.invalidState
             }
         }
+        let coder = NSKeyedArchiver(requiringSecureCoding: true)
+        record.encodeSystemFields(with: coder)
+        coder.finishEncoding()
+        let version = HerdTransferVersion(value: value, systemFields: coder.encodedData, changeTag: changeTag)
+        if state.zones[zone]?.refreshRequired == true {
+            // Observing a remote record revokes creation authorization even
+            // if the refresh is interrupted or the zone subsequently vanishes.
+            if state.zones[zone]?.mayCreate == true {
+                try updateZone(zone) { $0.mayCreate = false }
+            }
+            // Incomplete refreshes never replace the durable remote cache.
+            // An expiration during an ordinary fetch has no staging buffer.
+            if !isAcknowledgement, refreshRecords[zone] != nil {
+                refreshRecords[zone]?[value.recordName] = version
+            }
+            return
+        }
+        try updateZone(zone) {
+            guard !$0.removed else { throw HerdTransferError.remoteRemoved }
+            $0.remote[value.recordName] = version
+            $0.mayCreate = false
+            if isAcknowledgement, $0.pending[value.recordName]?.value == value {
+                if $0.acknowledged == nil, value.identity.entity != "Herd" {
+                    $0.initialPublicationBase[value.recordName] = value
+                }
+                $0.pending.removeValue(forKey: value.recordName)
+                // Once the full outgoing graph is acknowledged, retain its
+                // exact remote baseline for later independent local edits.
+                if $0.pending.isEmpty {
+                    guard let sent = $0.queuedGraph else { throw HerdTransferError.invalidState }
+                    _ = try sent.indexedRecords()
+                    // Only the graph actually queued by the local transaction
+                    // is acknowledged. Remote changes that arrived during a
+                    // send must still be reconciled into the local database.
+                    $0.acknowledged = sent
+                    $0.queuedGraph = nil
+                    $0.initialPublicationBase = [:]
+                }
+            }
+        }
+    }
+
+    private func recordToSend(_ id: CKRecord.ID) -> CKRecord? {
+        guard !stopped, !storageFailure,
+              let zone = HerdTransferZone(zoneID: id.zoneID), let entry = state.zones[zone],
+              entry.isSendableRecord(id.recordName),
+              let pending = entry.pending[id.recordName] else { return nil }
+        do {
+            let record: CKRecord
+            if let previous = entry.remote[id.recordName] {
+                let decoder = try NSKeyedUnarchiver(forReadingFrom: previous.systemFields)
+                decoder.requiresSecureCoding = true
+                defer { decoder.finishDecoding() }
+                guard let restored = CKRecord(coder: decoder),
+                      restored.recordID == id, restored.recordChangeTag == pending.expectedChangeTag else {
+                    throw HerdTransferError.invalidState
+                }
+                record = restored
+            } else {
+                record = CKRecord(recordType: Self.recordType, recordID: id)
+            }
+            let payload = try JSONEncoder().encode(pending.value)
+            guard payload.count <= HerdTransferValue.maxPayloadBytes else { throw HerdTransferError.oversizedRecord }
+            record["payload"] = payload as NSData
+            return record
+        } catch {
+            storageFailure = true
+            ReliabilityLog.persistenceFailure("herd-record-transfer-encode", error: error)
+            return nil
+        }
+    }
+}
+
+
+extension HerdRecordTransport: CKSyncEngineDelegate {
+    private func acceptsEngineEvent(_ event: CKSyncEngine.Event, engine syncEngine: CKSyncEngine) async -> Bool {
+        guard engine === syncEngine, canReuse else { return false }
+        guard let operation = engineOperation else { return true }
+        let acceptsEvent = await operation.recordProgress()
+        guard engine === syncEngine, canReuse else { return false }
+        if acceptsEvent { return true }
+        // Account changes must revoke authorization even during quarantine.
+        if case .accountChange = event { return true }
+        return false
+    }
+
+    func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        guard await acceptsEngineEvent(event, engine: syncEngine),
+              engine === syncEngine, canReuse else { return }
         do {
             switch event {
             case .accountChange(let change):
-                // The event contains the exact CloudKit user identity. The
-                // explicit fetch/send verifies the account before and after
-                // the operation; awaiting another CloudKit request inside
-                // this serial delegate callback delays engine completion.
-                if Self.matchesVerifiedSignIn(change.changeType, digest: scope.accountDigest) {
-                    var candidate = state
-                    for zone in Array(candidate.zones.keys) {
-                        guard var entry = candidate.zones[zone], !entry.removed,
-                              !entry.blocked, entry.refreshRequired != true,
-                              !entry.remote.isEmpty || entry.acknowledged != nil else { continue }
-                        entry.refreshRequired = true
-                        entry.fetched = false
-                        candidate.zones[zone] = entry
-                    }
-                    if candidate.zones != state.zones { try persist(candidate) }
-                    ReliabilityLog.persistenceEvent("replication-engine-verified-sign-in", detail: scopeName)
-                    return
-                }
-                // Sign-out, another account and unknown events never
-                // authorize transfer or cached access.
-                stopped = true
-                accountInvalidated()
-                ReliabilityLog.persistenceEvent("replication-engine-account-invalidated")
-                return
+                try handleAccountChange(change.changeType)
             case .stateUpdate(let update):
                 var candidate = state
                 candidate.engine = update.stateSerialization
@@ -2430,85 +2468,30 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         }
     }
 
-    func recordSharedAccessRemoval(_ zone: HerdTransferZone) throws {
-        guard scope.shared, !processing, canReuse else { throw HerdTransferError.unavailable }
-        try markRemoved(zone)
-    }
-
-    private func markRemoved(_ zone: HerdTransferZone) throws {
-        guard state.zones[zone]?.permanentlyDeleted != true else { return }
-        try updateZone(zone) {
-            $0.removed = true
-            $0.mayCreate = false
-            $0.fetched = false
-            $0.refreshRequired = nil
-            $0.failure = "The remote Herd is no longer available."
-        }
-    }
-
-    private func acceptRemote(_ record: CKRecord, isAcknowledgement: Bool) throws {
-        guard let zone = HerdTransferZone(zoneID: record.recordID.zoneID),
-              record.recordType == Self.recordType else { return }
-        // Removed zones remain inaccessible until an explicit shared
-        // reacceptance. Late callbacks cannot reactivate their ledger.
-        guard state.zones[zone]?.removed != true else { return }
-        guard let payload = record["payload"] as? Data,
-              payload.count <= HerdTransferValue.maxPayloadBytes,
-              let changeTag = record.recordChangeTag else { throw HerdTransferError.invalidState }
-        let value = try JSONDecoder().decode(HerdTransferValue.self, from: payload)
-        guard value.recordName == record.recordID.recordName,
-              value.record?.identity == nil || value.record?.identity == value.identity else {
-            throw HerdTransferError.invalidState
-        }
-        if value.identity.entity == "Herd" {
-            guard value.identity.id == zone.herdID, value.record != nil else {
-                throw HerdTransferError.invalidState
+    private func handleAccountChange(_ change: CKSyncEngine.Event.AccountChange.ChangeType) throws {
+        // The event contains the exact CloudKit user identity. The
+        // explicit fetch/send verifies the account before and after
+        // the operation; awaiting another CloudKit request inside
+        // this serial delegate callback delays engine completion.
+        if Self.matchesVerifiedSignIn(change, digest: scope.accountDigest) {
+            var candidate = state
+            for zone in Array(candidate.zones.keys) {
+                guard var entry = candidate.zones[zone], !entry.removed,
+                      !entry.blocked, entry.refreshRequired != true,
+                      !entry.remote.isEmpty || entry.acknowledged != nil else { continue }
+                entry.refreshRequired = true
+                entry.fetched = false
+                candidate.zones[zone] = entry
             }
-        } else if let record = value.record {
-            guard record.links["herd"] == .record(HerdRecordIdentity(entity: "Herd", id: zone.herdID)) else {
-                throw HerdTransferError.invalidState
-            }
-        }
-        let coder = NSKeyedArchiver(requiringSecureCoding: true)
-        record.encodeSystemFields(with: coder)
-        coder.finishEncoding()
-        let version = HerdTransferVersion(value: value, systemFields: coder.encodedData, changeTag: changeTag)
-        if state.zones[zone]?.refreshRequired == true {
-            // Observing a remote record revokes creation authorization even
-            // if the refresh is interrupted or the zone subsequently vanishes.
-            if state.zones[zone]?.mayCreate == true {
-                try updateZone(zone) { $0.mayCreate = false }
-            }
-            // Incomplete refreshes never replace the durable remote cache.
-            // An expiration during an ordinary fetch has no staging buffer.
-            if !isAcknowledgement, refreshRecords[zone] != nil {
-                refreshRecords[zone]?[value.recordName] = version
-            }
+            if candidate.zones != state.zones { try persist(candidate) }
+            ReliabilityLog.persistenceEvent("replication-engine-verified-sign-in", detail: scopeName)
             return
         }
-        try updateZone(zone) {
-            guard !$0.removed else { throw HerdTransferError.remoteRemoved }
-            $0.remote[value.recordName] = version
-            $0.mayCreate = false
-            if isAcknowledgement, $0.pending[value.recordName]?.value == value {
-                if $0.acknowledged == nil, value.identity.entity != "Herd" {
-                    $0.initialPublicationBase[value.recordName] = value
-                }
-                $0.pending.removeValue(forKey: value.recordName)
-                // Once the full outgoing graph is acknowledged, retain its
-                // exact remote baseline for later independent local edits.
-                if $0.pending.isEmpty {
-                    guard let sent = $0.queuedGraph else { throw HerdTransferError.invalidState }
-                    _ = try sent.indexedRecords()
-                    // Only the graph actually queued by the local transaction
-                    // is acknowledged. Remote changes that arrived during a
-                    // send must still be reconciled into the local database.
-                    $0.acknowledged = sent
-                    $0.queuedGraph = nil
-                    $0.initialPublicationBase = [:]
-                }
-            }
-        }
+        // Sign-out, another account and unknown events never
+        // authorize transfer or cached access.
+        stopped = true
+        accountInvalidated()
+        ReliabilityLog.persistenceEvent("replication-engine-account-invalidated")
     }
 
     func nextRecordZoneChangeBatch(
@@ -2528,36 +2511,6 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         return CKSyncEngine.RecordZoneChangeBatch(
             recordsToSave: records, recordIDsToDelete: [], atomicByZone: true
         )
-    }
-
-    private func recordToSend(_ id: CKRecord.ID) -> CKRecord? {
-        guard !stopped, !storageFailure,
-              let zone = HerdTransferZone(zoneID: id.zoneID), let entry = state.zones[zone],
-              entry.isSendableRecord(id.recordName),
-              let pending = entry.pending[id.recordName] else { return nil }
-        do {
-            let record: CKRecord
-            if let previous = entry.remote[id.recordName] {
-                let decoder = try NSKeyedUnarchiver(forReadingFrom: previous.systemFields)
-                decoder.requiresSecureCoding = true
-                defer { decoder.finishDecoding() }
-                guard let restored = CKRecord(coder: decoder),
-                      restored.recordID == id, restored.recordChangeTag == pending.expectedChangeTag else {
-                    throw HerdTransferError.invalidState
-                }
-                record = restored
-            } else {
-                record = CKRecord(recordType: Self.recordType, recordID: id)
-            }
-            let payload = try JSONEncoder().encode(pending.value)
-            guard payload.count <= HerdTransferValue.maxPayloadBytes else { throw HerdTransferError.oversizedRecord }
-            record["payload"] = payload as NSData
-            return record
-        } catch {
-            storageFailure = true
-            ReliabilityLog.persistenceFailure("herd-record-transfer-encode", error: error)
-            return nil
-        }
     }
 }
 
