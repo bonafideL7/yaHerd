@@ -369,8 +369,8 @@ else:
     }:
         failures.append(f"{development_entitlements_path}: incorrect development-only capability configuration")
 
-# The distribution build explicitly selects Production. APNs still comes
-# from the signing profile so a development identity is never forced for Release.
+# The distribution build explicitly selects Production for both CloudKit and
+# APNs. CKSyncEngine requires push notifications; signing remains automatic.
 production_entitlements_path = Path("yaHerd/yaHerd-iCloudProduction.entitlements")
 try:
     production_entitlements = plistlib.loads(production_entitlements_path.read_bytes())
@@ -379,6 +379,7 @@ except (OSError, ValueError, plistlib.InvalidFileException) as error:
 else:
     if production_entitlements != {
         **expected_entitlements,
+        "aps-environment": "production",
         "com.apple.developer.icloud-container-environment": "Production",
     }:
         failures.append(f"{production_entitlements_path}: incorrect production capability configuration")
