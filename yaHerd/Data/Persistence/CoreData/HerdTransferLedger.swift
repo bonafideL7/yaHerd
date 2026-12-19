@@ -1,0 +1,123 @@
+import Foundation
+
+/// A tombstone is saved as a record rather than a blind CloudKit deletion.
+/// It retains the change tag so an offline delete cannot erase a competing edit.
+struct HerdTransferValue: Codable, Equatable, Sendable {
+    let identity: HerdRecordIdentity
+    let record: HerdRecord?
+
+    static let maxPayloadBytes = 750_000
+
+    var recordName: String { identity.entity + "." + identity.id.uuidString }
+}
+
+struct HerdTransferVersion: Codable, Equatable, Sendable {
+    let value: HerdTransferValue
+    let systemFields: Data
+    let changeTag: String
+}
+
+struct HerdTransferPending: Codable, Equatable, Sendable {
+    let value: HerdTransferValue
+    /// The exact remote version against which the application reconciled.
+    let expectedChangeTag: String?
+}
+
+struct HerdTransferZoneState: Codable, Equatable, Sendable {
+    var remote: [String: HerdTransferVersion] = [:]
+    var pending: [String: HerdTransferPending] = [:]
+    var acknowledged: HerdRecordGraph?
+    var queuedGraph: HerdRecordGraph?
+    // Confirmed values of an unfinished first publication, including
+    // tombstones. Preserve evidence across local edits and lost send replies.
+    var initialPublicationBase: [String: HerdTransferValue] = [:]
+    var removed = false
+    var permanentlyDeleted: Bool?
+    var fetched = false
+    var mayCreate = false
+    var blocked = false
+    // Durable until a fresh engine has completed and validated the whole zone.
+    var refreshRequired: Bool?
+    var failure: String?
+}
+
+extension HerdTransferZoneState {
+    static func pendingChanges(
+        for records: [HerdRecordIdentity: HerdRecord],
+        against previous: [String: HerdTransferVersion]
+    ) throws -> [String: HerdTransferPending] {
+        var pending: [String: HerdTransferPending] = [:]
+        for record in records.values {
+            let value = HerdTransferValue(identity: record.identity, record: record)
+            if previous[value.recordName]?.value != value {
+                guard try JSONEncoder().encode(value).count <= HerdTransferValue.maxPayloadBytes else {
+                    throw HerdTransferError.oversizedRecord
+                }
+                pending[value.recordName] = HerdTransferPending(
+                    value: value, expectedChangeTag: previous[value.recordName]?.changeTag
+                )
+            }
+        }
+        for (name, version) in previous where version.value.record != nil && records[version.value.identity] == nil {
+            guard version.value.identity.entity != "Herd" else {
+                throw HerdTransferError.remoteRemoved
+            }
+            pending[name] = HerdTransferPending(
+                value: HerdTransferValue(identity: version.value.identity, record: nil),
+                expectedChangeTag: version.changeTag
+            )
+        }
+        return pending
+    }
+
+    /// Finish only a proven interrupted upload. An invalid remote graph is
+    /// never imported or used as a new reconciliation ancestor.
+    func interruptedUpdatePending(herdID: UUID) throws -> [String: HerdTransferPending]? {
+        guard fetched, !removed, !blocked, refreshRequired != true,
+              let base = acknowledged, let queued = queuedGraph, !pending.isEmpty else { return nil }
+        let records = remote.values.compactMap(\.value.record)
+        let remoteGraph = HerdRecordGraph.canonical(herdID: herdID, records: records)
+        guard (try? remoteGraph.indexedRecords()) == nil else { return nil }
+        guard try Self.matchesInterruptedUpdate(
+            base: base, queued: queued, remote: remoteGraph,
+            pending: Set(pending.values.map(\.value.identity))
+        ) else { return nil }
+        // Physical disappearance is not an application tombstone.
+        guard base.records.allSatisfy({
+            remote[HerdTransferValue(identity: $0.identity, record: nil).recordName] != nil
+        }) else { return nil }
+        let queuedRecords = try queued.indexedRecords()
+        var remaining = pending
+        for (name, change) in pending {
+            guard name == change.value.recordName,
+                  change.value.record == queuedRecords[change.value.identity] else { return nil }
+            if remote[name]?.value == change.value {
+                remaining.removeValue(forKey: name)
+            } else if remote[name]?.changeTag != change.expectedChangeTag {
+                return nil
+            }
+        }
+        guard !remaining.isEmpty else { return nil }
+        return remaining
+    }
+
+    private static func matchesInterruptedUpdate(
+        base: HerdRecordGraph, queued: HerdRecordGraph, remote: HerdRecordGraph,
+        pending: Set<HerdRecordIdentity>
+    ) throws -> Bool {
+        guard base.herdID == queued.herdID, queued.herdID == remote.herdID else { return false }
+        let prior = try base.indexedRecords()
+        let desired = try queued.indexedRecords()
+        var downloaded: [HerdRecordIdentity: HerdRecord] = [:]
+        for record in remote.records {
+            guard downloaded.updateValue(record, forKey: record.identity) == nil else { return false }
+        }
+        guard downloaded[remote.rootIdentity] != nil else { return false }
+        let identities = Set(prior.keys).union(desired.keys).union(downloaded.keys)
+        guard pending.isSubset(of: identities) else { return false }
+        return identities.allSatisfy { identity in
+            downloaded[identity] == desired[identity] ||
+                (pending.contains(identity) && downloaded[identity] == prior[identity])
+        }
+    }
+}

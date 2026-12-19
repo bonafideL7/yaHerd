@@ -73,7 +73,7 @@ final class HerdRecordReconciliationTests: XCTestCase {
         }
     }
 
-    func testInterruptedUpdateRecognizesOnlyKnownPartialWrites() throws {
+    func testInterruptedUpdateResumesOnlyProvenPendingWrites() throws {
         let base = graph("Original", second: nil)
         let target = HerdRecordIdentity(entity: "Animal", id: secondAnimalID)
         let source = HerdRecordIdentity(entity: "Animal", id: animalID)
@@ -85,21 +85,32 @@ final class HerdRecordReconciliationTests: XCTestCase {
         })
         let partial = HerdRecordGraph.canonical(herdID: herdID, records: queued.records.filter { $0.identity != target })
         XCTAssertThrowsError(try partial.indexedRecords())
-        XCTAssertTrue(try HerdRecordGraph.matchesInterruptedUpdate(
-            base: base, queued: queued, remote: partial, pending: [target]
-        ))
-        XCTAssertFalse(try HerdRecordGraph.matchesInterruptedUpdate(
-            base: base, queued: queued, remote: partial, pending: []
-        ))
-        let competing = HerdRecordGraph.canonical(herdID: herdID, records: partial.records.map { record in
-            guard record.identity == source else { return record }
-            var attributes = record.attributes
-            attributes["name"] = .string("Changed on another device")
-            return HerdRecord(identity: record.identity, attributes: attributes, links: record.links)
-        })
-        XCTAssertFalse(try HerdRecordGraph.matchesInterruptedUpdate(
-            base: base, queued: queued, remote: competing, pending: [target]
-        ))
+        var entry = HerdTransferZoneState()
+        entry.fetched = true
+        entry.acknowledged = base
+        entry.queuedGraph = queued
+        for record in partial.records {
+            let value = HerdTransferValue(identity: record.identity, record: record)
+            entry.remote[value.recordName] = .init(value: value, systemFields: Data(), changeTag: "confirmed")
+        }
+        let targetValue = HerdTransferValue(identity: target, record: try queued.indexedRecords()[target])
+        entry.pending[targetValue.recordName] = .init(value: targetValue, expectedChangeTag: nil)
+        XCTAssertEqual(try entry.interruptedUpdatePending(herdID: herdID), entry.pending)
+        var changed = entry
+        changed.remote[targetValue.recordName] = .init(
+            value: .init(identity: target, record: nil), systemFields: Data(), changeTag: "competing"
+        )
+        XCTAssertNil(try changed.interruptedUpdatePending(herdID: herdID))
+        changed = entry
+        let sourceName = HerdTransferValue(identity: source, record: nil).recordName
+        let previous = try XCTUnwrap(changed.remote[sourceName]?.value.record)
+        var attributes = previous.attributes
+        attributes["name"] = .string("Competing edit")
+        let edited = HerdRecord(identity: source, attributes: attributes, links: previous.links)
+        changed.remote[sourceName] = .init(
+            value: .init(identity: source, record: edited), systemFields: Data(), changeTag: "competing"
+        )
+        XCTAssertNil(try changed.interruptedUpdatePending(herdID: herdID))
     }
 
     func testIndependentFieldEditsSurvive() throws {
