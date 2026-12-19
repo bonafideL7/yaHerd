@@ -41,6 +41,7 @@ actor HerdEngineOperation {
         lastProgress = clock.now
         requestTask = Task {
             do {
+                try Task.checkCancellation()
                 try await request()
                 result = .success(())
             } catch {
