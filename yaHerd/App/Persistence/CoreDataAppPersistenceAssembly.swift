@@ -37,7 +37,7 @@ final class CoreDataAppPersistenceAssembly: PersistenceAssembly {
     }
 
     func closeForRuntimeReload() async -> Bool {
-        await assembly.contextFactory.stopReplication()
+        guard await assembly.contextFactory.stopReplication() else { return false }
         return await assembly.contextFactory.closeForRuntimeReload()
     }
 

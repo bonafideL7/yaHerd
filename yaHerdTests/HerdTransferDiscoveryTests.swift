@@ -70,3 +70,28 @@ final class HerdTransferDiscoveryTests: XCTestCase {
         )
     }
 }
+
+extension HerdTransferDiscoveryTests {
+    func testBatchCandidatesKeepInitialRootLastAndRejectStaleVersions() {
+        let herdID = UUID()
+        let rootID = HerdRecordIdentity(entity: "Herd", id: herdID)
+        let childID = HerdRecordIdentity(entity: "Animal", id: UUID())
+        let root = HerdTransferValue(identity: rootID, record: .init(identity: rootID, attributes: [:], links: [:]))
+        let child = HerdTransferValue(identity: childID, record: .init(
+            identity: childID, attributes: [:], links: ["herd": .record(rootID)]
+        ))
+        var entry = HerdTransferZoneState()
+        entry.fetched = true
+        entry.pending[root.recordName] = .init(value: root, expectedChangeTag: nil)
+        entry.pending[child.recordName] = .init(value: child, expectedChangeTag: nil)
+        XCTAssertEqual(entry.sendableRecordNames, [child.recordName])
+
+        entry.remote[child.recordName] = .init(value: child, systemFields: Data(), changeTag: "newer")
+        XCTAssertTrue(entry.sendableRecordNames.isEmpty)
+        entry.pending.removeValue(forKey: child.recordName)
+        XCTAssertEqual(entry.sendableRecordNames, [root.recordName])
+
+        entry.refreshRequired = true
+        XCTAssertTrue(entry.sendableRecordNames.isEmpty)
+    }
+}

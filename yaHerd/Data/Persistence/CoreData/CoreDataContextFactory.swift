@@ -41,12 +41,11 @@ final class CoreDataContextFactory: Sendable {
         } catch { }
     }
 
-    func stopReplication() async {
-        let session = replicationSession.withLock { value -> HerdReplicationSession? in
-            defer { value = nil }
-            return value
-        }
-        await session?.stop()
+    func stopReplication() async -> Bool {
+        guard let session = replicationSession.withLock({ $0 }) else { return true }
+        guard await session.stop() else { return false }
+        replicationSession.withLock { $0 = nil }
+        return true
     }
     private let lastLocalSave = Mutex<Date?>(nil)
     private let localSaveObserver = Mutex<(any NSObjectProtocol)?>(nil)

@@ -613,12 +613,19 @@ actor HerdReplicationSession {
         let generation = access.generation
         if let active, active.generation == generation, access.isAuthorized(generation),
            await active.owned.canReuse, await active.shared.canReuse {
-            try await active.owned.verifySession()
+            do {
+                try await active.owned.verifySession()
+            } catch HerdTransferError.stalled {
+                // An undrained owned engine cannot authorize new owned
+                // operations, but must not starve the independent shared scope.
+                try await active.shared.verifySession()
+            }
             return active
         }
         if let active {
-            await active.owned.stop()
-            await active.shared.stop()
+            let ownedStopped = await active.owned.stop()
+            let sharedStopped = await active.shared.stop()
+            guard ownedStopped, sharedStopped else { throw HerdTransferError.stalled }
             self.active = nil
         }
         let authorization = try await CloudKitStoreAccountBinding.authorizeReplication(
@@ -813,12 +820,14 @@ actor HerdReplicationSession {
         try access.removeAccess(to: member.zone, generation: session.generation)
     }
 
-    func stop() async {
+    func stop() async -> Bool {
         stopped = true
         if let active {
-            await active.owned.stop()
-            await active.shared.stop()
+            let ownedStopped = await active.owned.stop()
+            let sharedStopped = await active.shared.stop()
+            guard ownedStopped, sharedStopped else { return false }
         }
         active = nil
+        return true
     }
 }

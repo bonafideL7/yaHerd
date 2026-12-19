@@ -1132,15 +1132,21 @@ final class CoreDataPersistentContainer {
         )
     }
 
-    private static func loadModel() throws -> NSManagedObjectModel {
+    // Core Data registers entity/class mappings globally. Reuse the same
+    // immutable model across coordinators, including local/cloud route reloads.
+    // No caller mutates the compiled model.
+    nonisolated(unsafe) private static let bundledModel: Result<NSManagedObjectModel, Error> = Result {
         let bundle = Bundle(for: CDHerd.self)
         let url = bundle.url(forResource: modelName, withExtension: "momd")
             ?? bundle.url(forResource: modelName, withExtension: "mom")
-
         guard let url, let model = NSManagedObjectModel(contentsOf: url) else {
             throw CoreDataPersistenceError.modelNotFound(name: modelName)
         }
         return model
+    }
+
+    private static func loadModel() throws -> NSManagedObjectModel {
+        try bundledModel.get()
     }
 }
 
@@ -1419,9 +1425,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     }
     private let accountInvalidated: @Sendable () -> Void
     private let authorizationIsCurrent: @Sendable () -> Bool
-    private let clock = ContinuousClock()
-    private var lastEngineProgress: ContinuousClock.Instant?
-    private var engineStalled = false
+    private var engineOperation: HerdEngineOperation?
+    private var authorizedBatch = Set<CKRecord.ID>()
 
     init(
         storeURL: URL, storeIdentity: String, authorization: CloudMirroringAuthorization,
@@ -1481,6 +1486,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     private func verifyAccount() async throws {
         guard canReuse else { throw HerdTransferError.unavailable }
+        try await recoverEngineIfDrained()
         let status = try await cloud.accountStatus()
         if status == .temporarilyUnavailable || status == .couldNotDetermine {
             throw CloudKitStoreAccessError.accountTemporarilyUnavailable
@@ -1681,43 +1687,41 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         }
     }
 
-    // Keep the transport serialized until CloudKit actually returns, even
-    // after requesting cancellation. Never start another engine operation
-    // over a possibly unfinished transfer.
+    // Never replace an engine that might still be sending or fetching.
+    // The persisted cursor/ledger remains authoritative after interruption.
+    private func recoverEngineIfDrained() async throws {
+        guard let operation = engineOperation else { return }
+        guard await operation.isDrained else { throw HerdTransferError.stalled }
+        if await operation.interrupted {
+            engine = nil
+            ReliabilityLog.persistenceEvent("replication-engine-drained", detail: scopeName)
+        }
+        engineOperation = nil
+    }
+
     private func performEngineOperation(
         _ engine: CKSyncEngine, operation: String,
         request: @escaping @Sendable () async throws -> Void
     ) async throws {
-        lastEngineProgress = clock.now
-        engineStalled = false
-        defer { lastEngineProgress = nil }
+        guard engineOperation == nil, canReuse else { throw HerdTransferError.unavailable }
+        let active = HerdEngineOperation()
+        engineOperation = active
         ReliabilityLog.persistenceEvent("replication-" + operation + "-started", detail: scopeName)
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { @concurrent in try await request() }
-                group.addTask { @concurrent in try await self.cancelStalledOperation(engine) }
-                defer { group.cancelAll() }
-                _ = try await group.next()
-            }
+            try await active.run(request: request, cancel: { await engine.cancelOperations() })
         } catch {
-            if engineStalled { throw HerdTransferError.stalled }
+            if await active.interrupted {
+                ReliabilityLog.persistenceEvent(
+                    (error as? HerdTransferError) == .stalled ? "replication-engine-stalled" : "replication-engine-interrupted",
+                    detail: scopeName
+                )
+            } else {
+                engineOperation = nil
+            }
             throw error
         }
-        if engineStalled { throw HerdTransferError.stalled }
+        engineOperation = nil
         ReliabilityLog.persistenceEvent("replication-" + operation + "-completed", detail: scopeName)
-    }
-
-    private func cancelStalledOperation(_ engine: CKSyncEngine) async throws {
-        while true {
-            try await Task.sleep(for: .seconds(15))
-            guard self.engine === engine, let lastEngineProgress else { return }
-            // Allow large imports to keep running while events are arriving.
-            guard clock.now - lastEngineProgress >= .seconds(120) else { continue }
-            engineStalled = true
-            ReliabilityLog.persistenceEvent("replication-engine-stalled", detail: scopeName)
-            await engine.cancelOperations()
-            throw HerdTransferError.stalled
-        }
     }
 
     private func operationGroup(_ operation: String) -> CKOperationGroup {
@@ -1878,59 +1882,96 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     func send(allowedZones: Set<HerdTransferZone>? = nil) async throws {
         guard !processing else { throw HerdTransferError.unavailable }
         processing = true
-        defer { processing = false }
+        defer {
+            processing = false
+            authorizedBatch.removeAll()
+        }
         let engine = try await verifiedEngine()
-        var zones: [CKSyncEngine.PendingDatabaseChange] = []
-        var changes: [CKSyncEngine.PendingRecordZoneChange] = []
-        var sendingOwnedZones = Set<HerdTransferZone>()
-        for (zone, entry) in state.zones where entry.fetched && !entry.removed && !entry.blocked && entry.failure == nil {
-            if let allowedZones, !allowedZones.contains(zone) { continue }
-            if scope.shared && allowedZones == nil { continue }
-            if !scope.shared, !entry.pending.isEmpty {
-                if try await hasDeletionMarker(for: zone.herdID) {
-                    try suspendForDeletion(zone)
-                    continue
-                }
-                sendingOwnedZones.insert(zone)
-            }
-            if !scope.shared, entry.mayCreate, entry.remote.isEmpty, !entry.pending.isEmpty {
-                zones.append(.saveZone(CKRecordZone(zoneID: zone.zoneID)))
-            }
-            for (name, pending) in entry.pending
-            where entry.remote[name]?.changeTag == pending.expectedChangeTag {
-                changes.append(.saveRecord(CKRecord.ID(recordName: name, zoneID: zone.zoneID)))
-            }
+        // Each bounded batch has its own account and owner-marker preflight.
+        // Only continue when acknowledgements reduce the durable pending work.
+        while true {
+            let pendingBefore = state.zones.values.reduce(0) { $0 + $1.pending.count }
+            guard try await sendBatch(using: engine, allowedZones: allowedZones) else { return }
+            let pendingAfter = state.zones.values.reduce(0) { $0 + $1.pending.count }
+            guard pendingAfter < pendingBefore else { return }
         }
-        // The application ledger is authoritative. Stale serialized work
-        // must not recreate zones or send edits excluded by reconciliation.
-        let previousDatabaseChanges = engine.state.pendingDatabaseChanges
-        let previousRecordChanges = engine.state.pendingRecordZoneChanges
-        if !previousDatabaseChanges.isEmpty {
-            engine.state.remove(pendingDatabaseChanges: previousDatabaseChanges)
+    }
+
+    private func sendCandidates(allowedZones: Set<HerdTransferZone>?) -> [CKRecord.ID] {
+        state.zones.flatMap { zone, entry -> [CKRecord.ID] in
+            if let allowedZones, !allowedZones.contains(zone) { return [] }
+            if scope.shared && allowedZones == nil { return [] }
+            return entry.sendableRecordNames.map { CKRecord.ID(recordName: $0, zoneID: zone.zoneID) }
         }
-        if !previousRecordChanges.isEmpty {
-            engine.state.remove(pendingRecordZoneChanges: previousRecordChanges)
+    }
+
+    private func sendBatch(using engine: CKSyncEngine, allowedZones: Set<HerdTransferZone>?) async throws -> Bool {
+        let candidates = sendCandidates(allowedZones: allowedZones)
+        var batch = boundedBatch(candidates)
+        guard !storageFailure else { throw HerdTransferError.invalidState }
+        // Strip stale serialized work even if there is nothing to send.
+        let previousDatabase = engine.state.pendingDatabaseChanges
+        let previousRecords = engine.state.pendingRecordZoneChanges
+        if !previousDatabase.isEmpty { engine.state.remove(pendingDatabaseChanges: previousDatabase) }
+        if !previousRecords.isEmpty { engine.state.remove(pendingRecordZoneChanges: previousRecords) }
+        guard !batch.isEmpty else { return false }
+        batch = try await checkDeletionMarkers(in: batch)
+        // Marker recovery removed this batch; the next iteration may still
+        // find other authorized work, but only if pending counts decreased.
+        guard !batch.isEmpty else { return true }
+        // No CloudKit requests from nextRecordZoneChangeBatch. The exact
+        // account and markers were verified outside the serial callback.
+        try await verifyAccount()
+        guard engine === self.engine else { throw HerdTransferError.staleVersion }
+        batch = batch.filter { id in
+            guard let zone = HerdTransferZone(zoneID: id.zoneID) else { return false }
+            return state.zones[zone]?.isSendableRecord(id.recordName) == true
         }
-        // The fetch and reconciliation have already completed. Do not start
-        // a send operation when there is no authorized work to transfer.
-        guard !zones.isEmpty || !changes.isEmpty else { return }
+        guard !batch.isEmpty else { return false }
+        let selectedZones = Set(batch.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
+        let zones: [CKSyncEngine.PendingDatabaseChange] = selectedZones.compactMap { zone in
+            guard !scope.shared, let entry = state.zones[zone], entry.mayCreate, entry.remote.isEmpty else { return nil }
+            return .saveZone(CKRecordZone(zoneID: zone.zoneID))
+        }
+        authorizedBatch = Set(batch)
         if !zones.isEmpty { engine.state.add(pendingDatabaseChanges: zones) }
-        if !changes.isEmpty { engine.state.add(pendingRecordZoneChanges: changes) }
+        engine.state.add(pendingRecordZoneChanges: batch.map { .saveRecord($0) })
         var options = CKSyncEngine.SendChangesOptions()
         options.operationGroup = operationGroup("send")
         let request = options
         try await performEngineOperation(engine, operation: "send") {
             try await engine.sendChanges(request)
         }
+        authorizedBatch.removeAll()
         try await verifyAccount()
         guard !storageFailure else { throw HerdTransferError.invalidState }
-        // A marker may have been written while CloudKit processed the request.
-        // Keep pending recovery visible; the next pass removes the zone again.
-        for zone in sendingOwnedZones {
+        _ = try await checkDeletionMarkers(in: batch)
+        return true
+    }
+
+    private func checkDeletionMarkers(in batch: [CKRecord.ID]) async throws -> [CKRecord.ID] {
+        guard !scope.shared else { return batch }
+        let zones = Set(batch.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
+        var authorized = batch
+        for zone in zones {
             if try await hasDeletionMarker(for: zone.herdID) {
                 try suspendForDeletion(zone)
+                authorized.removeAll { $0.zoneID == zone.zoneID }
             }
         }
+        return authorized
+    }
+
+    private func boundedBatch(_ candidates: [CKRecord.ID]) -> [CKRecord.ID] {
+        var selected: [CKRecord.ID] = []
+        var bytes = 0
+        for id in candidates.prefix(100) {
+            guard let record = recordToSend(id), let payload = record["payload"] as? Data else { continue }
+            if bytes + payload.count > 1_500_000 { break }
+            bytes += payload.count
+            selected.append(id)
+        }
+        return selected
     }
 
     private func suspendForDeletion(_ zone: HerdTransferZone) throws {
@@ -2240,11 +2281,15 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
         try markRemoved(zone)
     }
 
-    func stop() async {
+    func stop() async -> Bool {
         stopped = true
-        let previous = engine
+        if let operation = engineOperation {
+            await operation.interrupt()
+            guard await operation.isDrained else { return false }
+            engineOperation = nil
+        }
         engine = nil
-        await previous?.cancelOperations()
+        return true
     }
 
     nonisolated static func matchesVerifiedSignIn(
@@ -2256,7 +2301,15 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
         guard engine === syncEngine, canReuse else { return }
-        if lastEngineProgress != nil { lastEngineProgress = clock.now }
+        if let operation = engineOperation {
+            let acceptsEvent = await operation.recordProgress()
+            guard engine === syncEngine, canReuse else { return }
+            if !acceptsEvent {
+                // Account changes must still revoke authorization while a
+                // cancelled operation's other callbacks are quarantined.
+                guard case .accountChange = event else { return }
+            }
+        }
         do {
             switch event {
             case .accountChange(let change):
@@ -2294,11 +2347,13 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
                     try markRemoved(zone)
                 }
             case .willFetchRecordZoneChanges(let change):
+                ReliabilityLog.persistenceEvent("replication-fetch-zone-started", detail: scopeName)
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
                     completedRefreshes.remove(zone)
                     try updateZone(zone) { $0.fetched = false }
                 }
             case .didFetchRecordZoneChanges(let change):
+                ReliabilityLog.persistenceEvent("replication-fetch-zone-completed", detail: scopeName)
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
                     if let error = change.error, error.code != .changeTokenExpired {
                         transferIssues[zone] = .combining(transferIssues[zone], .classify(error))
@@ -2459,49 +2514,16 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     func nextRecordZoneChangeBatch(
         _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        guard engine === syncEngine, canReuse, !engineStalled else { return nil }
-        if lastEngineProgress != nil { lastEngineProgress = clock.now }
-        do { try await verifyAccount() }
-        catch { return nil }
-        guard engine === syncEngine, canReuse, !engineStalled else { return nil }
-        // Root-last initial publication: a second device cannot mistake a
-        // partially uploaded set of children for a ready Herd. Bound batches
-        // keep individual requests under CloudKit's operation limits.
-        let eligible = syncEngine.state.pendingRecordZoneChanges.compactMap { change -> CKRecord.ID? in
+        guard engine === syncEngine, canReuse, let operation = engineOperation,
+              await operation.recordProgress(), engine === syncEngine, canReuse else { return nil }
+        // Only the preflighted records of this explicit batch are eligible.
+        // Recheck local authorization and versions without suspending on iCloud.
+        let records = syncEngine.state.pendingRecordZoneChanges.compactMap { change -> CKRecord? in
             guard context.options.scope.contains(change), case .saveRecord(let id) = change,
-                  let zone = HerdTransferZone(zoneID: id.zoneID), let entry = state.zones[zone],
-                  !entry.blocked, entry.failure == nil, !entry.removed,
-                  let pending = entry.pending[id.recordName],
-                  entry.remote[id.recordName]?.changeTag == pending.expectedChangeTag else { return nil }
-            if pending.value.identity.entity == "Herd", entry.remote[id.recordName] == nil,
-               entry.pending.count > 1 { return nil }
-            return id
+                  authorizedBatch.contains(id) else { return nil }
+            return recordToSend(id)
         }
-        var records: [CKRecord] = []
-        var bytes = 0
-        var checkedZones = Set<HerdTransferZone>()
-        var blockedZones = Set<HerdTransferZone>()
-        for id in eligible.prefix(100) {
-            if !scope.shared, let zone = HerdTransferZone(zoneID: id.zoneID) {
-                if checkedZones.insert(zone).inserted {
-                    do {
-                        if try await hasDeletionMarker(for: zone.herdID) {
-                            try suspendForDeletion(zone)
-                            blockedZones.insert(zone)
-                        }
-                    } catch {
-                        blockedZones.insert(zone)
-                        // Never send when the account-private marker could
-                        // not be checked. Retain pending work for retry.
-                    }
-                }
-                guard !blockedZones.contains(zone) else { continue }
-            }
-            guard let record = recordToSend(id), let payload = record["payload"] as? Data else { continue }
-            if bytes + payload.count > 1_500_000 { break }
-            bytes += payload.count
-            records.append(record)
-        }
+        ReliabilityLog.persistenceEvent("replication-send-batch-ready", detail: scopeName)
         guard !records.isEmpty, !storageFailure else { return nil }
         return CKSyncEngine.RecordZoneChangeBatch(
             recordsToSave: records, recordIDsToDelete: [], atomicByZone: true
@@ -2511,9 +2533,8 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
     private func recordToSend(_ id: CKRecord.ID) -> CKRecord? {
         guard !stopped, !storageFailure,
               let zone = HerdTransferZone(zoneID: id.zoneID), let entry = state.zones[zone],
-              entry.fetched, !entry.removed, !entry.blocked, entry.failure == nil,
-              let pending = entry.pending[id.recordName],
-              entry.remote[id.recordName]?.changeTag == pending.expectedChangeTag else { return nil }
+              entry.isSendableRecord(id.recordName),
+              let pending = entry.pending[id.recordName] else { return nil }
         do {
             let record: CKRecord
             if let previous = entry.remote[id.recordName] {
