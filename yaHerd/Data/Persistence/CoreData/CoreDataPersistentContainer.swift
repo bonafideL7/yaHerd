@@ -1424,6 +1424,8 @@ enum HerdTransferError: LocalizedError, Equatable, Sendable {
 /// the exact remote revision before queuing outgoing work.
 actor HerdRecordTransport: CKSyncEngineDelegate {
     fileprivate static let recordType = "YaHerdRecordV1"
+    fileprivate static let deletionRecordType = "YaHerdDeletionV1"
+    fileprivate static let deletionDateField = "deletedAt"
     private static let maxPayloadBytes = 750_000
     private let cloud: CKContainer
     private let scope: HerdTransferScope
@@ -1989,29 +1991,26 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
 
     private var database: CKDatabase { scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase }
 
+    nonisolated static func makeDeletionRecord(id: CKRecord.ID, deletedAt: Date = Date()) -> CKRecord {
+        let record = CKRecord(recordType: deletionRecordType, recordID: id)
+        record[deletionDateField] = deletedAt as NSDate
+        return record
+    }
+
     private func deletionRecordID(for herdID: UUID) -> CKRecord.ID {
-        CKRecord.ID(
-            recordName: "DeletedHerd." + herdID.uuidString
-        )
+        CKRecord.ID(recordName: "DeletedHerd." + herdID.uuidString)
     }
     
     func hasDeletionMarker(for herdID: UUID) async throws -> Bool {
-        guard !scope.shared else {
-            throw HerdTransferError.unavailable
-        }
-        
+        guard !scope.shared else { throw HerdTransferError.unavailable }
         try await verifyAccount()
-        
+
         do {
-            let record = try await database.record(
-                for: deletionRecordID(for: herdID)
-            )
+            let record = try await database.record(for: deletionRecordID(for: herdID))
             
             try await verifyAccount()
             
-            guard record.recordType == Self.deletionRecordType else {
-                throw HerdTransferError.invalidState
-            }
+            guard record.recordType == Self.deletionRecordType else { throw HerdTransferError.invalidState }
             
             return true
         } catch let error as CKError where error.code == .unknownItem {
