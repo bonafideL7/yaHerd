@@ -39,13 +39,13 @@ actor HerdEngineOperation {
         try Task.checkCancellation()
         cancelRequest = cancel
         lastProgress = clock.now
-        requestTask = Task {
+        requestTask = Task { @concurrent in
             do {
                 try Task.checkCancellation()
                 try await request()
-                result = .success(())
+                await self.finish(.success(()))
             } catch {
-                result = .failure(error)
+                await self.finish(.failure(error))
             }
         }
         do {
@@ -65,6 +65,14 @@ actor HerdEngineOperation {
         }
     }
 
+    private func finish(_ outcome: Result<Void, Error>) {
+        result = outcome
+    }
+
+    private func finishCancellation() {
+        cancellationFinished = true
+    }
+
     func interrupt() {
         guard !interrupted else { return }
         interrupted = true
@@ -74,9 +82,9 @@ actor HerdEngineOperation {
             return
         }
         requestTask?.cancel()
-        Task {
+        Task { @concurrent in
             await cancelRequest()
-            cancellationFinished = true
+            await self.finishCancellation()
         }
     }
 }
