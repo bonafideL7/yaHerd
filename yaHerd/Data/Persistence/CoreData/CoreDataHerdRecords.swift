@@ -167,6 +167,26 @@ struct HerdRecordGraph: Codable, Equatable, Sendable {
         })
     }
 
+    static func matchesInterruptedUpdate(
+        base: HerdRecordGraph, queued: HerdRecordGraph, remote: HerdRecordGraph,
+        pending: Set<HerdRecordIdentity>
+    ) throws -> Bool {
+        guard base.herdID == queued.herdID, queued.herdID == remote.herdID else { return false }
+        let prior = try base.indexedRecords()
+        let desired = try queued.indexedRecords()
+        var downloaded: [HerdRecordIdentity: HerdRecord] = [:]
+        for record in remote.records {
+            guard downloaded.updateValue(record, forKey: record.identity) == nil else { return false }
+        }
+        guard downloaded[remote.rootIdentity] != nil else { return false }
+        let identities = Set(prior.keys).union(desired.keys).union(downloaded.keys)
+        guard pending.isSubset(of: identities) else { return false }
+        return identities.allSatisfy { identity in
+            downloaded[identity] == desired[identity] ||
+                (pending.contains(identity) && downloaded[identity] == prior[identity])
+        }
+    }
+
     /// Three-way comparison against the last acknowledged remote graph.
     /// Disjoint changes survive; concurrent changes to the same value or
     /// update/delete races fail explicitly instead of dropping a local edit.
@@ -648,6 +668,7 @@ actor HerdReplicationPass {
             guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
             var localGraph: HerdRecordGraph?
             var remoteGraph: HerdRecordGraph?
+            var phase = "membership"
             do {
                 guard shared || zone == .owned(zone.herdID) else { throw HerdTransferError.invalidState }
                 if try await recoverOwnedDeletion(zone, generation: generation) {
@@ -669,6 +690,7 @@ actor HerdReplicationPass {
                     try await transport.recordSharedAccessRemoval(zone)
                     continue
                 }
+                phase = "local-capture"
                 let capture = try await contextFactory.captureReplicationHerd(zone.herdID, shared: shared)
                 let local = capture?.graph
                 localGraph = local
@@ -682,11 +704,18 @@ actor HerdReplicationPass {
                     }
                 }
 
+                phase = "pending-publication"
                 if !shared, try await transport.resumeInitialPublication(zone, local: local) {
                     access.recordConflict(nil, for: zone, shared: shared, generation: generation)
                     writable.insert(zone)
                     continue
                 }
+                if local != nil, (!shared || membership.access == .readWrite),
+                   try await transport.resumeInterruptedUpdate(zone) {
+                    writable.insert(zone)
+                    continue
+                }
+                phase = "remote-snapshot"
                 let snapshot = try await transport.snapshot(for: zone)
                 remoteGraph = snapshot.remote
                 guard !snapshot.removed, !snapshot.blocked else { throw HerdTransferError.remoteRemoved }
@@ -694,12 +723,14 @@ actor HerdReplicationPass {
                 if local == nil, snapshot.remote == nil, snapshot.acknowledged == nil {
                     access.recordConflict(nil, for: zone, shared: shared, generation: generation)
                 }
+                phase = "merge"
                 let desired = try snapshot.reconciledGraph(local: local, shared: shared)
                 try await transport.verifySession()
                 guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
                 if shared {
                     try access.reserveSharedZone(zone, generation: generation)
                 }
+                phase = "local-apply"
                 let root: URL
                 if local != desired {
                     if try await recoverOwnedDeletion(zone, generation: generation) {
@@ -713,6 +744,7 @@ actor HerdReplicationPass {
                 } else { throw HerdRecordError.invalidGraph }
 
                 try access.remember(.init(zone: zone, metadata: membership), root: root, generation: generation)
+                phase = "queue"
                 try await transport.queue(local: desired, against: snapshot)
                 access.recordConflict(nil, for: zone, shared: shared, generation: generation)
                 if !shared || membership.access == .readWrite { writable.insert(zone) }
@@ -735,7 +767,7 @@ actor HerdReplicationPass {
                     )
                 }
                 try await transport.suspend(zone, reason: error.localizedDescription)
-                ReliabilityLog.persistenceFailure("herd-reconciliation", error: error)
+                ReliabilityLog.persistenceFailure("herd-reconciliation-" + phase, error: error)
             }
         }
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }

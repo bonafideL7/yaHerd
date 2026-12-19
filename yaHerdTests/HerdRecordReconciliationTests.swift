@@ -73,6 +73,35 @@ final class HerdRecordReconciliationTests: XCTestCase {
         }
     }
 
+    func testInterruptedUpdateRecognizesOnlyKnownPartialWrites() throws {
+        let base = graph("Original", second: nil)
+        let target = HerdRecordIdentity(entity: "Animal", id: secondAnimalID)
+        let source = HerdRecordIdentity(entity: "Animal", id: animalID)
+        let queued = HerdRecordGraph.canonical(herdID: herdID, records: graph("Original").records.map { record in
+            guard record.identity == source else { return record }
+            var links = record.links
+            links["dam"] = .record(target)
+            return HerdRecord(identity: record.identity, attributes: record.attributes, links: links)
+        })
+        let partial = HerdRecordGraph.canonical(herdID: herdID, records: queued.records.filter { $0.identity != target })
+        XCTAssertThrowsError(try partial.indexedRecords())
+        XCTAssertTrue(try HerdRecordGraph.matchesInterruptedUpdate(
+            base: base, queued: queued, remote: partial, pending: [target]
+        ))
+        XCTAssertFalse(try HerdRecordGraph.matchesInterruptedUpdate(
+            base: base, queued: queued, remote: partial, pending: []
+        ))
+        let competing = HerdRecordGraph.canonical(herdID: herdID, records: partial.records.map { record in
+            guard record.identity == source else { return record }
+            var attributes = record.attributes
+            attributes["name"] = .string("Changed on another device")
+            return HerdRecord(identity: record.identity, attributes: attributes, links: record.links)
+        })
+        XCTAssertFalse(try HerdRecordGraph.matchesInterruptedUpdate(
+            base: base, queued: queued, remote: competing, pending: [target]
+        ))
+    }
+
     func testIndependentFieldEditsSurvive() throws {
         let result = try HerdRecordGraph.reconcile(
             base: graph("Original"), local: graph("Local"), remote: graph("Original", sex: "male")
