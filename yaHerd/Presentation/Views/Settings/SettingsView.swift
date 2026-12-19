@@ -556,7 +556,8 @@ private struct StorageDiagnosticsView: View {
             case .storageQuota: return "Storage quota exceeded"
             case .service: return "Service temporarily unavailable"
             case .multiple: return "Multiple transfer problems"
-            case .other, nil: return "Last operation unsuccessful"
+            case .other(let domain, let code): return "Transfer failed (\(domain), code \(code))"
+            case nil: return "Last operation unsuccessful"
             }
         }
     }
