@@ -712,7 +712,7 @@ final class CoreDataPersistentContainer {
         }.joined(separator: "|")
         return Data(SHA256.hash(data: Data((cloudKitContainerIdentifier + "|" +
             HerdRecordTransport.recordType + "|payload:Bytes|" +
-             HerdRecordTransport.deletionRecordType + "|" + signature).utf8))).base64EncodedString()
+             HerdRecordTransport.deletionRecordType + "|\(HerdRecordTransport.deletionDateField):Date|" + signature).utf8))).base64EncodedString()
     }
 
     /// Dry-run validates
@@ -742,8 +742,8 @@ final class CoreDataPersistentContainer {
             throw CloudKitStoreAccessError.accountUnavailable
         }
         let account = try await cloud.userRecordID()
-        NSLog("yaHerd CloudKit schema: %@, payload (Bytes); %@, no custom fields",
-              HerdRecordTransport.recordType, HerdRecordTransport.deletionRecordType)
+        NSLog("yaHerd CloudKit schema: %@, payload (Bytes); %@, %@ (Date)",
+              HerdRecordTransport.recordType, HerdRecordTransport.deletionRecordType, HerdRecordTransport.deletionDateField)
         guard initialize else { return }
         let database = cloud.privateCloudDatabase
         let zoneID = CKRecordZone.ID(zoneName: "yaHerd.SchemaProbe." + UUID().uuidString)
@@ -752,8 +752,8 @@ final class CoreDataPersistentContainer {
         record["payload"] = Data("yaHerd development schema probe".utf8) as NSData
         // Keep the marker probe in the disposable zone, not the default zone
         // used for permanent deletion decisions by the production transport.
-        let deletionRecord = CKRecord(recordType: HerdRecordTransport.deletionRecordType,
-                                      recordID: CKRecord.ID(recordName: "deletion-schema-probe", zoneID: zoneID))
+        let deletionRecord = HerdRecordTransport.makeDeletionRecord(
+            id: CKRecord.ID(recordName: "deletion-schema-probe", zoneID: zoneID))
         guard try await cloud.userRecordID() == account else { throw CloudKitStoreAccessError.differentAccount }
         _ = try await database.save(CKRecordZone(zoneID: zoneID))
         do {
@@ -1424,7 +1424,6 @@ enum HerdTransferError: LocalizedError, Equatable, Sendable {
 /// the exact remote revision before queuing outgoing work.
 actor HerdRecordTransport: CKSyncEngineDelegate {
     fileprivate static let recordType = "YaHerdRecordV1"
-    fileprivate static let deletionRecordType = "YaHerdDeletionV1"
     private static let maxPayloadBytes = 750_000
     private let cloud: CKContainer
     private let scope: HerdTransferScope
@@ -2044,10 +2043,7 @@ actor HerdRecordTransport: CKSyncEngineDelegate {
             return
         }
         
-        let record = CKRecord(
-            recordType: Self.deletionRecordType,
-            recordID: deletionRecordID(for: herdID)
-        )
+        let record = Self.makeDeletionRecord(id: deletionRecordID(for: herdID))
         
         try await verifyAccount()
         
