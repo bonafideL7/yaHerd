@@ -148,6 +148,29 @@ extension HerdTransferDiscoveryTests {
         XCTAssertNil(refreshing.acknowledged)
     }
 
+    func testSuccessfulRequestWithoutDurableAcknowledgementRequiresRefresh() throws {
+        let root = HerdRecordIdentity(entity: "Herd", id: UUID())
+        let record = HerdRecord(identity: root, attributes: ["name": .string("Herd")], links: [:])
+        let value = HerdTransferValue(identity: root, record: record)
+        var entry = HerdTransferZoneState()
+        entry.fetched = true
+        entry.queuedGraph = .canonical(herdID: root.id, records: [record])
+        entry.pending[value.recordName] = .init(value: value, expectedChangeTag: nil)
+
+        var acknowledged = entry
+        try acknowledged.accept(.init(value: value, systemFields: Data(), changeTag: "saved"), isAcknowledgement: true)
+        XCTAssertFalse(acknowledged.requireRefreshForUnconfirmedSend(value.recordName))
+        XCTAssertTrue(acknowledged.pending.isEmpty)
+
+        XCTAssertFalse(entry.requireRefreshForUnconfirmedSend("not-in-batch"))
+        XCTAssertTrue(entry.requireRefreshForUnconfirmedSend(value.recordName))
+        XCTAssertEqual(entry.refreshRequired, true)
+        XCTAssertFalse(entry.fetched)
+        XCTAssertNil(entry.acknowledged)
+        XCTAssertNotNil(entry.pending[value.recordName])
+        XCTAssertTrue(entry.sendableRecordNames.isEmpty)
+    }
+
     func testBatchCandidatesKeepInitialRootLastAndRejectStaleVersions() {
         let herdID = UUID()
         let rootID = HerdRecordIdentity(entity: "Herd", id: herdID)
