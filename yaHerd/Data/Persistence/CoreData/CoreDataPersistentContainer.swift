@@ -1564,10 +1564,21 @@ actor HerdRecordTransport {
     }
 
     func outstandingZones() -> Set<HerdTransferZone> {
-        Set(state.zones.compactMap { zone, entry in
-            guard scope.tracksOutstandingZone(removed: entry.removed, permanentlyDeleted: entry.permanentlyDeleted == true) else { return nil }
-            return !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true ? zone : nil
-        })
+        let outstanding = state.zones.filter { _, entry in
+            guard scope.tracksOutstandingZone(removed: entry.removed, permanentlyDeleted: entry.permanentlyDeleted == true) else { return false }
+            return !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true
+        }
+        if !outstanding.isEmpty {
+            let pending = outstanding.values.reduce(0) { $0 + $1.pending.count }
+            let incomplete = outstanding.values.filter { !$0.fetched || $0.refreshRequired == true }.count
+            let failures = outstanding.values.filter { $0.failure != nil || $0.removed }.count
+            ReliabilityLog.persistenceEvent(
+                "replication-outstanding",
+                detail: "\(scopeName) zones=\(outstanding.count) pendingRecords=\(pending)" +
+                    " incompleteZones=\(incomplete) failedZones=\(failures)"
+            )
+        }
+        return Set(outstanding.keys)
     }
 
     func snapshot(for zone: HerdTransferZone) throws -> HerdTransferSnapshot {
@@ -1741,6 +1752,7 @@ actor HerdRecordTransport {
         let remoteZones = try await fetchZoneInventory()
         let available = Set(remoteZones.compactMap { HerdTransferZone(zoneID: $0.zoneID) })
         availableZones = available
+        try await recoverOmittedZoneRefreshes(available: available)
         var candidate = state
         for zone in available where candidate.zones[zone] == nil {
             candidate.zones[zone] = HerdTransferZoneState()
@@ -1765,6 +1777,70 @@ actor HerdRecordTransport {
             candidate.zones[zone] = entry
         }
         if candidate.zones != state.zones { try persist(candidate) }
+    }
+
+    // CKSyncEngine can complete a scoped database fetch without emitting a
+    // zone completion. Even a fresh engine cursor is not evidence that a
+    // particular zone was downloaded. Explicitly page missing refreshes.
+    private func recoverOmittedZoneRefreshes(available: Set<HerdTransferZone>) async throws {
+        let zones = Self.omittedRefreshZones(
+            available: available, entries: state.zones, completed: completedRefreshes
+        )
+        for zone in zones {
+            do {
+                try await fetchCompleteZone(zone)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try await verifyAccount()
+                refreshRecords.removeValue(forKey: zone)
+                transferIssues[zone] = .combining(transferIssues[zone], .classify(error))
+                ReliabilityLog.persistenceFailure("replication-explicit-zone-refresh", error: error)
+            }
+        }
+    }
+
+    nonisolated static func omittedRefreshZones(
+        available: Set<HerdTransferZone>, entries: [HerdTransferZone: HerdTransferZoneState],
+        completed: Set<HerdTransferZone>
+    ) -> Set<HerdTransferZone> {
+        Set(available.subtracting(completed).filter { zone in
+            guard let entry = entries[zone], !entry.removed else { return false }
+            return entry.refreshRequired == true
+        })
+    }
+
+    private func fetchCompleteZone(_ zone: HerdTransferZone) async throws {
+        refreshRecords[zone] = [:]
+        var token: CKServerChangeToken?
+        var moreComing = true
+        while moreComing {
+            try await verifyAccount()
+            let page = try await database.recordZoneChanges(inZoneWith: zone.zoneID, since: token)
+            try await verifyAccount()
+            // Preserve evidence of remote records even if another item in
+            // the page fails and the staged snapshot must be discarded.
+            if page.modificationResultsByID.values.contains(where: {
+                (try? $0.get().record.recordType) == Self.recordType
+            }) {
+                try updateZone(zone) { $0.mayCreate = false }
+            }
+            var candidate = state
+            for result in page.modificationResultsByID.values {
+                let modification = try result.get()
+                try acceptRemote(modification.record, isAcknowledgement: false, into: &candidate)
+            }
+            // Match the existing application's physical-deletion protection.
+            if page.deletions.contains(where: { $0.recordType == Self.recordType }) {
+                candidate.zones[zone]?.markPhysicalDeletion()
+            }
+            if candidate.zones != state.zones { try persist(candidate) }
+            guard state.zones[zone]?.refreshRequired == true else { return }
+            token = page.changeToken
+            moreComing = page.moreComing
+        }
+        completedRefreshes.insert(zone)
+        ReliabilityLog.persistenceEvent("replication-explicit-zone-refresh-completed", detail: scopeName)
     }
 
     private func requireIncompleteZoneRefresh(_ inventory: [CKRecordZone]) throws {
@@ -2418,6 +2494,7 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
     }
 
     private func handleSentRecords(_ changes: CKSyncEngine.Event.SentRecordZoneChanges) throws {
+        let before = state.zones.values.reduce(0) { $0 + $1.pending.count }
         var candidate = state
         for saved in changes.savedRecords {
             try acceptRemote(saved, isAcknowledgement: true, into: &candidate)
@@ -2444,6 +2521,11 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
             }
         }
         if candidate.zones != state.zones { try persist(candidate) }
+        let after = state.zones.values.reduce(0) { $0 + $1.pending.count }
+        ReliabilityLog.persistenceEvent(
+            "replication-send-acknowledgements",
+            detail: "\(scopeName) saved=\(changes.savedRecords.count) acknowledged=\(before - after) pendingRecords=\(after)"
+        )
     }
 
     private func handleAccountChange(_ change: CKSyncEngine.Event.AccountChange.ChangeType) throws {
