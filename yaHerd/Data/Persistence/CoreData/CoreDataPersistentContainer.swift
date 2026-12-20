@@ -1590,6 +1590,18 @@ actor HerdRecordTransport {
         return true
     }
 
+    /// The caller has already checked ownership, the deletion marker and
+    /// local absence. Retain the zone in discovery for future publication.
+    func reconcileUnpublishedOwnedZone(_ zone: HerdTransferZone) throws -> Bool {
+        guard !processing, canReuse, !scope.shared, availableZones.contains(zone) else { return false }
+        var settled = false
+        try updateZone(zone) { settled = $0.reconcileUnpublishedZone() }
+        if settled {
+            ReliabilityLog.replicationEvent("replication-unpublished-zone-confirmed", detail: scopeName)
+        }
+        return settled
+    }
+
     func suspend(_ zone: HerdTransferZone, reason: String) throws {
         guard !processing, !stopped, !storageFailure else { throw HerdTransferError.unavailable }
         try updateZone(zone) { $0.failure = reason }
@@ -1807,6 +1819,7 @@ actor HerdRecordTransport {
                 entry.failure = "The remote Herd is no longer available."
             }
             entry.refreshRequired = nil
+            entry.emptyZoneConfirmed = nil
             candidate.zones[zone] = entry
         }
         for zone in completedRefreshes where available.contains(zone) {
@@ -2592,7 +2605,8 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
             for zone in Array(candidate.zones.keys) {
                 guard var entry = candidate.zones[zone], !entry.removed,
                       !entry.blocked, entry.refreshRequired != true,
-                      !entry.remote.isEmpty || entry.acknowledged != nil else { continue }
+                      !entry.remote.isEmpty || entry.acknowledged != nil ||
+                        entry.emptyZoneConfirmed == true else { continue }
                 entry.refreshRequired = true
                 entry.fetched = false
                 candidate.zones[zone] = entry

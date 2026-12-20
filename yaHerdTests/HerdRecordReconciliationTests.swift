@@ -79,6 +79,115 @@ final class HerdRecordReconciliationTests: XCTestCase {
         }
     }
 
+    func testFetchedEmptyLedgerRequiresVerifiedRefreshBeforeReconciliation() throws {
+        var entry = HerdTransferZoneState()
+        entry.fetched = true
+        entry.failure = HerdTransferError.incompleteRemoteGraph.localizedDescription
+
+        XCTAssertFalse(entry.reconcileUnpublishedZone())
+        XCTAssertFalse(entry.fetched)
+        XCTAssertEqual(entry.refreshRequired, true)
+        XCTAssertNotNil(entry.failure)
+
+        // The recovery request survives a restart and a missing completion.
+        let persisted = try JSONEncoder().encode(entry)
+        var restored = try JSONDecoder().decode(HerdTransferZoneState.self, from: persisted)
+        XCTAssertFalse(restored.reconcileUnpublishedZone())
+        restored.completeRefresh(records: [:], herdID: herdID, shared: false)
+        XCTAssertTrue(restored.reconcileUnpublishedZone())
+        XCTAssertTrue(restored.fetched)
+        XCTAssertNil(restored.refreshRequired)
+        XCTAssertNil(restored.failure)
+        XCTAssertFalse(restored.mayCreate)
+        XCTAssertNil(restored.acknowledged)
+        XCTAssertTrue(restored.pending.isEmpty)
+
+        let confirmed = try JSONEncoder().encode(restored)
+        var reopened = try JSONDecoder().decode(HerdTransferZoneState.self, from: confirmed)
+        XCTAssertTrue(reopened.reconcileUnpublishedZone())
+        XCTAssertEqual(reopened, restored)
+    }
+
+    func testEmptyZoneRecoveryNeverDiscardsPublicationOrRemovalEvidence() throws {
+        var confirmed = HerdTransferZoneState()
+        confirmed.completeRefresh(records: [:], herdID: herdID, shared: false)
+        let desired = graph("Local")
+        let root = try XCTUnwrap(desired.indexedRecords()[desired.rootIdentity])
+        let value = HerdTransferValue(identity: root.identity, record: root)
+
+        var pending = confirmed
+        pending.pending[value.recordName] = .init(value: value, expectedChangeTag: nil)
+        var queued = confirmed
+        queued.queuedGraph = desired
+        var baseline = confirmed
+        baseline.acknowledged = desired
+        var initial = confirmed
+        initial.initialPublicationBase[value.recordName] = value
+        var removed = confirmed
+        removed.removed = true
+        var deleted = confirmed
+        deleted.permanentlyDeleted = true
+        var blocked = confirmed
+        blocked.markPhysicalDeletion()
+        var refreshing = confirmed
+        refreshing.refreshRequired = true
+
+        for original in [pending, queued, baseline, initial, removed, deleted, blocked, refreshing] {
+            var entry = original
+            XCTAssertFalse(entry.reconcileUnpublishedZone())
+            XCTAssertEqual(entry, original)
+        }
+    }
+
+    func testConfirmedEmptyZoneCanStillImportLaterRootLastPublication() throws {
+        var entry = HerdTransferZoneState()
+        entry.completeRefresh(records: [:], herdID: herdID, shared: false)
+        XCTAssertTrue(entry.reconcileUnpublishedZone())
+
+        let published = graph("Remote")
+        let versions = published.records.map {
+            HerdTransferVersion(value: .init(identity: $0.identity, record: $0),
+                                systemFields: Data(), changeTag: "downloaded")
+        }
+        for child in versions where child.value.identity != published.rootIdentity {
+            try entry.accept(child, isAcknowledgement: false)
+        }
+        XCTAssertNil(entry.emptyZoneConfirmed)
+        XCTAssertFalse(entry.reconcileUnpublishedZone())
+        XCTAssertThrowsError(try HerdRecordTransport.downloadedGraph(
+            herdID: herdID, records: entry.remote.values.compactMap(\.value.record),
+            hasRemoteHistory: true, hasRootVersion: false, acknowledged: nil
+        )) { error in
+            XCTAssertEqual(error as? HerdTransferError, .incompleteRemoteGraph)
+        }
+
+        let root = try XCTUnwrap(versions.first { $0.value.identity == published.rootIdentity })
+        try entry.accept(root, isAcknowledgement: false)
+        let downloaded = try HerdRecordTransport.downloadedGraph(
+            herdID: herdID, records: entry.remote.values.compactMap(\.value.record),
+            hasRemoteHistory: true, hasRootVersion: true, acknowledged: nil
+        )
+        XCTAssertEqual(try snapshot(remote: downloaded).reconciledGraph(local: nil, shared: false), published)
+        XCTAssertFalse(entry.reconcileUnpublishedZone())
+    }
+
+    func testEmptyRefreshCannotErasePreviouslyObservedRecords() throws {
+        var entry = HerdTransferZoneState()
+        let published = graph("Remote")
+        let root = try XCTUnwrap(published.indexedRecords()[published.rootIdentity])
+        let value = HerdTransferValue(identity: root.identity, record: root)
+        let version = HerdTransferVersion(value: value, systemFields: Data(), changeTag: "observed")
+        try entry.accept(version, isAcknowledgement: false)
+        entry.refreshRequired = true
+
+        entry.completeRefresh(records: [:], herdID: herdID, shared: false)
+
+        XCTAssertTrue(entry.blocked)
+        XCTAssertNil(entry.emptyZoneConfirmed)
+        XCTAssertEqual(entry.remote[value.recordName], version)
+        XCTAssertFalse(entry.reconcileUnpublishedZone())
+    }
+
     func testFreshInstallationImportsPublishedGraph() throws {
         let published = graph("Original")
         XCTAssertEqual(try snapshot(remote: published).reconciledGraph(local: nil, shared: false), published)
