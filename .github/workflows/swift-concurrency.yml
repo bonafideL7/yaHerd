@@ -75,6 +75,13 @@ jobs:
           set -euo pipefail
           bash Scripts/verify-privacy.sh
 
+      - name: Verify CloudKit schema source requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s Scripts -p test_cloudkit_schema.py
+          python3 Scripts/verify_cloudkit_schema.py --source-only
+
       - name: Select Xcode 26
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_concurrency }}
         shell: bash
