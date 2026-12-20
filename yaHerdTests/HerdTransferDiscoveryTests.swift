@@ -72,6 +72,34 @@ final class HerdTransferDiscoveryTests: XCTestCase {
 }
 
 extension HerdTransferDiscoveryTests {
+    func testIncompleteZoneRequiresRefreshWithoutReauthorizingRemovedOrBlockedZones() throws {
+        var entry = HerdTransferZoneState()
+        let id = HerdRecordIdentity(entity: "Herd", id: UUID())
+        let value = HerdTransferValue(identity: id, record: .init(identity: id, attributes: [:], links: [:]))
+        entry.pending[value.recordName] = .init(value: value, expectedChangeTag: nil)
+
+        XCTAssertTrue(entry.requireRefreshForIncompleteFetch())
+        XCTAssertEqual(entry.refreshRequired, true)
+        XCTAssertFalse(entry.requireRefreshForIncompleteFetch())
+        XCTAssertTrue(entry.sendableRecordNames.isEmpty)
+
+        // The repair decision and pending work survive a restart.
+        let persisted = try JSONEncoder().encode(entry)
+        var restored = try JSONDecoder().decode(HerdTransferZoneState.self, from: persisted)
+        restored.completeRefresh(records: [:], herdID: id.id, shared: false)
+        XCTAssertTrue(restored.fetched)
+        XCTAssertNil(restored.refreshRequired)
+        XCTAssertEqual(restored.pending, entry.pending)
+        XCTAssertFalse(restored.requireRefreshForIncompleteFetch())
+
+        var removed = HerdTransferZoneState()
+        removed.removed = true
+        XCTAssertFalse(removed.requireRefreshForIncompleteFetch())
+        var blocked = HerdTransferZoneState()
+        blocked.markPhysicalDeletion()
+        XCTAssertFalse(blocked.requireRefreshForIncompleteFetch())
+    }
+
     func testBatchCandidatesKeepInitialRootLastAndRejectStaleVersions() {
         let herdID = UUID()
         let rootID = HerdRecordIdentity(entity: "Herd", id: herdID)
