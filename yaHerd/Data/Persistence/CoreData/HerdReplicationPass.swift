@@ -115,10 +115,14 @@ actor HerdReplicationPass {
                 remoteGraph = snapshot.remote
                 guard !snapshot.removed, !snapshot.blocked else { throw HerdTransferError.remoteRemoved }
                 guard snapshot.fetched else { throw HerdTransferError.incompleteRemoteGraph }
+                phase = "merge"
                 if local == nil, snapshot.remote == nil, snapshot.acknowledged == nil {
                     access.recordConflict(nil, for: zone, shared: shared, generation: generation)
+                    if !shared, membership == .noCachedShare,
+                       try await transport.reconcileUnpublishedOwnedZone(zone) {
+                        continue
+                    }
                 }
-                phase = "merge"
                 let desired = try snapshot.reconciledGraph(local: local, shared: shared)
                 try await transport.verifySession()
                 guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }

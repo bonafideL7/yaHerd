@@ -91,6 +91,9 @@ struct HerdTransferZoneState: Codable, Equatable, Sendable {
     var blocked = false
     // Durable until a fresh engine has completed and validated the whole zone.
     var refreshRequired: Bool?
+    // Only a validated whole-zone refresh can establish an empty zone.
+    // An older ledger or an incremental completion alone is not proof.
+    var emptyZoneConfirmed: Bool?
     var failure: String?
 }
 
@@ -100,6 +103,21 @@ extension HerdTransferZoneState {
     mutating func requireRefreshForIncompleteFetch() -> Bool {
         guard !fetched, !removed, !blocked, refreshRequired != true else { return false }
         refreshRequired = true
+        return true
+    }
+
+    /// Called only for an inventoried, unshared owned zone without a local
+    /// graph. Never discard a publication, baseline or deletion evidence.
+    mutating func reconcileUnpublishedZone() -> Bool {
+        guard fetched, !removed, permanentlyDeleted != true, !blocked, refreshRequired != true,
+              remote.isEmpty, acknowledged == nil, pending.isEmpty,
+              queuedGraph == nil, initialPublicationBase.isEmpty else { return false }
+        guard emptyZoneConfirmed == true else {
+            fetched = false
+            refreshRequired = true
+            return false
+        }
+        failure = nil
         return true
     }
 
@@ -216,6 +234,7 @@ extension HerdTransferZoneState {
         }
         guard validatesRefresh(records: records, herdID: herdID, shared: shared) else { return }
         remote = records
+        emptyZoneConfirmed = records.isEmpty ? true : nil
         fetched = true
         blocked = false
         refreshRequired = nil
@@ -258,6 +277,7 @@ extension HerdTransferZoneState {
         guard !removed else { throw HerdTransferError.remoteRemoved }
         let value = version.value
         remote[value.recordName] = version
+        emptyZoneConfirmed = nil
         mayCreate = false
         guard isAcknowledgement, pending[value.recordName]?.value == value else { return }
         if acknowledged == nil, value.identity.entity != "Herd" {
@@ -274,12 +294,14 @@ extension HerdTransferZoneState {
     }
 
     mutating func markPhysicalDeletion() {
+        emptyZoneConfirmed = nil
         blocked = true
         refreshRequired = nil
         failure = "A remote record was removed outside yaHerd."
     }
 
     mutating func markUnavailable() {
+        emptyZoneConfirmed = nil
         blocked = true
         refreshRequired = nil
         failure = "The remote Herd or record is unavailable."
