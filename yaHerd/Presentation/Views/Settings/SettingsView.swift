@@ -1801,61 +1801,38 @@ private struct HerdSharingSettingsView: View {
     @State private var email = ""
     @State private var removal: HerdSharingRoster.Participant?
     @State private var copied = false
+    @State private var deliveryTask: Task<Void, Never>?
+    @State private var shareSheet: InvitationShareSheetItem?
 
     private var roster: HerdSharingRoster { sharing.presentation?.roster ?? .empty }
     private var recipient: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         List {
-            Section {
-                TextField("Apple Account email", text: $email)
-                    .keyboardType(.emailAddress)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Prepare Invitation") {
-                    let address = recipient
-                    Task { @MainActor in
-                        await sharing.update(.invite(email: address), onChange: onChange)
-                        email = ""
-                        copied = false
-                    }
-                }
-                .disabled(recipient.isEmpty || !recipient.contains("@") ||
-                          roster.participants.contains(where: \.requiresReview))
-            } header: {
-                Text("Invite People")
-            } footer: {
-                Text("Prepare the invitation, then send its link. yaHerd does not send an email automatically. Only the specified Apple Account can accept; invitees can edit records but cannot invite others.")
-            }
+            inviteSection
             invitationDeliverySection
-            Section("Participants") {
-                if roster.participants.contains(where: \.requiresReview) {
-                    Label("Remove unidentified or delegated access before inviting anyone else.", systemImage: "exclamationmark.shield")
-                        .foregroundStyle(.secondary)
-                }
-                if roster.participants.isEmpty {
-                    Text("No participants or pending invitations.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(roster.participants) { participant in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(participant.name)
-                        Text(participant.status).font(.footnote).foregroundStyle(.secondary)
-                        Button("Remove Access", role: .destructive) { removal = participant }
-                    }
-                }
-            }
+            participantSection
             if sharing.isPreparing { ProgressView("Updating sharing…") }
         }
-        .disabled(sharing.isPreparing)
-        .interactiveDismissDisabled(sharing.isPreparing)
+        .disabled(sharing.isPreparing || deliveryTask != nil)
+        .interactiveDismissDisabled(sharing.isPreparing || deliveryTask != nil)
         .onChange(of: roster.invitationDelivery) { _, _ in copied = false }
+        .onChange(of: sharing.presentation?.id) { _, _ in
+            deliveryTask?.cancel()
+            shareSheet = nil
+        }
+        .onDisappear { deliveryTask?.cancel() }
+        .sheet(item: $shareSheet) { item in
+            InvitationActivitySheet(url: item.url) {
+                if shareSheet?.id == item.id { shareSheet = nil }
+            }
+        }
         .navigationTitle("Herd Sharing")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 ToolbarDoneButton(accessibilityLabel: "Close Herd Sharing") { sharing.presentation = nil }
-                    .disabled(sharing.isPreparing)
+                    .disabled(sharing.isPreparing || deliveryTask != nil)
             }
         }
         .confirmationDialog("Remove this person's access?", isPresented: Binding(
@@ -1873,23 +1850,60 @@ private struct HerdSharingSettingsView: View {
         }
     }
 
+    private var inviteSection: some View {
+        Section {
+            TextField("Apple Account email", text: $email)
+                .keyboardType(.emailAddress)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Invite") {
+                deliverInvitation(email: recipient)
+            }
+            .disabled(recipient.isEmpty || !recipient.contains("@") ||
+                      roster.participants.contains(where: \.requiresReview))
+        } header: {
+            Text("Invite People")
+        } footer: {
+            Text("Invite opens the share sheet so you can send the link. Only the specified Apple Account can accept; invitees can edit records but cannot invite others.")
+        }
+    }
+
+    private var participantSection: some View {
+        Section("Participants") {
+            if roster.participants.contains(where: \.requiresReview) {
+                Label("Remove unidentified or delegated access before inviting anyone else.", systemImage: "exclamationmark.shield")
+                    .foregroundStyle(.secondary)
+            }
+            if roster.participants.isEmpty {
+                Text("No participants or pending invitations.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(roster.participants) { participant in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(participant.name)
+                    Text(participant.status).font(.footnote).foregroundStyle(.secondary)
+                    Button("Remove Access", role: .destructive) { removal = participant }
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var invitationDeliverySection: some View {
         switch roster.invitationDelivery {
         case .unavailable:
             EmptyView()
         case .waitingForLink:
-            Section("Send Invitation") {
-                Text("Invitation prepared. The link is not available yet.")
-                Button("Check Invitation Link") {
-                    Task { @MainActor in await sharing.update(.load, onChange: onChange) }
-                }
+            Section("Invitation Delivery") {
+                Text("Invitation saved. The link is not available yet.")
+                Button("Retry Invitation Delivery") { deliverInvitation() }
             }
         case .ready(let url):
             Section {
-                ShareLink(item: url, subject: Text("yaHerd invitation"),
-                          message: Text("Open this link to accept your invitation to a shared Herd.")) {
-                    Label("Send Invitation", systemImage: "square.and.arrow.up")
+                Button {
+                    deliverInvitation()
+                } label: {
+                    Label("Resend Invitation", systemImage: "square.and.arrow.up")
                 }
                 Button(copied ? "Invitation Link Copied" : "Copy Invitation Link") {
                     UIPasteboard.general.url = url
@@ -1898,8 +1912,47 @@ private struct HerdSharingSettingsView: View {
             } header: {
                 Text("Invitation Delivery")
             } footer: {
-                Text("Choose Mail, Messages, or another sharing option to send the link to the invitee. It does not grant public access. Participants remain pending until they accept.")
+                Text("Send the link using Mail, Messages, or another sharing option. If you cancel delivery, you can resend it here. Participants remain pending until they accept.")
             }
         }
     }
+
+    private func deliverInvitation(email address: String? = nil) {
+        guard deliveryTask == nil, let sessionID = sharing.presentation?.id else { return }
+        let action = address.map { HerdSharingAction.invite(email: $0) } ?? .load
+        deliveryTask = Task { @MainActor in
+            defer { deliveryTask = nil }
+            guard let updated = await sharing.update(action, waitForInvitationLink: true, onChange: onChange),
+                  !Task.isCancelled, sharing.presentation?.id == sessionID else { return }
+            if address != nil {
+                email = ""
+                copied = false
+            }
+            if case .ready(let url) = updated.invitationDelivery {
+                shareSheet = InvitationShareSheetItem(url: url)
+            }
+        }
+    }
+}
+
+private struct InvitationShareSheetItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// The system controls actual delivery. Dismissal does not change the Cloud
+/// roster, since even a completed activity is not proof of acceptance.
+private struct InvitationActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+    let onDismiss: @MainActor () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onDismiss()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
