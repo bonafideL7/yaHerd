@@ -138,6 +138,19 @@ final class HerdRecordReconciliationTests: XCTestCase {
         let targetValue = HerdTransferValue(identity: target, record: try queued.indexedRecords()[target])
         entry.pending[targetValue.recordName] = .init(value: targetValue, expectedChangeTag: nil)
         XCTAssertEqual(try entry.interruptedUpdatePending(herdID: herdID), entry.pending)
+
+        var refreshing = entry
+        refreshing.fetched = false
+        refreshing.blocked = true
+        refreshing.refreshRequired = true
+        refreshing.completeRefresh(records: entry.remote, herdID: herdID, shared: false)
+        XCTAssertTrue(refreshing.fetched)
+        XCTAssertFalse(refreshing.blocked)
+        XCTAssertNil(refreshing.refreshRequired)
+        XCTAssertEqual(refreshing.pending, entry.pending)
+        XCTAssertEqual(refreshing.acknowledged, base)
+        XCTAssertEqual(try refreshing.interruptedUpdatePending(herdID: herdID), entry.pending)
+
         var changed = entry
         changed.remote[targetValue.recordName] = .init(
             value: .init(identity: target, record: nil), systemFields: Data(), changeTag: "competing"
@@ -153,6 +166,15 @@ final class HerdRecordReconciliationTests: XCTestCase {
             value: .init(identity: source, record: edited), systemFields: Data(), changeTag: "competing"
         )
         XCTAssertNil(try changed.interruptedUpdatePending(herdID: herdID))
+
+        var competingRefresh = entry
+        competingRefresh.fetched = false
+        competingRefresh.refreshRequired = true
+        competingRefresh.completeRefresh(records: changed.remote, herdID: herdID, shared: false)
+        XCTAssertFalse(competingRefresh.fetched)
+        XCTAssertEqual(competingRefresh.refreshRequired, true)
+        XCTAssertEqual(competingRefresh.remote, entry.remote)
+        XCTAssertEqual(competingRefresh.pending, entry.pending)
     }
 
     func testIndependentFieldEditsSurvive() throws {
