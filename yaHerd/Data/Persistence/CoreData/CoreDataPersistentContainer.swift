@@ -1952,7 +1952,19 @@ actor HerdRecordTransport {
         try await verifyAccount()
         guard !storageFailure else { throw HerdTransferError.invalidState }
         _ = try await checkDeletionMarkers(in: batch)
+        try requireUnconfirmedSendRefresh(batch)
         return true
+    }
+
+    private func requireUnconfirmedSendRefresh(_ batch: [CKRecord.ID]) throws {
+        var candidate = state
+        for id in batch {
+            guard let zone = HerdTransferZone(zoneID: id.zoneID), transferIssues[zone] == nil else { continue }
+            _ = candidate.zones[zone]?.requireRefreshForUnconfirmedSend(id.recordName)
+        }
+        guard candidate.zones != state.zones else { return }
+        try persist(candidate)
+        ReliabilityLog.persistenceEvent("replication-unconfirmed-send-refresh", detail: scopeName)
     }
 
     private func checkDeletionMarkers(in batch: [CKRecord.ID]) async throws -> [CKRecord.ID] {
