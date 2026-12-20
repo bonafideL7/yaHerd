@@ -171,6 +171,46 @@ extension HerdTransferDiscoveryTests {
         XCTAssertTrue(entry.sendableRecordNames.isEmpty)
     }
 
+    func testSynchronizationDiagnosticHistoryIsBoundedAndChronological() {
+        var history = ReplicationDiagnosticHistory()
+        for index in 0..<520 {
+            history.append("replication-outstanding", detail: "owned zones=\(index)",
+                           date: Date(timeIntervalSince1970: Double(index)))
+        }
+        XCTAssertEqual(history.entries.count, 512)
+        XCTAssertEqual(history.entries.first?.detail, "owned zones=8")
+        XCTAssertEqual(history.entries.last?.detail, "owned zones=519")
+    }
+
+    func testSynchronizationDiagnosticReportOmitsSensitiveErrorDetails() {
+        let privateValue = "private-herd-value"
+        let error = NSError(domain: privateValue, code: 17, userInfo: [
+            NSLocalizedDescriptionKey: privateValue
+        ])
+        XCTAssertEqual(ReplicationDiagnosticHistory.safeFailure(error), "OtherError code=17")
+        let identity = HerdRecordIdentity(entity: privateValue, id: UUID())
+        let conflict = HerdRecordError.conflict(identity, privateValue)
+        XCTAssertEqual(ReplicationDiagnosticHistory.safeFailure(conflict), "HerdRecordError.conflict")
+        XCTAssertEqual(
+            ReplicationDiagnosticHistory.safeFailure(HerdTransferError.incompleteRemoteGraph),
+            "HerdTransferError.incompleteRemoteGraph"
+        )
+
+        var history = ReplicationDiagnosticHistory()
+        history.append("herd-reconciliation-remote-snapshot", detail: ReplicationDiagnosticHistory.safeFailure(conflict))
+        var owned = CloudStoreActivity()
+        owned.importing = .init(startDate: .now, endDate: .now, state: .waiting)
+        let cloud = CloudStorageActivity(accessState: .waiting, owned: owned, shared: nil)
+        let report = ReplicationDiagnosticHistory.report(
+            activity: .init(lastLocalSave: nil, cloud: cloud),
+            environment: "Production", build: "1.0 (1)", retrying: false, entries: history.entries
+        )
+        XCTAssertTrue(report.contains("Owned: waiting"))
+        XCTAssertTrue(report.contains("HerdRecordError.conflict"))
+        XCTAssertFalse(report.contains(privateValue))
+        XCTAssertFalse(report.contains(identity.id.uuidString))
+    }
+
     func testBatchCandidatesKeepInitialRootLastAndRejectStaleVersions() {
         let herdID = UUID()
         let rootID = HerdRecordIdentity(entity: "Herd", id: herdID)

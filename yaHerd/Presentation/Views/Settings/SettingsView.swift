@@ -453,6 +453,9 @@ private struct StorageDiagnosticsView: View {
                 storeSection(title: "Owned Herds", activity: cloud.owned)
                 storeSection(title: "Shared Herds", activity: cloud.shared)
             }
+            StorageSynchronizationDiagnosticsSection(
+                activity: activity, retrying: storageActivity?.isRetrying == true
+            )
         }
     }
 
@@ -560,6 +563,75 @@ private struct StorageDiagnosticsView: View {
             case nil: return "Last operation unsuccessful"
             }
         }
+    }
+}
+
+/// Technical details remain separate from the user-facing sync status.
+private struct StorageSynchronizationDiagnosticsSection: View {
+    let activity: StorageActivitySnapshot
+    let retrying: Bool
+    @State private var events: [ReplicationDiagnosticHistory.Entry] = []
+    @State private var copied = false
+
+    var body: some View {
+        Section {
+            ForEach(["owned", "shared"], id: \.self) { scope in
+                if let event = latestLedgerCheck(scope) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(scope == "owned" ? "Owned ledger" : "Shared ledger")
+                        Text(event.line)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            DisclosureGroup("Recent synchronization events") {
+                if events.isEmpty {
+                    Text("No synchronization events recorded in this app session.")
+                } else {
+                    ForEach(Array(events.suffix(12).enumerated()), id: \.offset) { event in
+                        Text(event.element.line)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            Button {
+                copyReport()
+            } label: {
+                Label(copied ? "Diagnostics Copied" : "Copy Diagnostics",
+                      systemImage: copied ? "checkmark" : "doc.on.doc")
+            }
+        } header: {
+            Text("Synchronization Diagnostics")
+        } footer: {
+            Text("Ledger counts reflect the latest completed check and may overlap. Pending tombstones are included in pending records. Copy includes recent events, timestamps and counts, not Herd records or account identifiers.")
+        }
+        .task {
+            while !Task.isCancelled {
+                events = ReliabilityLog.replicationDiagnostics()
+                do { try await Task.sleep(for: .seconds(2)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func latestLedgerCheck(_ scope: String) -> ReplicationDiagnosticHistory.Entry? {
+        events.last {
+            $0.operation == "replication-outstanding" && $0.detail?.hasPrefix(scope + " ") == true
+        }
+    }
+
+    private func copyReport() {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        events = ReliabilityLog.replicationDiagnostics()
+        UIPasteboard.general.string = ReplicationDiagnosticHistory.report(
+            activity: activity, environment: AppLaunchDiagnostics.snapshot().actualStorageMode.displayName,
+            build: version + " (" + build + ")", retrying: retrying, entries: events
+        )
+        copied = true
     }
 }
 

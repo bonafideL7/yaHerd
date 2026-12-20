@@ -44,7 +44,7 @@ actor HerdReplicationPass {
                 throw CancellationError()
             } catch {
                 issue = .combining(issue, .classify(error))
-                ReliabilityLog.persistenceFailure("herd-deletion-recovery", error: error)
+                ReliabilityLog.replicationFailure("herd-deletion-recovery", error: error, scope: shared ? "shared" : "owned")
             }
         }
         return issue
@@ -52,7 +52,7 @@ actor HerdReplicationPass {
 
     func synchronize(generation: UInt64) async throws -> (state: HerdImportState, issue: CloudStoreActivity.Issue?) {
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
-        ReliabilityLog.persistenceEvent("replication-pass-started", detail: shared ? "shared" : "owned")
+        ReliabilityLog.replicationEvent("replication-pass-started", detail: shared ? "shared" : "owned")
         var issue = try await prepareOwnedZones(generation: generation)
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
         try await transport.fetch()
@@ -162,7 +162,7 @@ actor HerdReplicationPass {
                     )
                 }
                 try await transport.suspend(zone, reason: error.localizedDescription)
-                ReliabilityLog.persistenceFailure("herd-reconciliation-" + phase, error: error)
+                ReliabilityLog.replicationFailure("herd-reconciliation-" + phase, error: error, scope: shared ? "shared" : "owned")
             }
         }
         guard access.isAuthorized(generation) else { throw HerdTransferError.unavailable }
@@ -179,14 +179,20 @@ actor HerdReplicationPass {
                 } catch {
                     pendingFailures.insert(zone.herdID)
                     issue = .combining(issue, .classify(error))
-                    ReliabilityLog.persistenceFailure("herd-deletion-recovery", error: error)
+                    ReliabilityLog.replicationFailure("herd-deletion-recovery", error: error, scope: shared ? "shared" : "owned")
                 }
             }
         }
         let pending = Set(await transport.outstandingZones().map(\.herdID))
         issue = .combining(issue, await transport.transferIssue)
-        if let issue { return (.failed, issue) }
-        return (pending.union(pendingFailures).isEmpty ? .complete : .waiting, nil)
+        let result: HerdImportState = issue != nil ? .failed :
+            (pending.union(pendingFailures).isEmpty ? .complete : .waiting)
+        ReliabilityLog.replicationEvent(
+            "replication-pass-result",
+            detail: "\(shared ? "shared" : "owned") state=\(result) outstandingHerds=\(pending.count)" +
+                " reconciliationFailures=\(pendingFailures.count) writableZones=\(writable.count)"
+        )
+        return (result, issue)
     }
 }
 

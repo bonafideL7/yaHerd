@@ -66,9 +66,12 @@ actor HerdReplicationSession {
 
     func synchronize(userInitiated: Bool = false) async {
         if userInitiated {
-            ReliabilityLog.persistenceEvent("replication-manual-retry", detail: busy ? "waiting for active operation" : "starting")
+            ReliabilityLog.replicationEvent("replication-manual-retry", detail: busy ? "waiting for active operation" : "starting")
             do { try await acquireInteractive() }
-            catch { return }
+            catch {
+                ReliabilityLog.replicationFailure("replication-manual-retry-aborted", error: error)
+                return
+            }
         } else {
             guard !busy, !stopped else { return }
             busy = true
@@ -84,9 +87,9 @@ actor HerdReplicationSession {
         var sharedIssue: CloudStoreActivity.Issue?
         var verificationError: CloudKitStoreAccessError?
         do {
-            ReliabilityLog.persistenceEvent("replication-session-preparing")
+            ReliabilityLog.replicationEvent("replication-session-preparing")
             let session = try await prepare()
-            ReliabilityLog.persistenceEvent("replication-session-prepared")
+            ReliabilityLog.replicationEvent("replication-session-prepared")
             let owned = HerdReplicationPass(contextFactory: contextFactory, transport: session.owned, access: access, shared: false)
             let shared = HerdReplicationPass(contextFactory: contextFactory, transport: session.shared, access: access, shared: true)
             do {
@@ -96,7 +99,7 @@ actor HerdReplicationSession {
             } catch is CancellationError { throw CancellationError() }
               catch {
                 ownedIssue = .classify(error)
-                ReliabilityLog.persistenceFailure("owned-replication", error: error)
+                ReliabilityLog.replicationFailure("owned-replication", error: error)
             }
             do {
                 let result = try await shared.synchronize(generation: session.generation)
@@ -105,9 +108,10 @@ actor HerdReplicationSession {
             } catch is CancellationError { throw CancellationError() }
               catch {
                 sharedIssue = .classify(error)
-                ReliabilityLog.persistenceFailure("shared-replication", error: error)
+                ReliabilityLog.replicationFailure("shared-replication", error: error)
             }
         } catch is CancellationError {
+            ReliabilityLog.replicationEvent("replication-session-cancelled")
             return
         } catch {
             verificationError = error as? CloudKitStoreAccessError
@@ -117,7 +121,7 @@ actor HerdReplicationSession {
                account == .differentAccount || account == .accountUnavailable {
                 access.invalidate(generation: generation, verificationError: account)
             }
-            ReliabilityLog.persistenceFailure("replication-session", error: error)
+            ReliabilityLog.replicationFailure("replication-session", error: error)
         }
         let olderOwned = await active?.owned.olderCloudFormatPresent ?? false
         let olderShared = await active?.shared.olderCloudFormatPresent ?? false
@@ -207,7 +211,7 @@ actor HerdReplicationSession {
                 id: id, root: root, access: access, generation: session.generation
             )
         } catch {
-            ReliabilityLog.persistenceFailure("herd-deletion-local-cleanup", error: error)
+            ReliabilityLog.replicationFailure("herd-deletion-local-cleanup", error: error)
             throw HerdRepositoryError.deletionPending
         }
         do {
@@ -215,7 +219,7 @@ actor HerdReplicationSession {
         } catch {
             // The local and cloud records are gone. Retry metadata cleanup
             // during reconciliation rather than reporting a failed deletion.
-            ReliabilityLog.persistenceFailure("herd-deletion-metadata-cleanup", error: error)
+            ReliabilityLog.replicationFailure("herd-deletion-metadata-cleanup", error: error)
         }
     }
 
