@@ -187,17 +187,23 @@ extension HerdTransferDiscoveryTests {
         let error = NSError(domain: privateValue, code: 17, userInfo: [
             NSLocalizedDescriptionKey: privateValue
         ])
-        XCTAssertEqual(ReplicationDiagnosticHistory.safeFailure(error), "OtherError code=17")
+        XCTAssertEqual(ReplicationDiagnosticFailure.describe(error), "OtherError code=17")
+        let cloudError = NSError(domain: CKErrorDomain, code: CKError.Code.networkUnavailable.rawValue, userInfo: [
+            NSLocalizedDescriptionKey: privateValue
+        ])
+        let cloudReason = ReplicationDiagnosticFailure.describe(cloudError)
+        XCTAssertEqual(cloudReason, "\(CKErrorDomain) code=\(CKError.Code.networkUnavailable.rawValue)")
+        XCTAssertFalse(cloudReason.contains(privateValue))
         let identity = HerdRecordIdentity(entity: privateValue, id: UUID())
         let conflict = HerdRecordError.conflict(identity, privateValue)
-        XCTAssertEqual(ReplicationDiagnosticHistory.safeFailure(conflict), "HerdRecordError.conflict")
+        XCTAssertEqual(ReplicationDiagnosticFailure.describe(conflict), "HerdRecordError.conflict")
         XCTAssertEqual(
-            ReplicationDiagnosticHistory.safeFailure(HerdTransferError.incompleteRemoteGraph),
+            ReplicationDiagnosticFailure.describe(HerdTransferError.incompleteRemoteGraph),
             "HerdTransferError.incompleteRemoteGraph"
         )
 
         var history = ReplicationDiagnosticHistory()
-        history.append("herd-reconciliation-remote-snapshot", detail: ReplicationDiagnosticHistory.safeFailure(conflict))
+        history.append("herd-reconciliation-remote-snapshot", detail: ReplicationDiagnosticFailure.describe(conflict))
         var owned = CloudStoreActivity()
         owned.importing = .init(startDate: .now, endDate: .now, state: .waiting)
         let cloud = CloudStorageActivity(accessState: .waiting, owned: owned, shared: nil)

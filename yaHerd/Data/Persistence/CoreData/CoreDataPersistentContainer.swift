@@ -515,6 +515,38 @@ struct CloudStoreActivity: Equatable, Sendable {
     var reconciliationConflicts: [HerdReconciliationConflict] = []
 }
 
+/// Converts transfer failures into a report-safe label without exposing payloads,
+/// record IDs, error descriptions, or arbitrary error domains.
+nonisolated enum ReplicationDiagnosticFailure {
+    static func describe(_ error: Error) -> String {
+        if error is CancellationError { return "cancelled" }
+        if let transfer = error as? HerdTransferError { return "HerdTransferError.\(transfer)" }
+        if let account = error as? CloudKitStoreAccessError { return "CloudKitStoreAccessError.\(account)" }
+        if let record = error as? HerdRecordError {
+            switch record {
+            case .invalidIdentity: return "HerdRecordError.invalidIdentity"
+            case .invalidGraph: return "HerdRecordError.invalidGraph"
+            case .unsupportedProperty: return "HerdRecordError.unsupportedProperty"
+            case .invalidValue: return "HerdRecordError.invalidValue"
+            case .staleLocalGraph: return "HerdRecordError.staleLocalGraph"
+            case .conflict: return "HerdRecordError.conflict"
+            }
+        }
+        let failure = error as NSError
+        let domains = [CKErrorDomain, NSCocoaErrorDomain, NSURLErrorDomain, NSPOSIXErrorDomain]
+        let domain = domains.contains(failure.domain) ? failure.domain : "OtherError"
+        return "\(domain) code=\(failure.code)"
+    }
+}
+
+extension ReliabilityLog {
+    nonisolated static func replicationFailure(_ operation: String, error: Error, scope: String? = nil) {
+        persistenceFailure(operation, error: error)
+        let reason = ReplicationDiagnosticFailure.describe(error)
+        recordReplicationDiagnostic(operation, detail: [scope, reason].compactMap { $0 }.joined(separator: " "))
+    }
+}
+
 /// Application-facing values only; never expose store UUIDs or raw server error details.
 struct CloudStorageActivity: Equatable, Sendable {
     let accessState: HerdImportState
