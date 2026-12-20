@@ -53,8 +53,25 @@ struct HerdSharingRoster: Sendable {
         let isPending: Bool
     }
 
+    enum InvitationDelivery: Equatable, Sendable {
+        case unavailable
+        case waitingForLink
+        case ready(URL)
+    }
+
     let participants: [Participant]
-    let invitationURL: URL?
+    let invitationDelivery: InvitationDelivery
+
+    init(participants: [Participant], invitationURL: URL?) {
+        self.participants = participants
+        if participants.contains(where: \.requiresReview) || !participants.contains(where: \.isPending) {
+            invitationDelivery = .unavailable
+        } else if let invitationURL {
+            invitationDelivery = .ready(invitationURL)
+        } else {
+            invitationDelivery = .waitingForLink
+        }
+    }
 
     static let empty = Self(participants: [], invitationURL: nil)
 }

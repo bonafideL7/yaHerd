@@ -1041,9 +1041,7 @@ final class CoreDataPersistentContainer {
                 requiresReview: unsafe, isPending: guest.acceptanceStatus == .pending
             )
         }
-        let canCopy = !guests.contains(where: hasUnsafeSharingRole) &&
-            guests.contains { $0.acceptanceStatus == .pending }
-        return HerdSharingRoster(participants: participants, invitationURL: canCopy ? share.url : nil)
+        return HerdSharingRoster(participants: participants, invitationURL: share.url)
     }
 
     /// Resolve permissions for an exact persisted object, never from a UI
