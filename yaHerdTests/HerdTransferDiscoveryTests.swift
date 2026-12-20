@@ -75,8 +75,14 @@ extension HerdTransferDiscoveryTests {
     func testIncompleteZoneRequiresRefreshWithoutReauthorizingRemovedOrBlockedZones() throws {
         var entry = HerdTransferZoneState()
         let id = HerdRecordIdentity(entity: "Herd", id: UUID())
-        let value = HerdTransferValue(identity: id, record: .init(identity: id, attributes: [:], links: [:]))
-        entry.pending[value.recordName] = .init(value: value, expectedChangeTag: nil)
+        let original = HerdRecord(identity: id, attributes: ["name": .string("Original")], links: [:])
+        let updated = HerdRecord(identity: id, attributes: ["name": .string("Updated")], links: [:])
+        let previous = HerdTransferValue(identity: id, record: original)
+        let value = HerdTransferValue(identity: id, record: updated)
+        entry.acknowledged = .canonical(herdID: id.id, records: [original])
+        entry.queuedGraph = .canonical(herdID: id.id, records: [updated])
+        entry.remote[previous.recordName] = .init(value: previous, systemFields: Data(), changeTag: "original")
+        entry.pending[value.recordName] = .init(value: value, expectedChangeTag: "original")
 
         XCTAssertTrue(entry.requireRefreshForIncompleteFetch())
         XCTAssertEqual(entry.refreshRequired, true)
@@ -86,10 +92,13 @@ extension HerdTransferDiscoveryTests {
         // The repair decision and pending work survive a restart.
         let persisted = try JSONEncoder().encode(entry)
         var restored = try JSONDecoder().decode(HerdTransferZoneState.self, from: persisted)
-        restored.completeRefresh(records: [:], herdID: id.id, shared: false)
+        restored.completeRefresh(records: entry.remote, herdID: id.id, shared: false)
         XCTAssertTrue(restored.fetched)
         XCTAssertNil(restored.refreshRequired)
         XCTAssertEqual(restored.pending, entry.pending)
+        XCTAssertEqual(restored.acknowledged, entry.acknowledged)
+        XCTAssertEqual(restored.queuedGraph, entry.queuedGraph)
+        XCTAssertEqual(restored.sendableRecordNames, [value.recordName])
         XCTAssertFalse(restored.requireRefreshForIncompleteFetch())
 
         var removed = HerdTransferZoneState()
