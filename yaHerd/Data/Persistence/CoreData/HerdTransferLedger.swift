@@ -95,6 +95,14 @@ struct HerdTransferZoneState: Codable, Equatable, Sendable {
 }
 
 extension HerdTransferZoneState {
+    /// The database cursor is independent of the application's per-zone
+    /// completion flag. An incomplete existing zone must be fetched anew.
+    mutating func requireRefreshForIncompleteFetch() -> Bool {
+        guard !fetched, !removed, !blocked, refreshRequired != true else { return false }
+        refreshRequired = true
+        return true
+    }
+
     /// The next publication batch may contain only current versions. Do
     /// not publish a new root until all other pending changes are acknowledged.
     var sendableRecordNames: [String] {
@@ -188,6 +196,53 @@ extension HerdTransferZoneState {
 }
 
 extension HerdTransferZoneState {
+    mutating func completeRefresh(records: [String: HerdTransferVersion], herdID: UUID, shared: Bool) {
+        // A previously observed record must still exist as a live value or
+        // tombstone. A missing record is not an authorized application edit.
+        guard Set(remote.keys).isSubset(of: Set(records.keys)) else {
+            markPhysicalDeletion()
+            return
+        }
+        guard validatesRefresh(records: records, herdID: herdID, shared: shared) else { return }
+        remote = records
+        fetched = true
+        blocked = false
+        refreshRequired = nil
+        if !records.isEmpty { mayCreate = false }
+        failure = nil
+        // Reconciliation alone advances the ancestor and pending writes.
+    }
+
+    private func validatesRefresh(records: [String: HerdTransferVersion], herdID: UUID, shared: Bool) -> Bool {
+        if records.isEmpty && acknowledged == nil { return true }
+        let live = records.values.compactMap { $0.value.record }
+        let root = HerdRecordIdentity(entity: "Herd", id: herdID)
+        if live.contains(where: { $0.identity == root }) {
+            let graph = HerdRecordGraph.canonical(herdID: herdID, records: live)
+            if (try? graph.indexedRecords()) != nil { return true }
+            // A root-present graph can be temporarily invalid during a
+            // bounded upload. Apply the same proof used for incremental
+            // recovery, without clearing the durable pending changes.
+            var refreshed = self
+            refreshed.remote = records
+            refreshed.fetched = true
+            refreshed.blocked = false
+            refreshed.refreshRequired = nil
+            return (try? refreshed.interruptedUpdatePending(herdID: herdID)) != nil
+        }
+        // Initial publication is root-last. Only durable evidence of our
+        // own unfinished publication can authorize its resumption.
+        let rootName = HerdTransferValue(identity: root, record: nil).recordName
+        guard !shared, acknowledged == nil, let queued = queuedGraph, queued.herdID == herdID,
+              let pendingRoot = pending[rootName], pendingRoot.expectedChangeTag == nil,
+              let queuedRoot = (try? queued.indexedRecords())?[root],
+              pendingRoot.value.record == queuedRoot,
+              Set(initialPublicationBase.keys).isSubset(of: Set(records.keys)) else { return false }
+        return records.allSatisfy { name, version in
+            version.value == initialPublicationBase[name] || version.value == pending[name]?.value
+        }
+    }
+
     mutating func accept(_ version: HerdTransferVersion, isAcknowledgement: Bool) throws {
         guard !removed else { throw HerdTransferError.remoteRemoved }
         let value = version.value
