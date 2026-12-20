@@ -243,20 +243,46 @@ final class HerdSharingController {
         onChange()
     }
 
-    func update(_ action: HerdSharingAction, onChange: @escaping @MainActor () -> Void) async {
-        guard let session = presentation, !isPreparing, !isStopping, !isLeaving else { return }
+    @discardableResult
+    func update(
+        _ action: HerdSharingAction, waitForInvitationLink: Bool = false,
+        onChange: @escaping @MainActor () -> Void
+    ) async -> HerdSharingRoster? {
+        guard let session = presentation, !isPreparing, !isStopping, !isLeaving else { return nil }
         isPreparing = true
         defer { isPreparing = false; onChange() }
         do {
-            let roster = try await assembly.manageSelectedHerdSharing(expectedRoot: session.root, action: action)
-            guard presentation?.id == session.id else { return }
-            presentation?.roster = roster
+            var roster = try await updateRoster(action, session: session)
+            if waitForInvitationLink {
+                // A participant is saved only once. Refresh the existing share
+                // if the server has not supplied its URL yet.
+                for _ in 0..<3 {
+                    guard roster.invitationDelivery == .waitingForLink else { break }
+                    try await Task.sleep(for: .milliseconds(500))
+                    roster = try await updateRoster(.load, session: session)
+                }
+            }
+            return roster
+        } catch is CancellationError {
+            return nil
         } catch {
-            guard presentation?.id == session.id else { return }
+            guard presentation?.id == session.id else { return nil }
             // A failed export can leave a changed server roster. Discard the
             // stale link and reload before allowing any further operations.
             presentation = nil
             errorMessage = error.localizedDescription
+            return nil
         }
+    }
+
+    private func updateRoster(_ action: HerdSharingAction, session: Presentation) async throws -> HerdSharingRoster {
+        try Task.checkCancellation()
+        guard presentation?.id == session.id else { throw CancellationError() }
+        let roster = try await assembly.manageSelectedHerdSharing(expectedRoot: session.root, action: action)
+        guard presentation?.id == session.id else { throw CancellationError() }
+        // Keep successful server changes visible even if delivery was cancelled.
+        presentation?.roster = roster
+        try Task.checkCancellation()
+        return roster
     }
 }
