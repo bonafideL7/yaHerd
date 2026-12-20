@@ -1812,7 +1812,7 @@ private struct HerdSharingSettingsView: View {
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button("Invite") {
+                Button("Prepare Invitation") {
                     let address = recipient
                     Task { @MainActor in
                         await sharing.update(.invite(email: address), onChange: onChange)
@@ -1825,8 +1825,9 @@ private struct HerdSharingSettingsView: View {
             } header: {
                 Text("Invite People")
             } footer: {
-                Text("Only the specified Apple Account can accept. Invitees can edit records, but cannot invite others.")
+                Text("Prepare the invitation, then send its link. yaHerd does not send an email automatically. Only the specified Apple Account can accept; invitees can edit records but cannot invite others.")
             }
+            invitationDeliverySection
             Section("Participants") {
                 if roster.participants.contains(where: \.requiresReview) {
                     Label("Remove unidentified or delegated access before inviting anyone else.", systemImage: "exclamationmark.shield")
@@ -1844,28 +1845,11 @@ private struct HerdSharingSettingsView: View {
                     }
                 }
             }
-            if let url = roster.invitationURL {
-                Section {
-                    Button(copied ? "Invitation Link Copied" : "Copy Invitation Link") {
-                        UIPasteboard.general.url = url
-                        copied = true
-                    }
-                } footer: {
-                    Text("Send this link directly to the person you invited. It does not grant public access.")
-                }
-            } else if !roster.participants.contains(where: \.requiresReview),
-                      roster.participants.contains(where: \.isPending) {
-                Section {
-                    Text("Invitation saved. The link is not available yet.")
-                    Button("Check Invitation Link") {
-                        Task { @MainActor in await sharing.update(.load, onChange: onChange) }
-                    }
-                }
-            }
             if sharing.isPreparing { ProgressView("Updating sharing…") }
         }
         .disabled(sharing.isPreparing)
         .interactiveDismissDisabled(sharing.isPreparing)
+        .onChange(of: roster.invitationDelivery) { _, _ in copied = false }
         .navigationTitle("Herd Sharing")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1886,6 +1870,36 @@ private struct HerdSharingSettingsView: View {
             Button("Cancel", role: .cancel) { removal = nil }
         } message: {
             Text("Their access or pending invitation will be revoked. Your Herd records remain unchanged.")
+        }
+    }
+
+    @ViewBuilder
+    private var invitationDeliverySection: some View {
+        switch roster.invitationDelivery {
+        case .unavailable:
+            EmptyView()
+        case .waitingForLink:
+            Section("Send Invitation") {
+                Text("Invitation prepared. The link is not available yet.")
+                Button("Check Invitation Link") {
+                    Task { @MainActor in await sharing.update(.load, onChange: onChange) }
+                }
+            }
+        case .ready(let url):
+            Section {
+                ShareLink(item: url, subject: Text("yaHerd invitation"),
+                          message: Text("Open this link to accept your invitation to a shared Herd.")) {
+                    Label("Send Invitation", systemImage: "square.and.arrow.up")
+                }
+                Button(copied ? "Invitation Link Copied" : "Copy Invitation Link") {
+                    UIPasteboard.general.url = url
+                    copied = true
+                }
+            } header: {
+                Text("Invitation Delivery")
+            } footer: {
+                Text("Choose Mail, Messages, or another sharing option to send the link to the invitee. It does not grant public access. Participants remain pending until they accept.")
+            }
         }
     }
 }
