@@ -109,6 +109,45 @@ extension HerdTransferDiscoveryTests {
         XCTAssertFalse(blocked.requireRefreshForIncompleteFetch())
     }
 
+    func testOmittedZoneCompletionRequiresAnExplicitRefresh() throws {
+        let missing = HerdTransferZone.owned(UUID())
+        let completed = HerdTransferZone.owned(UUID())
+        let removed = HerdTransferZone.owned(UUID())
+        let absent = HerdTransferZone.owned(UUID())
+        let settled = HerdTransferZone.owned(UUID())
+        var refreshing = HerdTransferZoneState()
+        refreshing.refreshRequired = true
+        var removedEntry = refreshing
+        removedEntry.removed = true
+        var settledEntry = HerdTransferZoneState()
+        settledEntry.fetched = true
+
+        let entries = [
+            missing: refreshing, completed: refreshing, removed: removedEntry,
+            absent: refreshing, settled: settledEntry
+        ]
+        XCTAssertEqual(HerdRecordTransport.omittedRefreshZones(
+            available: [missing, completed, removed, settled],
+            entries: entries, completed: [completed]
+        ), [missing])
+
+        // A proven empty zone is not the same as an omitted callback.
+        // Preserve the queued initial publication until its root is saved.
+        let root = HerdRecordIdentity(entity: "Herd", id: missing.herdID)
+        let value = HerdTransferValue(identity: root, record: .init(
+            identity: root, attributes: ["name": .string("Herd")], links: [:]
+        ))
+        refreshing.mayCreate = true
+        refreshing.pending[value.recordName] = .init(value: value, expectedChangeTag: nil)
+        refreshing.queuedGraph = .canonical(herdID: missing.herdID, records: [try XCTUnwrap(value.record)])
+        XCTAssertTrue(refreshing.sendableRecordNames.isEmpty)
+        refreshing.completeRefresh(records: [:], herdID: missing.herdID, shared: false)
+        XCTAssertTrue(refreshing.fetched)
+        XCTAssertNil(refreshing.refreshRequired)
+        XCTAssertEqual(refreshing.sendableRecordNames, [value.recordName])
+        XCTAssertNil(refreshing.acknowledged)
+    }
+
     func testBatchCandidatesKeepInitialRootLastAndRejectStaleVersions() {
         let herdID = UUID()
         let rootID = HerdRecordIdentity(entity: "Herd", id: herdID)
