@@ -25,10 +25,12 @@ TRANSPORT = "yaHerd/Data/Persistence/CoreData/CoreDataPersistentContainer.swift"
 # prepareShare/manageShare: zone-wide CKShare; title is the only explicit field.
 # CKSyncEngine and record-ID fetches do not require custom query/sort indexes.
 # Private/shared databases use native permissions, not public-schema grants.
+# Invitation delivery change 5bd93810: only the owner roster URL projection
+# changed; record types, fields, participant permissions and storage are unchanged.
 # Fail closed on transport changes: audit the new code before updating this pin
 # and the requirements below, even when the change leaves the schema unchanged.
 AUDITED_SOURCE = {
-    TRANSPORT: "385fd38420b99852c7cb24d0caaeae344307210cd7ecb2b431545f723c4f4522",
+    TRANSPORT: "fefbfbef59cb5d3966e2d151a51e58cffcbb9d527126d1fac6fbf3fd1369c51e",
 }
 CONTAINER = "iCloud.ltd.yaherd"
 REQUIRED = {
