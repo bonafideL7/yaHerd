@@ -103,6 +103,17 @@ extension HerdTransferZoneState {
         return true
     }
 
+    /// A successful engine request is not an acknowledgement of every
+    /// record in its batch. Obtain a fresh snapshot for unconfirmed writes
+    /// rather than relying on an incremental cursor or resending blindly.
+    mutating func requireRefreshForUnconfirmedSend(_ name: String) -> Bool {
+        guard pending[name] != nil, !removed, !blocked, failure == nil else { return false }
+        guard refreshRequired != true else { return false }
+        fetched = false
+        refreshRequired = true
+        return true
+    }
+
     /// The next publication batch may contain only current versions. Do
     /// not publish a new root until all other pending changes are acknowledged.
     var sendableRecordNames: [String] {
