@@ -1678,11 +1678,7 @@ actor HerdRecordTransport {
         return group
     }
 
-    private func fetchChanges(using engine: CKSyncEngine) async throws {
-        // Inventory before fetching so a clean installation does not ask the
-        // engine to download old mirroring zones. Inventory again after fetch
-        // before making any absence or deletion decisions.
-        let inventory = try await fetchZoneInventory()
+    private func fetchChanges(using engine: CKSyncEngine, inventory: [CKRecordZone]) async throws {
         let zoneIDs = HerdTransferZone.fetchZoneIDs(for: inventory.map(\.zoneID))
         guard !zoneIDs.isEmpty else {
             ReliabilityLog.persistenceEvent("replication-fetch-skipped-no-herd-zones", detail: scopeName)
@@ -1721,10 +1717,15 @@ actor HerdRecordTransport {
             refreshRecords = [:]
             completedRefreshes = []
         }
+        // A restored database cursor may omit unchanged zones even when the
+        // application's previous zone fetch never completed. Recover those
+        // zones from a fresh cursor rather than waiting for a remote edit.
+        let inventory = try await fetchZoneInventory()
+        try requireIncompleteZoneRefresh(inventory)
         if !needsFullRefresh {
             let engine = try await verifiedEngine()
             do {
-                try await fetchChanges(using: engine)
+                try await fetchChanges(using: engine, inventory: inventory)
             } catch {
                 guard needsFullRefresh, (error as? CKError)?.code == .changeTokenExpired else { throw error }
             }
@@ -1732,7 +1733,7 @@ actor HerdRecordTransport {
         if needsFullRefresh {
             try await beginFullRefresh()
             let engine = try await verifiedEngine()
-            try await fetchChanges(using: engine)
+            try await fetchChanges(using: engine, inventory: try await fetchZoneInventory())
         }
         // Only a successful per-zone completion establishes a fetched
         // existing zone. The explicit inventory below establishes absence
@@ -1760,46 +1761,26 @@ actor HerdRecordTransport {
         for zone in completedRefreshes where available.contains(zone) {
             guard var entry = candidate.zones[zone], !entry.removed,
                   entry.refreshRequired == true, let records = refreshRecords[zone] else { continue }
-            // yaHerd deletes through tombstones. A missing previously observed
-            // record is evidence of physical deletion, not an ordinary edit.
-            guard Set(entry.remote.keys).isSubset(of: Set(records.keys)) else {
-                entry.blocked = true
-                entry.refreshRequired = nil
-                entry.failure = "A remote record was removed outside yaHerd."
-                candidate.zones[zone] = entry
-                continue
-            }
-            let live = records.values.compactMap { $0.value.record }
-            let root = HerdRecordIdentity(entity: "Herd", id: zone.herdID)
-            if live.contains(where: { $0.identity == root }) {
-                let graph = HerdRecordGraph.canonical(herdID: zone.herdID, records: live)
-                guard (try? graph.indexedRecords()) != nil else { continue }
-            } else if !(records.isEmpty && !scope.shared && entry.mayCreate && entry.acknowledged == nil) {
-                // Initial publication is root-last. Only durable evidence of
-                // our own unfinished publication can authorize its resumption.
-                let rootName = HerdTransferValue(identity: root, record: nil).recordName
-                guard !scope.shared, entry.acknowledged == nil,
-                      let queued = entry.queuedGraph, queued.herdID == zone.herdID,
-                      let pendingRoot = entry.pending[rootName], pendingRoot.expectedChangeTag == nil,
-                      let queuedRoot = (try? queued.indexedRecords())?[root],
-                      pendingRoot.value.record == queuedRoot,
-                      Set(entry.initialPublicationBase.keys).isSubset(of: Set(records.keys)),
-                      records.allSatisfy({ name, version in
-                          version.value == entry.initialPublicationBase[name] ||
-                              version.value == entry.pending[name]?.value
-                      }) else { continue }
-            }
-            entry.remote = records
-            entry.fetched = true
-            entry.blocked = false
-            entry.refreshRequired = nil
-            if !records.isEmpty { entry.mayCreate = false }
-            entry.failure = nil
-            // Keep the acknowledged ancestor, pending writes and publication
-            // evidence. The normal reconciliation pass owns their advancement.
+            entry.completeRefresh(records: records, herdID: zone.herdID, shared: scope.shared)
             candidate.zones[zone] = entry
         }
         if candidate.zones != state.zones { try persist(candidate) }
+    }
+
+    private func requireIncompleteZoneRefresh(_ inventory: [CKRecordZone]) throws {
+        // A fresh engine already has no cursor to recover. Do not reset it
+        // for local-only zones that have not been created in CloudKit yet.
+        guard state.engine != nil || engine != nil else { return }
+        var candidate = state
+        for zone in inventory.compactMap({ HerdTransferZone(zoneID: $0.zoneID) }) {
+            var entry = candidate.zones[zone] ?? HerdTransferZoneState()
+            if entry.requireRefreshForIncompleteFetch() {
+                candidate.zones[zone] = entry
+            }
+        }
+        guard candidate.zones != state.zones else { return }
+        try persist(candidate)
+        ReliabilityLog.persistenceEvent("replication-incomplete-zone-refresh", detail: scopeName)
     }
 
     private var needsFullRefresh: Bool {
@@ -2383,6 +2364,7 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
                     if let error = change.error, error.code != .changeTokenExpired {
                         transferIssues[zone] = .combining(transferIssues[zone], .classify(error))
+                        ReliabilityLog.persistenceFailure("replication-fetch-zone", error: error)
                     }
                     try updateZone(zone) {
                         $0.fetched = change.error == nil && !$0.removed && $0.refreshRequired != true
