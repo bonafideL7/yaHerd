@@ -1410,9 +1410,9 @@ actor HerdRecordTransport {
     /// account. Automatic sends are disabled: a stale process must not
     /// schedule a private-zone creation under a different Apple Account.
     private func verifiedEngine() async throws -> CKSyncEngine {
-        ReliabilityLog.persistenceEvent("replication-engine-account-check-started", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-engine-account-check-started", detail: scopeName)
         try await verifyAccount()
-        ReliabilityLog.persistenceEvent("replication-engine-account-check-completed", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-engine-account-check-completed", detail: scopeName)
         if let engine { return engine }
         var configuration = CKSyncEngine.Configuration(
             database: scope.shared ? cloud.sharedCloudDatabase : cloud.privateCloudDatabase,
@@ -1568,16 +1568,23 @@ actor HerdRecordTransport {
             guard scope.tracksOutstandingZone(removed: entry.removed, permanentlyDeleted: entry.permanentlyDeleted == true) else { return false }
             return !entry.pending.isEmpty || entry.failure != nil || entry.removed || !entry.fetched || entry.refreshRequired == true
         }
-        if !outstanding.isEmpty {
-            let pending = outstanding.values.reduce(0) { $0 + $1.pending.count }
-            let incomplete = outstanding.values.filter { !$0.fetched || $0.refreshRequired == true }.count
-            let failures = outstanding.values.filter { $0.failure != nil || $0.removed }.count
-            ReliabilityLog.persistenceEvent(
-                "replication-outstanding",
-                detail: "\(scopeName) zones=\(outstanding.count) pendingRecords=\(pending)" +
-                    " incompleteZones=\(incomplete) failedZones=\(failures)"
-            )
+        let entries = outstanding.values
+        let pending = entries.reduce(0) { $0 + $1.pending.count }
+        let tombstones = entries.reduce(0) { total, entry in
+            total + entry.pending.values.filter { $0.value.record == nil }.count
         }
+        let sendable = entries.reduce(0) { $0 + $1.sendableRecordNames.count }
+        let incomplete = entries.filter { !$0.fetched }.count
+        let refreshing = entries.filter { $0.refreshRequired == true }.count
+        let blocked = entries.filter(\.blocked).count
+        let removed = entries.filter(\.removed).count
+        let failures = entries.filter { $0.failure != nil }.count
+        ReliabilityLog.replicationEvent(
+            "replication-outstanding",
+            detail: "\(scopeName) zones=\(outstanding.count) pendingRecords=\(pending)" +
+                " pendingTombstones=\(tombstones) sendable=\(sendable) incompleteZones=\(incomplete)" +
+                " refreshRequired=\(refreshing) blockedZones=\(blocked) removedZones=\(removed) failedZones=\(failures)"
+        )
         return Set(outstanding.keys)
     }
 
@@ -1649,7 +1656,7 @@ actor HerdRecordTransport {
         guard await operation.isDrained else { throw HerdTransferError.stalled }
         if await operation.interrupted {
             engine = nil
-            ReliabilityLog.persistenceEvent("replication-engine-drained", detail: scopeName)
+            ReliabilityLog.replicationEvent("replication-engine-drained", detail: scopeName)
         }
         engineOperation = nil
     }
@@ -1661,12 +1668,12 @@ actor HerdRecordTransport {
         guard engineOperation == nil, canReuse else { throw HerdTransferError.unavailable }
         let active = HerdEngineOperation()
         engineOperation = active
-        ReliabilityLog.persistenceEvent("replication-" + operation + "-started", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-" + operation + "-started", detail: scopeName)
         do {
             try await active.run(request: request, cancel: { await engine.cancelOperations() })
         } catch {
             if await active.interrupted {
-                ReliabilityLog.persistenceEvent(
+                ReliabilityLog.replicationEvent(
                     (error as? HerdTransferError) == .stalled ? "replication-engine-stalled" : "replication-engine-interrupted",
                     detail: scopeName
                 )
@@ -1676,7 +1683,7 @@ actor HerdRecordTransport {
             throw error
         }
         engineOperation = nil
-        ReliabilityLog.persistenceEvent("replication-" + operation + "-completed", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-" + operation + "-completed", detail: scopeName)
     }
 
     private func operationGroup(_ operation: String) -> CKOperationGroup {
@@ -1692,7 +1699,7 @@ actor HerdRecordTransport {
     private func fetchChanges(using engine: CKSyncEngine, inventory: [CKRecordZone]) async throws {
         let zoneIDs = HerdTransferZone.fetchZoneIDs(for: inventory.map(\.zoneID))
         guard !zoneIDs.isEmpty else {
-            ReliabilityLog.persistenceEvent("replication-fetch-skipped-no-herd-zones", detail: scopeName)
+            ReliabilityLog.replicationEvent("replication-fetch-skipped-no-herd-zones", detail: scopeName)
             return
         }
         let request = CKSyncEngine.FetchChangesOptions(
@@ -1705,10 +1712,10 @@ actor HerdRecordTransport {
 
     private func fetchZoneInventory() async throws -> [CKRecordZone] {
         try await verifyAccount()
-        ReliabilityLog.persistenceEvent("replication-zone-inventory-started", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-zone-inventory-started", detail: scopeName)
         let zones = try await database.allRecordZones()
         try await verifyAccount()
-        ReliabilityLog.persistenceEvent("replication-zone-inventory-completed", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-zone-inventory-completed", detail: scopeName)
         olderCloudFormatPresent = zones.contains {
             HerdTransferZone(zoneID: $0.zoneID) == nil &&
                 $0.zoneID.zoneName.hasPrefix("com.apple.coredata.cloudkit")
@@ -1795,7 +1802,7 @@ actor HerdRecordTransport {
                 try await verifyAccount()
                 refreshRecords.removeValue(forKey: zone)
                 transferIssues[zone] = .combining(transferIssues[zone], .classify(error))
-                ReliabilityLog.persistenceFailure("replication-explicit-zone-refresh", error: error)
+                ReliabilityLog.replicationFailure("replication-explicit-zone-refresh", error: error, scope: scopeName)
             }
         }
     }
@@ -1840,7 +1847,7 @@ actor HerdRecordTransport {
             moreComing = page.moreComing
         }
         completedRefreshes.insert(zone)
-        ReliabilityLog.persistenceEvent("replication-explicit-zone-refresh-completed", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-explicit-zone-refresh-completed", detail: scopeName)
     }
 
     private func requireIncompleteZoneRefresh(_ inventory: [CKRecordZone]) throws {
@@ -1856,7 +1863,7 @@ actor HerdRecordTransport {
         }
         guard candidate.zones != state.zones else { return }
         try persist(candidate)
-        ReliabilityLog.persistenceEvent("replication-incomplete-zone-refresh", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-incomplete-zone-refresh", detail: scopeName)
     }
 
     private var needsFullRefresh: Bool {
@@ -1964,7 +1971,7 @@ actor HerdRecordTransport {
         }
         guard candidate.zones != state.zones else { return }
         try persist(candidate)
-        ReliabilityLog.persistenceEvent("replication-unconfirmed-send-refresh", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-unconfirmed-send-refresh", detail: scopeName)
     }
 
     private func checkDeletionMarkers(in batch: [CKRecord.ID]) async throws -> [CKRecord.ID] {
@@ -2276,7 +2283,7 @@ actor HerdRecordTransport {
             }
             availableZones.remove(zone)
         } catch {
-            ReliabilityLog.persistenceFailure("herd-deletion-cloud-cleanup", error: error)
+            ReliabilityLog.replicationFailure("herd-deletion-cloud-cleanup", error: error, scope: scopeName)
             throw HerdRepositoryError.deletionPending
         }
     }
@@ -2405,7 +2412,7 @@ actor HerdRecordTransport {
             return record
         } catch {
             storageFailure = true
-            ReliabilityLog.persistenceFailure("herd-record-transfer-encode", error: error)
+            ReliabilityLog.replicationFailure("herd-record-transfer-encode", error: error, scope: scopeName)
             return nil
         }
     }
@@ -2441,18 +2448,19 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
                     try markRemoved(zone)
                 }
             case .willFetchRecordZoneChanges(let change):
-                ReliabilityLog.persistenceEvent("replication-fetch-zone-started", detail: scopeName)
+                ReliabilityLog.replicationEvent("replication-fetch-zone-started", detail: scopeName)
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
                     completedRefreshes.remove(zone)
                     try updateZone(zone) { $0.fetched = false }
                 }
-                ReliabilityLog.persistenceEvent("replication-fetch-zone-ready", detail: scopeName)
+                ReliabilityLog.replicationEvent("replication-fetch-zone-ready", detail: scopeName)
             case .didFetchRecordZoneChanges(let change):
-                ReliabilityLog.persistenceEvent("replication-fetch-zone-completed", detail: scopeName)
+                let result = change.error.map { "errorCode=\($0.code.rawValue)" } ?? "success"
+                ReliabilityLog.replicationEvent("replication-fetch-zone-completed", detail: "\(scopeName) \(result)")
                 if let zone = HerdTransferZone(zoneID: change.zoneID) {
                     if let error = change.error, error.code != .changeTokenExpired {
                         transferIssues[zone] = .combining(transferIssues[zone], .classify(error))
-                        ReliabilityLog.persistenceFailure("replication-fetch-zone", error: error)
+                        ReliabilityLog.replicationFailure("replication-fetch-zone", error: error, scope: scopeName)
                     }
                     try updateZone(zone) {
                         $0.fetched = change.error == nil && !$0.removed && $0.refreshRequired != true
@@ -2482,7 +2490,7 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
             }
         } catch {
             storageFailure = true
-            ReliabilityLog.persistenceFailure("herd-record-transfer-state", error: error)
+            ReliabilityLog.replicationFailure("herd-record-transfer-state", error: error, scope: scopeName)
         }
     }
 
@@ -2502,7 +2510,7 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
             candidate.zones[zone, default: HerdTransferZoneState()].markPhysicalDeletion()
         }
         if candidate.zones != state.zones { try persist(candidate) }
-        ReliabilityLog.persistenceEvent("replication-fetch-page-persisted", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-fetch-page-persisted", detail: scopeName)
     }
 
     private func handleSentRecords(_ changes: CKSyncEngine.Event.SentRecordZoneChanges) throws {
@@ -2534,9 +2542,11 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
         }
         if candidate.zones != state.zones { try persist(candidate) }
         let after = state.zones.values.reduce(0) { $0 + $1.pending.count }
-        ReliabilityLog.persistenceEvent(
+        let failureCodes = Set(changes.failedRecordSaves.map { $0.error.code.rawValue }).sorted()
+        ReliabilityLog.replicationEvent(
             "replication-send-acknowledgements",
-            detail: "\(scopeName) saved=\(changes.savedRecords.count) acknowledged=\(before - after) pendingRecords=\(after)"
+            detail: "\(scopeName) saved=\(changes.savedRecords.count) acknowledged=\(before - after)" +
+                " pendingRecords=\(after) failed=\(changes.failedRecordSaves.count) errorCodes=\(failureCodes)"
         )
     }
 
@@ -2556,14 +2566,14 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
                 candidate.zones[zone] = entry
             }
             if candidate.zones != state.zones { try persist(candidate) }
-            ReliabilityLog.persistenceEvent("replication-engine-verified-sign-in", detail: scopeName)
+            ReliabilityLog.replicationEvent("replication-engine-verified-sign-in", detail: scopeName)
             return
         }
         // Sign-out, another account and unknown events never
         // authorize transfer or cached access.
         stopped = true
         accountInvalidated()
-        ReliabilityLog.persistenceEvent("replication-engine-account-invalidated")
+        ReliabilityLog.replicationEvent("replication-engine-account-invalidated")
     }
 
     func nextRecordZoneChangeBatch(
@@ -2578,7 +2588,7 @@ extension HerdRecordTransport: CKSyncEngineDelegate {
                   authorizedBatch.contains(id) else { return nil }
             return recordToSend(id)
         }
-        ReliabilityLog.persistenceEvent("replication-send-batch-ready", detail: scopeName)
+        ReliabilityLog.replicationEvent("replication-send-batch-ready", detail: scopeName)
         guard !records.isEmpty, !storageFailure else { return nil }
         return CKSyncEngine.RecordZoneChangeBatch(
             recordsToSave: records, recordIDsToDelete: [], atomicByZone: true
