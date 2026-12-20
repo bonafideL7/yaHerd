@@ -1,4 +1,3 @@
-import CloudKit
 import Foundation
 import OSLog
 import Synchronization
@@ -32,15 +31,11 @@ enum ReliabilityLog {
 
     nonisolated static func replicationEvent(_ operation: String, detail: String? = nil) {
         persistenceEvent(operation, detail: detail)
-        replicationHistory.withLock { $0.append(operation, detail: detail) }
+        recordReplicationDiagnostic(operation, detail: detail)
     }
 
-    nonisolated static func replicationFailure(_ operation: String, error: Error, scope: String? = nil) {
-        persistenceFailure(operation, error: error)
-        let reason = ReplicationDiagnosticHistory.safeFailure(error)
-        replicationHistory.withLock {
-            $0.append(operation, detail: [scope, reason].compactMap { $0 }.joined(separator: " "))
-        }
+    nonisolated static func recordReplicationDiagnostic(_ operation: String, detail: String?) {
+        replicationHistory.withLock { $0.append(operation, detail: detail) }
     }
 
     nonisolated static func replicationDiagnostics() -> [ReplicationDiagnosticHistory.Entry] {
@@ -124,26 +119,6 @@ nonisolated struct ReplicationDiagnosticHistory: Sendable {
         guard let outcome else { return "not observed" }
         return "\(outcome.state) start=\(timestamp(outcome.startDate)) end=\(timestamp(outcome.endDate))" +
             " lastSuccess=\(timestamp(outcome.lastSuccessfulCompletion)) failures=\(outcome.consecutiveFailures)"
-    }
-
-    static func safeFailure(_ error: Error) -> String {
-        if error is CancellationError { return "cancelled" }
-        if let transfer = error as? HerdTransferError { return "HerdTransferError.\(transfer)" }
-        if let account = error as? CloudKitStoreAccessError { return "CloudKitStoreAccessError.\(account)" }
-        if let record = error as? HerdRecordError {
-            switch record {
-            case .invalidIdentity: return "HerdRecordError.invalidIdentity"
-            case .invalidGraph: return "HerdRecordError.invalidGraph"
-            case .unsupportedProperty: return "HerdRecordError.unsupportedProperty"
-            case .invalidValue: return "HerdRecordError.invalidValue"
-            case .staleLocalGraph: return "HerdRecordError.staleLocalGraph"
-            case .conflict: return "HerdRecordError.conflict"
-            }
-        }
-        let failure = error as NSError
-        let domains = [CKErrorDomain, NSCocoaErrorDomain, NSURLErrorDomain, NSPOSIXErrorDomain]
-        let domain = domains.contains(failure.domain) ? failure.domain : "OtherError"
-        return "\(domain) code=\(failure.code)"
     }
 }
 
